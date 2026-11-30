@@ -219,10 +219,7 @@ const index = {
           version: pkg.version,
           publishTimestamp: previousPublishTimestamp ?? Math.floor(Date.now() / 1000),
           source: {
-            type: "git",
-            url: repoUrl,
-            commit,
-            ...(pkgSubdir ? { path: pkgSubdir } : {})
+            type: "npm"
           },
           ...(pkg.engines?.dsh ? { engines: { dsh: pkg.engines.dsh } } : {})
         }
@@ -237,7 +234,7 @@ if (dryRun) {
   fs.mkdirSync(marketDir, { recursive: true })
   fs.writeFileSync(indexPath, JSON.stringify(index, null, 2) + "\n", "utf8")
   ok(`索引已写入 ${path.relative(PKG_DIR, indexPath)}`)
-  info(`source: git ${repoUrl} @ ${commit.slice(0, 8)}${pkgSubdir ? ` (${pkgSubdir})` : ""}`)
+  info(`source: npm ${pkg.name}@${pkg.version}`)
 }
 
 // ── 完成 ──────────────────────────────────────────────────────────────────
