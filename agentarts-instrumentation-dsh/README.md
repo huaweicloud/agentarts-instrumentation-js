@@ -125,7 +125,7 @@ DSH 运行时 ── session/created|event|disposed、llm/stream ──▶ coord
 # web 形态
 dsh plugin --profile web add agentarts-instrumentation-dsh
 
-# 预发布通道（当前版本为 rc）
+# 预发布通道（如需 rc 版本）
 dsh plugin --profile web add agentarts-instrumentation-dsh@rc
 ```
 
