@@ -28,7 +28,7 @@
           "source": {
             "type": "git",
             "url": "https://github.com/huaweicloud/agentarts-instrumentation-js",
-            "commit": "4f569e47e79e7426224bcd7f4d79b87d3dce18ea",
+            "commit": "09932caaeb5eef70dfe69650138523e23839dadb",
             "path": "agentarts-instrumentation-dsh"
           },
           "engines": {
