@@ -167,6 +167,82 @@ function exportWithRetry<T>(
   run()
 }
 
+/**
+ * 单条导出消息的字节预算。
+ *
+ * grpc-js 客户端发送不设上限（DEFAULT_MAX_SEND_MESSAGE_LENGTH = -1），
+ * 但服务端接收普遍限制 4MB，因此按 3MiB 保守切分（OTLP 序列化后通常比 JSON 估算更小）。
+ */
+export const DEFAULT_MAX_EXPORT_BYTES = 3 * 1024 * 1024
+
+/** 单个 span 的固定开销估算（字段名、spanId/traceId、时间戳等） */
+const SPAN_BASE_OVERHEAD_BYTES = 512
+
+export function resolveExportMaxBytes(raw: string | undefined = process.env.AGENTARTS_EXPORT_MAX_BYTES): number {
+  if (raw === undefined || raw.trim() === "") return DEFAULT_MAX_EXPORT_BYTES
+  const parsed = Number(raw)
+  if (!Number.isFinite(parsed) || parsed < 64 * 1024) {
+    logError(`[agentarts-dsh] invalid AGENTARTS_EXPORT_MAX_BYTES "${raw}", using ${DEFAULT_MAX_EXPORT_BYTES}`)
+    return DEFAULT_MAX_EXPORT_BYTES
+  }
+  return Math.floor(parsed)
+}
+
+/**
+ * 估算单个 span 序列化后的字节数。
+ *
+ * 用 JSON 表示做上界估算：protobuf 编码通常小于等价的 JSON，
+ * 因此按 JSON 切分是偏保守的（不会低估）。
+ */
+export function estimateSpanBytes(span: ReadableSpan): number {
+  try {
+    const payload = {
+      name: span.name,
+      kind: span.kind,
+      attributes: span.attributes,
+      events: span.events,
+      status: span.status
+    }
+    return Buffer.byteLength(JSON.stringify(payload), "utf8") + SPAN_BASE_OVERHEAD_BYTES
+  } catch {
+    // 序列化失败（如循环引用）时按保守上限处理，让它单独成批
+    return DEFAULT_MAX_EXPORT_BYTES
+  }
+}
+
+/**
+ * 按字节预算把 span 切成多批。
+ *
+ * 规则：
+ * - 顺序贪心装箱，单批累计字节不超过 maxBytes
+ * - span 数不超过 maxCount（BSP 的批大小作为次级上限）
+ * - 单个 span 本身就超预算时，单独成批（不丢弃；若该批失败也只影响它自己）
+ */
+export function splitSpansBySize(
+  spans: ReadableSpan[],
+  maxBytes: number = DEFAULT_MAX_EXPORT_BYTES,
+  maxCount: number = Number.POSITIVE_INFINITY
+): ReadableSpan[][] {
+  const chunks: ReadableSpan[][] = []
+  let current: ReadableSpan[] = []
+  let currentBytes = 0
+
+  for (const span of spans) {
+    const size = estimateSpanBytes(span)
+    const wouldExceedBytes = current.length > 0 && currentBytes + size > maxBytes
+    const wouldExceedCount = current.length >= maxCount
+    if (wouldExceedBytes || wouldExceedCount) {
+      chunks.push(current)
+      current = []
+      currentBytes = 0
+    }
+    current.push(span)
+    currentBytes += size
+  }
+  if (current.length > 0) chunks.push(current)
+  return chunks
+}
+
 let agentName: string | null = null
 
 function setAgentName(name: string) {
@@ -259,11 +335,49 @@ function initOtel(config: AgentArtsOtelConfig) {
       })
       const apmEndpoint = config.agentarts_agentops_apm_exporter_endpoint
       const origTraceExport = traceExporter.export.bind(traceExporter)
+      const maxExportBytes = resolveExportMaxBytes()
+      // 按字节预算切分：单条 gRPC 消息不会超过服务端接收上限
       traceExporter.export = (spans: ReadableSpan[], callback: (result: ExportResult) => void) => {
-        exportWithRetry(origTraceExport, spans, callback, "APM (Traces)", () => ({
+        const chunks = splitSpansBySize(spans, maxExportBytes)
+        if (chunks.length <= 1) {
+          exportWithRetry(origTraceExport, spans, callback, "APM (Traces)", () => ({
+            spanCount: spans.length,
+            endpoint: apmEndpoint
+          }))
+          return
+        }
+        log("[agentarts-dsh] APM (Traces) splitting export by size", {
           spanCount: spans.length,
-          endpoint: apmEndpoint
-        }))
+          chunks: chunks.length,
+          maxExportBytes
+        })
+        let index = 0
+        const sendNext = () => {
+          if (index >= chunks.length) {
+            callback({ code: ExportResultCode.SUCCESS })
+            return
+          }
+          const chunk = chunks[index]
+          index += 1
+          exportWithRetry(
+            origTraceExport,
+            chunk,
+            (result) => {
+              if (result.code !== ExportResultCode.SUCCESS) {
+                callback(result)
+                return
+              }
+              sendNext()
+            },
+            "APM (Traces)",
+            () => ({
+              spanCount: chunk.length,
+              chunk: `${index}/${chunks.length}`,
+              endpoint: apmEndpoint
+            })
+          )
+        }
+        sendNext()
       }
       const maxExportBatchSize = resolveExportBatchSize()
       tracerProvider = new BasicTracerProvider({
@@ -273,7 +387,8 @@ function initOtel(config: AgentArtsOtelConfig) {
       tracer = tracerProvider.getTracer(SCOPE_NAME, PROBE_VERSION)
       log("[agentarts-dsh] APM (Traces) initialized", {
         endpoint: config.agentarts_agentops_apm_exporter_endpoint,
-        maxExportBatchSize
+        maxExportBatchSize,
+        maxExportBytes
       })
     } catch (error) {
       logError("[agentarts-dsh] APM init failed:", error)

@@ -41695,7 +41695,7 @@ var PLUGIN_HOME = path.join(
 var CONFIG_PATH = path.join(PLUGIN_HOME, "config.json");
 var DEFAULT_CONFIG = {
   // 基础配置
-  version: "1.0.0-rc.8",
+  version: "1.0.0-rc.9",
   enabled: true,
   agent_name: "",
   outputDir: path.join(PLUGIN_HOME, "data"),
@@ -43086,7 +43086,7 @@ var import_exporter_trace_otlp_grpc = __toESM(require_src12(), 1);
 var import_exporter_metrics_otlp_grpc = __toESM(require_src14(), 1);
 
 // src/probe-version.generated.ts
-var PROBE_VERSION = "1.0.0-rc.8";
+var PROBE_VERSION = "1.0.0-rc.9";
 
 // src/otel-reporter.ts
 var tracerProvider = null;
@@ -43144,6 +43144,50 @@ function exportWithRetry(rawExport, payload, callback, label, describe, onSucces
     });
   };
   run();
+}
+var DEFAULT_MAX_EXPORT_BYTES = 3 * 1024 * 1024;
+var SPAN_BASE_OVERHEAD_BYTES = 512;
+function resolveExportMaxBytes(raw = process.env.AGENTARTS_EXPORT_MAX_BYTES) {
+  if (raw === void 0 || raw.trim() === "") return DEFAULT_MAX_EXPORT_BYTES;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 64 * 1024) {
+    logError(`[agentarts-dsh] invalid AGENTARTS_EXPORT_MAX_BYTES "${raw}", using ${DEFAULT_MAX_EXPORT_BYTES}`);
+    return DEFAULT_MAX_EXPORT_BYTES;
+  }
+  return Math.floor(parsed);
+}
+function estimateSpanBytes(span) {
+  try {
+    const payload = {
+      name: span.name,
+      kind: span.kind,
+      attributes: span.attributes,
+      events: span.events,
+      status: span.status
+    };
+    return Buffer.byteLength(JSON.stringify(payload), "utf8") + SPAN_BASE_OVERHEAD_BYTES;
+  } catch {
+    return DEFAULT_MAX_EXPORT_BYTES;
+  }
+}
+function splitSpansBySize(spans, maxBytes = DEFAULT_MAX_EXPORT_BYTES, maxCount = Number.POSITIVE_INFINITY) {
+  const chunks = [];
+  let current = [];
+  let currentBytes = 0;
+  for (const span of spans) {
+    const size = estimateSpanBytes(span);
+    const wouldExceedBytes = current.length > 0 && currentBytes + size > maxBytes;
+    const wouldExceedCount = current.length >= maxCount;
+    if (wouldExceedBytes || wouldExceedCount) {
+      chunks.push(current);
+      current = [];
+      currentBytes = 0;
+    }
+    current.push(span);
+    currentBytes += size;
+  }
+  if (current.length > 0) chunks.push(current);
+  return chunks;
 }
 var agentName = null;
 function setAgentName(name) {
@@ -43223,11 +43267,48 @@ function initOtel(config) {
       });
       const apmEndpoint = config.agentarts_agentops_apm_exporter_endpoint;
       const origTraceExport = traceExporter.export.bind(traceExporter);
+      const maxExportBytes = resolveExportMaxBytes();
       traceExporter.export = (spans, callback) => {
-        exportWithRetry(origTraceExport, spans, callback, "APM (Traces)", () => ({
+        const chunks = splitSpansBySize(spans, maxExportBytes);
+        if (chunks.length <= 1) {
+          exportWithRetry(origTraceExport, spans, callback, "APM (Traces)", () => ({
+            spanCount: spans.length,
+            endpoint: apmEndpoint
+          }));
+          return;
+        }
+        log("[agentarts-dsh] APM (Traces) splitting export by size", {
           spanCount: spans.length,
-          endpoint: apmEndpoint
-        }));
+          chunks: chunks.length,
+          maxExportBytes
+        });
+        let index = 0;
+        const sendNext = () => {
+          if (index >= chunks.length) {
+            callback({ code: import_core5.ExportResultCode.SUCCESS });
+            return;
+          }
+          const chunk = chunks[index];
+          index += 1;
+          exportWithRetry(
+            origTraceExport,
+            chunk,
+            (result) => {
+              if (result.code !== import_core5.ExportResultCode.SUCCESS) {
+                callback(result);
+                return;
+              }
+              sendNext();
+            },
+            "APM (Traces)",
+            () => ({
+              spanCount: chunk.length,
+              chunk: `${index}/${chunks.length}`,
+              endpoint: apmEndpoint
+            })
+          );
+        };
+        sendNext();
       };
       const maxExportBatchSize = resolveExportBatchSize();
       tracerProvider = new import_sdk_trace_base.BasicTracerProvider({
@@ -43237,7 +43318,8 @@ function initOtel(config) {
       tracer = tracerProvider.getTracer(SCOPE_NAME, PROBE_VERSION);
       log("[agentarts-dsh] APM (Traces) initialized", {
         endpoint: config.agentarts_agentops_apm_exporter_endpoint,
-        maxExportBatchSize
+        maxExportBatchSize,
+        maxExportBytes
       });
     } catch (error) {
       logError("[agentarts-dsh] APM init failed:", error);
