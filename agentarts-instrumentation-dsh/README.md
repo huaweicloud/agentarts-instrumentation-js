@@ -118,6 +118,9 @@ DSH 运行时 ── session/created|event|disposed、llm/stream ──▶ coord
 
 ### 从 npm 安装（推荐）
 
+也可在 DSH 插件市场安装：**Plugins → Discover → Add index source**，填入
+`https://huaweicloud.github.io/agentarts-instrumentation-js/market/index.json`。
+
 ```bash
 # web 形态
 dsh plugin --profile web add agentarts-instrumentation-dsh
