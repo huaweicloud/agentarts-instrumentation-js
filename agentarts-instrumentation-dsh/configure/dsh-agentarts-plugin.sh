@@ -17,7 +17,7 @@
 #   help       Show this help.
 #
 # Usage:
-#   ./dsh-agentarts-plugin.sh --agent-id <id> --project-id <id> \
+#   ./dsh-agentarts-plugin.sh --agent-id <id> \
 #     --endpoint https://apm-access.<region>.myhuaweicloud.com --token <token> \
 #     --aom-endpoint https://aom-access.<region>.myhuaweicloud.com \
 #     --aom-access-code <code> --aom-prometheus-id <id> [--agent-name <name>]
@@ -47,8 +47,6 @@ AGENT_ID=""
 AGENT_NAME=""
 # 资源类型：agent（默认）/ deepseekharness / multiagents / workflow
 RESOURCE_TYPE=""
-DOMAIN_ID=""
-PROJECT_ID=""
 USER_ID=""
 ENDPOINT=""
 TOKEN=""
@@ -76,7 +74,7 @@ Install the plugin first:
   web     : dsh plugin --profile web add agentarts-instrumentation-dsh
 
 Usage:
-  ./dsh-agentarts-plugin.sh --agent-id <id> --project-id <id> \
+  ./dsh-agentarts-plugin.sh --agent-id <id> \
       --endpoint https://apm-access.<region>.myhuaweicloud.com --token <token> \
       --aom-endpoint https://aom-access.<region>.myhuaweicloud.com \
       --aom-access-code <code> --aom-prometheus-id <id> [options]
@@ -92,8 +90,6 @@ Required when config.json does not exist (merge mode keeps existing fields):
   --token <token>            APM authentication token
 
 Optional:
-  --domain-id <id>           AgentArts tenant/domain ID
-  --project-id <id>          Huawei Cloud project ID (written as gen_ai.project.id)
   --aom-endpoint <addr>      AOM OTLP gRPC endpoint (required for AOM)
   --aom-access-code <code>   AOM access code (required for AOM)
   --aom-prometheus-id <id>   AOM Prometheus instance ID (required for AOM)
@@ -122,8 +118,6 @@ while [ $# -gt 0 ]; do
         --agent-id)            AGENT_ID="${2:-}"; shift 2 ;;
         --agent-name)          AGENT_NAME="${2:-}"; shift 2 ;;
         --resource-type)       RESOURCE_TYPE="${2:-}"; shift 2 ;;
-        --domain-id)           DOMAIN_ID="${2:-}"; shift 2 ;;
-        --project-id)          PROJECT_ID="${2:-}"; shift 2 ;;
 
         --user-id)             USER_ID="${2:-}"; shift 2 ;;
         --endpoint)            ENDPOINT="${2:-}"; shift 2 ;;
@@ -196,15 +190,13 @@ cmd_configure() {
     updates_file="$(mktemp)"
     # 该临时文件含明文凭据：即使后续失败退出也要删除
     trap 'rm -f "$updates_file"' EXIT
-    AGENT_ID="$AGENT_ID" AGENT_NAME="$AGENT_NAME" RESOURCE_TYPE="$RESOURCE_TYPE" LINK_SUBAGENT_TRACE="$LINK_SUBAGENT_TRACE" CAPTURE_MESSAGE_CONTENT="$CAPTURE_MESSAGE_CONTENT" DOMAIN_ID="$DOMAIN_ID" PROJECT_ID="$PROJECT_ID" \
+    AGENT_ID="$AGENT_ID" AGENT_NAME="$AGENT_NAME" RESOURCE_TYPE="$RESOURCE_TYPE" LINK_SUBAGENT_TRACE="$LINK_SUBAGENT_TRACE" CAPTURE_MESSAGE_CONTENT="$CAPTURE_MESSAGE_CONTENT" \
     TOKEN="$TOKEN" ENDPOINT="$ENDPOINT" AOM_ACCESS_CODE="$AOM_ACCESS_CODE" \
     AOM_ENDPOINT="$AOM_ENDPOINT" AOM_PROMETHEUS_ID="$AOM_PROMETHEUS_ID" \
     USER_ID="$USER_ID" node --input-type=commonjs - "$updates_file" <<'EOF'
 const fs = require('fs')
 const v = {
     agent_resource_id: process.env.AGENT_ID,
-    agent_domain_id: process.env.DOMAIN_ID,
-    agentarts_project_id: process.env.PROJECT_ID,
     resource_type: process.env.RESOURCE_TYPE,
     agentarts_agentops_apm_token: process.env.TOKEN,
     agentarts_agentops_apm_exporter_endpoint: process.env.ENDPOINT,
@@ -259,7 +251,7 @@ if (!existed) {
     agent_name: '', 'user.id': '',
     features: { debug: false, captureMessageContent: true, linkSubagentTrace: true, logRetentionDays: 14 },
     otel: { agentarts_agentops_otel_agent_apm_enable: true, agentarts_agentops_otel_agent_aom_enable: false,
-      agent_domain_id: '', agentarts_project_id: '', agent_resource_id: '',
+      agent_resource_id: '',
       agentarts_agentops_apm_token: '', agentarts_agentops_apm_exporter_endpoint: '',
       agentarts_agentops_aom_access_code: '', agentarts_agentops_aom_exporter_endpoint: '', agentarts_agentops_aom_prometheus_id: '' }
   }

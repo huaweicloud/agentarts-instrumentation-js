@@ -23,7 +23,6 @@ import type { RootSpanContext, RootSpanHandle, TurnEventRecord } from "./coordin
 export interface AgentArtsOtelConfig {
   agentarts_agentops_otel_agent_apm_enable?: boolean
   agentarts_agentops_otel_agent_aom_enable?: boolean
-  agent_domain_id?: string
   agentarts_project_id?: string
   agent_resource_id?: string
   resource_type?: string
@@ -322,21 +321,15 @@ function initOtel(config: AgentArtsOtelConfig) {
     aomEnabled,
     apmEndpoint: config.agentarts_agentops_apm_exporter_endpoint,
     aomEndpoint: config.agentarts_agentops_aom_exporter_endpoint,
-    domainId: config.agent_domain_id,
     resourceId: config.agent_resource_id,
     resourceType: config.resource_type || DEFAULT_RESOURCE_TYPE,
-    projectId: config.agentarts_project_id,
     promId: config.agentarts_agentops_aom_prometheus_id
   })
   const serviceName = buildServiceName(config.agent_resource_id)
   const resource = resourceFromAttributes({
     "service.name": serviceName,
-    "domain.id": config.agent_domain_id,
     "gen_ai.resource.id": config.agent_resource_id,
     "gen_ai.resource.type": config.resource_type || DEFAULT_RESOURCE_TYPE,
-    // 与 span 属性保持一致：项目 ID 与资源版本也要在 Resource 上可见，
-    // 便于平台按资源维度聚合/筛选
-    "gen_ai.project.id": config.agentarts_project_id,
     "resource_version": detectDshVersion()
   })
   if (apmEnabled) {
@@ -1271,7 +1264,6 @@ function processToolSpan(events: TurnEventRecord[], skipSkillMetrics = false) {
           const skillAttrs = buildSkillMetricAttrs(metricEvent, skillName2)
           logDebug("[agentarts-dsh] OTel skill metric attributes:", {
             skillName: skillName2,
-            domainId: skillAttrs["domain.id"],
             resourceId: skillAttrs["gen_ai.resource.id"],
             resourceType: skillAttrs["gen_ai.resource.type"],
             callStatus: skillAttrs["gen_ai.call.status"],
@@ -1344,10 +1336,8 @@ export function buildCommonSpanAttrs(event: TurnEventRecord) {
   else if (event["gen_ai.session.id"]) attrs["gen_ai.conversation.id"] = event["gen_ai.session.id"]
   if (event["user.id"]) attrs["gen_ai.user.id"] = event["user.id"]
   attrs["probe_version"] = PROBE_VERSION
-  if (event["domain.id"]) attrs["domain.id"] = event["domain.id"]
   if (event["gen_ai.resource.id"]) attrs["gen_ai.resource.id"] = event["gen_ai.resource.id"]
   if (event["gen_ai.resource.type"]) attrs["gen_ai.resource.type"] = event["gen_ai.resource.type"]
-  if (event["gen_ai.project.id"]) attrs["gen_ai.project.id"] = event["gen_ai.project.id"]
   if (event["gen_ai.call.status"]) attrs["gen_ai.call.status"] = event["gen_ai.call.status"]
   if (event["gen_ai.agent.type"]) attrs["gen_ai.agent.type"] = event["gen_ai.agent.type"]
   if (event["gen_ai.agent.name"]) attrs["gen_ai.agent.name"] = event["gen_ai.agent.name"]
@@ -1363,7 +1353,6 @@ export function buildCommonSpanAttrs(event: TurnEventRecord) {
 
 function buildUsageStatusAttrs(event: TurnEventRecord) {
   const attrs: Record<string, string> = {}
-  if (event["domain.id"]) attrs["domain.id"] = String(event["domain.id"])
   if (event["gen_ai.resource.id"]) attrs["gen_ai.resource.id"] = String(event["gen_ai.resource.id"])
   if (event["gen_ai.resource.type"]) attrs["gen_ai.resource.type"] = String(event["gen_ai.resource.type"])
   if (event["user.id"]) attrs["user.id"] = String(event["user.id"])
@@ -1372,7 +1361,6 @@ function buildUsageStatusAttrs(event: TurnEventRecord) {
 
 function buildSessionCountAttrs(event: TurnEventRecord) {
   const attrs: Record<string, string> = {}
-  if (event["domain.id"]) attrs["domain.id"] = String(event["domain.id"])
   if (event["gen_ai.resource.id"]) attrs["gen_ai.resource.id"] = String(event["gen_ai.resource.id"])
   if (event["gen_ai.resource.type"]) attrs["gen_ai.resource.type"] = String(event["gen_ai.resource.type"])
   const convId = event["gen_ai.conversation.id"] || event["gen_ai.session.id"]
@@ -1382,7 +1370,6 @@ function buildSessionCountAttrs(event: TurnEventRecord) {
 
 function buildGenerationAttrs(event: TurnEventRecord) {
   const attrs: Record<string, string | boolean> = {}
-  if (event["domain.id"]) attrs["domain.id"] = String(event["domain.id"])
   if (event["gen_ai.resource.id"]) attrs["gen_ai.resource.id"] = String(event["gen_ai.resource.id"])
   if (event["gen_ai.resource.type"]) attrs["gen_ai.resource.type"] = String(event["gen_ai.resource.type"])
   const convId = event["gen_ai.conversation.id"] || event["gen_ai.session.id"]
@@ -1393,7 +1380,6 @@ function buildGenerationAttrs(event: TurnEventRecord) {
 
 function buildLLMMetricAttrs(event: TurnEventRecord) {
   const attrs: Record<string, string | boolean> = {}
-  if (event["domain.id"]) attrs["domain.id"] = String(event["domain.id"])
   if (event["gen_ai.resource.id"]) attrs["gen_ai.resource.id"] = String(event["gen_ai.resource.id"])
   if (event["gen_ai.resource.type"]) attrs["gen_ai.resource.type"] = String(event["gen_ai.resource.type"])
   const model = event["gen_ai.model.id"] || event["gen_ai.response.model"] || event["gen_ai.request.model"]
@@ -1404,7 +1390,6 @@ function buildLLMMetricAttrs(event: TurnEventRecord) {
 
 function buildTTOMetricAttrs(event: TurnEventRecord) {
   const attrs: Record<string, string> = {}
-  if (event["domain.id"]) attrs["domain.id"] = String(event["domain.id"])
   if (event["gen_ai.resource.id"]) attrs["gen_ai.resource.id"] = String(event["gen_ai.resource.id"])
   if (event["gen_ai.resource.type"]) attrs["gen_ai.resource.type"] = String(event["gen_ai.resource.type"])
   const model = event["gen_ai.model.id"] || event["gen_ai.response.model"] || event["gen_ai.request.model"]
@@ -1414,7 +1399,6 @@ function buildTTOMetricAttrs(event: TurnEventRecord) {
 
 function buildToolMetricAttrs(event: TurnEventRecord) {
   const attrs: Record<string, string | boolean> = {}
-  if (event["domain.id"]) attrs["domain.id"] = String(event["domain.id"])
   if (event["gen_ai.resource.id"]) attrs["gen_ai.resource.id"] = String(event["gen_ai.resource.id"])
   if (event["gen_ai.resource.type"]) attrs["gen_ai.resource.type"] = String(event["gen_ai.resource.type"])
   if (event["gen_ai.tool.name"]) attrs["tool_name"] = String(event["gen_ai.tool.name"])
@@ -1443,7 +1427,6 @@ function parseSkillNameFromTool(callEvent: TurnEventRecord | undefined, resultEv
 
 function buildSkillMetricAttrs(event: TurnEventRecord, skillName: string) {
   const attrs: Record<string, string | boolean> = {}
-  if (event["domain.id"]) attrs["domain.id"] = String(event["domain.id"])
   if (event["gen_ai.resource.id"]) attrs["gen_ai.resource.id"] = String(event["gen_ai.resource.id"])
   if (event["gen_ai.resource.type"]) attrs["gen_ai.resource.type"] = String(event["gen_ai.resource.type"])
   const convId = event["gen_ai.conversation.id"] || event["gen_ai.session.id"]

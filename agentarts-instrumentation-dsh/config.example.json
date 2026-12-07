@@ -33,8 +33,6 @@
     // APM（trace）总开关
     "agentarts_agentops_otel_agent_apm_enable": true,
     // ── AgentArts 控制台参数 ──
-    "agent_domain_id": "", // 租户/域 ID（domain.id）
-    "agentarts_project_id": "", // 项目 ID（projectid 元数据）
     "agent_resource_id": "", // Agent 资源 ID（gen_ai.resource.id）
     // 资源版本不在此配置：统一取运行中的 DSH 版本。
     // ── APM（trace）OTLP gRPC ──

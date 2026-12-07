@@ -627,7 +627,7 @@ export function validateConfig(config: Record<string, any>): ConfigIssue[] {
   } else if (otel.resource_type !== undefined) {
     issues.push({ field: "otel.resource_type", message: "empty: falling back to the default resource type" })
   }
-  for (const key of ["agent_domain_id", "agentarts_project_id", "agent_resource_id"]) {
+  for (const key of ["agent_resource_id"]) {
     if (otel[key] !== undefined && !otel[key]) {
       issues.push({ field: `otel.${key}`, message: "empty: the corresponding reported attribute will be blank" })
     }

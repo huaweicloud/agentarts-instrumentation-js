@@ -17,7 +17,7 @@
     help       Show this help.
 
 .EXAMPLE
-  .\dsh-agentarts-plugin.ps1 -AgentId <id> -DomainId <id> -ProjectId <id> `
+  .\dsh-agentarts-plugin.ps1 -AgentId <id> `
     -Endpoint https://apm-access.<region>.myhuaweicloud.com -Token <token> `
     -AomEndpoint https://aom-access.<region>.myhuaweicloud.com `
     -AomAccessCode <code> -AomPrometheusId <id> -AgentName <name>
@@ -29,7 +29,7 @@
   # 凭据通过环境变量提供，避免进入 shell 历史
   $env:DSH_AGENTARTS_APM_TOKEN = "<token>"
   $env:DSH_AGENTARTS_AOM_ACCESS_CODE = "<code>"
-  .\dsh-agentarts-plugin.ps1 -AgentId <id> -ProjectId <id> -Endpoint <url> -AomEndpoint <url> -AomPrometheusId <id>
+  .\dsh-agentarts-plugin.ps1 -AgentId <id> -Endpoint <url> -AomEndpoint <url> -AomPrometheusId <id>
 #>
 param(
     # Subcommand (first positional argument; default: configure)
@@ -37,8 +37,6 @@ param(
 
     # AgentArts 业务参数（写入 config.json）
     [string]$AgentId,
-    [string]$DomainId,
-    [string]$ProjectId,
     [string]$AgentName,
     # 资源类型：agent（默认）/ deepseekharness / multiagents / workflow
     [string]$ResourceType,
@@ -109,7 +107,7 @@ if (!existed) {
     agent_name: '', 'user.id': '',
     features: { debug: false, captureMessageContent: true, linkSubagentTrace: true, logRetentionDays: 14 },
     otel: { agentarts_agentops_otel_agent_apm_enable: true, agentarts_agentops_otel_agent_aom_enable: false,
-      agent_domain_id: '', agentarts_project_id: '', agent_resource_id: '',
+      agent_resource_id: '',
       agentarts_agentops_apm_token: '', agentarts_agentops_apm_exporter_endpoint: '',
       agentarts_agentops_aom_access_code: '', agentarts_agentops_aom_exporter_endpoint: '', agentarts_agentops_aom_prometheus_id: '' }
   }
@@ -205,8 +203,7 @@ function Write-PluginConfig {
 
     $otel = [ordered]@{}
     foreach ($pair in @(
-        @{ p = "AgentId"; k = "agent_resource_id" }, @{ p = "DomainId"; k = "agent_domain_id" },
-        @{ p = "ProjectId"; k = "agentarts_project_id" }, @{ p = "ResourceType"; k = "resource_type" },
+        @{ p = "AgentId"; k = "agent_resource_id" }, @{ p = "ResourceType"; k = "resource_type" },
         @{ p = "Token"; k = "agentarts_agentops_apm_token" },
         @{ p = "AomAccessCode"; k = "agentarts_agentops_aom_access_code" },
         @{ p = "AomPrometheusId"; k = "agentarts_agentops_aom_prometheus_id" }
@@ -328,7 +325,7 @@ Install the plugin first:
   web     : dsh plugin --profile web add agentarts-instrumentation-dsh
 
 Usage:
-  .\dsh-agentarts-plugin.ps1 -AgentId <id> -ProjectId <id> `
+  .\dsh-agentarts-plugin.ps1 -AgentId <id> `
       -Endpoint https://apm-access.<region>.myhuaweicloud.com -Token <token> `
       -AomEndpoint https://aom-access.<region>.myhuaweicloud.com `
       -AomAccessCode <code> -AomPrometheusId <id> [options]
@@ -344,8 +341,6 @@ Required when config.json does not exist (merge mode keeps existing fields):
   -Token <token>         APM authentication token
 
 Optional:
-  -DomainId <id>         AgentArts tenant/domain ID
-  -ProjectId <id>        Huawei Cloud project ID (written as gen_ai.project.id)
   -AomEndpoint <addr>    AOM OTLP gRPC endpoint (required for AOM)
   -AomAccessCode <code>  AOM access code (required for AOM)
   -AomPrometheusId <id>  AOM Prometheus instance ID (required for AOM)

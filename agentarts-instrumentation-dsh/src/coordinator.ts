@@ -126,8 +126,6 @@ export interface CoordinatorConfig {
   agent_name: string
   features: { debug: boolean; captureMessageContent: boolean; linkSubagentTrace: boolean }
   otel?: {
-    agent_domain_id?: string
-    agentarts_project_id?: string
     agent_resource_id?: string
     resource_type?: string
   }
@@ -809,12 +807,10 @@ export class DshTraceCoordinator {
       "user.id": this.userId,
       "gen_ai.agent.type": "dsh",
       "gen_ai.agent.name": this.config.agent_name || "deepseek-harness",
-      "domain.id": otel?.agent_domain_id ?? "",
       "gen_ai.resource.id": otel?.agent_resource_id ?? "",
       // 资源类型可配置（otel.resource_type），未配置时用默认值；
       // 资源版本统一取运行中的 DSH 版本
       "gen_ai.resource.type": otel?.resource_type || DEFAULT_RESOURCE_TYPE,
-      "gen_ai.project.id": otel?.agentarts_project_id ?? "",
       "resource_version": detectDshVersion(),
       "gen_ai.call.status": true,
       "event.name": eventName

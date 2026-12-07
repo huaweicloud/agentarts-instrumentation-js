@@ -71,7 +71,6 @@ DSH 运行时 ── session/created|event|disposed、llm/stream ──▶ coord
 
 - `enabled`：总开关（false 时不采集）。
 - `otel.*`：APM 端点、认证信息与 AgentArts 控制台参数；`agentarts_agentops_otel_agent_apm_enable` 控制 trace 上报。
-  `agentarts_project_id` 会作为 span 属性 `gen_ai.project.id` 上报，`agent_domain_id` 对应 `domain.id`。
 - `features.captureMessageContent`：是否采集消息内容（关闭后不上报 `gen_ai.input/output.messages`、工具参数/结果文本等）。配置脚本可直接切换：`-NoMessageContent` / `--no-message-content`（关闭）、`-CaptureMessageContent $true` / `--capture-message-content true`（开启）。关闭时 `skill` 工具仍会上报**仅含技能名**的参数，用于技能维度识别。
 - `features.debug`：开启后写 DEBUG 明细日志。
 - `features.logRetentionDays`：按天保留 `data/logs` 日志，超期自动删除（默认 14，`0` 关闭清理）。
@@ -146,14 +145,14 @@ desktop profile 由客户端独占管理，请在 **Plugins → Add plugin** 中
 
 ```bash
 bash <插件目录>/configure/dsh-agentarts-plugin.sh \
-  --agent-id <agent-id> --domain-id <domain-id> --project-id <project-id> \
+--agent-id <agent-id> \
   --endpoint https://apm-access.<region>.myhuaweicloud.com --token <apm-token> \
   --agent-name "<agent-name>"
 ```
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File <插件目录>\configure\dsh-agentarts-plugin.ps1 `
-  -AgentId <agent-id> -DomainId <domain-id> -ProjectId <project-id> `
+-AgentId <agent-id> `
   -Endpoint https://apm-access.<region>.myhuaweicloud.com -Token <apm-token> `
   -AgentName "<agent-name>"
 ```

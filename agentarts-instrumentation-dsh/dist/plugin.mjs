@@ -42155,7 +42155,7 @@ function validateConfig(config) {
   } else if (otel.resource_type !== void 0) {
     issues.push({ field: "otel.resource_type", message: "empty: falling back to the default resource type" });
   }
-  for (const key of ["agent_domain_id", "agentarts_project_id", "agent_resource_id"]) {
+  for (const key of ["agent_resource_id"]) {
     if (otel[key] !== void 0 && !otel[key]) {
       issues.push({ field: `otel.${key}`, message: "empty: the corresponding reported attribute will be blank" });
     }
@@ -43046,12 +43046,10 @@ var DshTraceCoordinator = class {
       "user.id": this.userId,
       "gen_ai.agent.type": "dsh",
       "gen_ai.agent.name": this.config.agent_name || "deepseek-harness",
-      "domain.id": otel?.agent_domain_id ?? "",
       "gen_ai.resource.id": otel?.agent_resource_id ?? "",
       // 资源类型可配置（otel.resource_type），未配置时用默认值；
       // 资源版本统一取运行中的 DSH 版本
       "gen_ai.resource.type": otel?.resource_type || DEFAULT_RESOURCE_TYPE,
-      "gen_ai.project.id": otel?.agentarts_project_id ?? "",
       "resource_version": detectDshVersion(),
       "gen_ai.call.status": true,
       "event.name": eventName
@@ -43245,21 +43243,15 @@ function initOtel(config) {
     aomEnabled,
     apmEndpoint: config.agentarts_agentops_apm_exporter_endpoint,
     aomEndpoint: config.agentarts_agentops_aom_exporter_endpoint,
-    domainId: config.agent_domain_id,
     resourceId: config.agent_resource_id,
     resourceType: config.resource_type || DEFAULT_RESOURCE_TYPE,
-    projectId: config.agentarts_project_id,
     promId: config.agentarts_agentops_aom_prometheus_id
   });
   const serviceName = buildServiceName(config.agent_resource_id);
   const resource = (0, import_resources.resourceFromAttributes)({
     "service.name": serviceName,
-    "domain.id": config.agent_domain_id,
     "gen_ai.resource.id": config.agent_resource_id,
     "gen_ai.resource.type": config.resource_type || DEFAULT_RESOURCE_TYPE,
-    // 与 span 属性保持一致：项目 ID 与资源版本也要在 Resource 上可见，
-    // 便于平台按资源维度聚合/筛选
-    "gen_ai.project.id": config.agentarts_project_id,
     "resource_version": detectDshVersion()
   });
   if (apmEnabled) {
@@ -44131,7 +44123,6 @@ function processToolSpan(events, skipSkillMetrics = false) {
           const skillAttrs = buildSkillMetricAttrs(metricEvent, skillName2);
           logDebug("[agentarts-dsh] OTel skill metric attributes:", {
             skillName: skillName2,
-            domainId: skillAttrs["domain.id"],
             resourceId: skillAttrs["gen_ai.resource.id"],
             resourceType: skillAttrs["gen_ai.resource.type"],
             callStatus: skillAttrs["gen_ai.call.status"],
@@ -44201,10 +44192,8 @@ function buildCommonSpanAttrs(event) {
   else if (event["gen_ai.session.id"]) attrs["gen_ai.conversation.id"] = event["gen_ai.session.id"];
   if (event["user.id"]) attrs["gen_ai.user.id"] = event["user.id"];
   attrs["probe_version"] = PROBE_VERSION;
-  if (event["domain.id"]) attrs["domain.id"] = event["domain.id"];
   if (event["gen_ai.resource.id"]) attrs["gen_ai.resource.id"] = event["gen_ai.resource.id"];
   if (event["gen_ai.resource.type"]) attrs["gen_ai.resource.type"] = event["gen_ai.resource.type"];
-  if (event["gen_ai.project.id"]) attrs["gen_ai.project.id"] = event["gen_ai.project.id"];
   if (event["gen_ai.call.status"]) attrs["gen_ai.call.status"] = event["gen_ai.call.status"];
   if (event["gen_ai.agent.type"]) attrs["gen_ai.agent.type"] = event["gen_ai.agent.type"];
   if (event["gen_ai.agent.name"]) attrs["gen_ai.agent.name"] = event["gen_ai.agent.name"];
@@ -44215,7 +44204,6 @@ function buildCommonSpanAttrs(event) {
 }
 function buildUsageStatusAttrs(event) {
   const attrs = {};
-  if (event["domain.id"]) attrs["domain.id"] = String(event["domain.id"]);
   if (event["gen_ai.resource.id"]) attrs["gen_ai.resource.id"] = String(event["gen_ai.resource.id"]);
   if (event["gen_ai.resource.type"]) attrs["gen_ai.resource.type"] = String(event["gen_ai.resource.type"]);
   if (event["user.id"]) attrs["user.id"] = String(event["user.id"]);
@@ -44223,7 +44211,6 @@ function buildUsageStatusAttrs(event) {
 }
 function buildSessionCountAttrs(event) {
   const attrs = {};
-  if (event["domain.id"]) attrs["domain.id"] = String(event["domain.id"]);
   if (event["gen_ai.resource.id"]) attrs["gen_ai.resource.id"] = String(event["gen_ai.resource.id"]);
   if (event["gen_ai.resource.type"]) attrs["gen_ai.resource.type"] = String(event["gen_ai.resource.type"]);
   const convId = event["gen_ai.conversation.id"] || event["gen_ai.session.id"];
@@ -44232,7 +44219,6 @@ function buildSessionCountAttrs(event) {
 }
 function buildGenerationAttrs(event) {
   const attrs = {};
-  if (event["domain.id"]) attrs["domain.id"] = String(event["domain.id"]);
   if (event["gen_ai.resource.id"]) attrs["gen_ai.resource.id"] = String(event["gen_ai.resource.id"]);
   if (event["gen_ai.resource.type"]) attrs["gen_ai.resource.type"] = String(event["gen_ai.resource.type"]);
   const convId = event["gen_ai.conversation.id"] || event["gen_ai.session.id"];
@@ -44242,7 +44228,6 @@ function buildGenerationAttrs(event) {
 }
 function buildLLMMetricAttrs(event) {
   const attrs = {};
-  if (event["domain.id"]) attrs["domain.id"] = String(event["domain.id"]);
   if (event["gen_ai.resource.id"]) attrs["gen_ai.resource.id"] = String(event["gen_ai.resource.id"]);
   if (event["gen_ai.resource.type"]) attrs["gen_ai.resource.type"] = String(event["gen_ai.resource.type"]);
   const model = event["gen_ai.model.id"] || event["gen_ai.response.model"] || event["gen_ai.request.model"];
@@ -44252,7 +44237,6 @@ function buildLLMMetricAttrs(event) {
 }
 function buildTTOMetricAttrs(event) {
   const attrs = {};
-  if (event["domain.id"]) attrs["domain.id"] = String(event["domain.id"]);
   if (event["gen_ai.resource.id"]) attrs["gen_ai.resource.id"] = String(event["gen_ai.resource.id"]);
   if (event["gen_ai.resource.type"]) attrs["gen_ai.resource.type"] = String(event["gen_ai.resource.type"]);
   const model = event["gen_ai.model.id"] || event["gen_ai.response.model"] || event["gen_ai.request.model"];
@@ -44261,7 +44245,6 @@ function buildTTOMetricAttrs(event) {
 }
 function buildToolMetricAttrs(event) {
   const attrs = {};
-  if (event["domain.id"]) attrs["domain.id"] = String(event["domain.id"]);
   if (event["gen_ai.resource.id"]) attrs["gen_ai.resource.id"] = String(event["gen_ai.resource.id"]);
   if (event["gen_ai.resource.type"]) attrs["gen_ai.resource.type"] = String(event["gen_ai.resource.type"]);
   if (event["gen_ai.tool.name"]) attrs["tool_name"] = String(event["gen_ai.tool.name"]);
@@ -44288,7 +44271,6 @@ function parseSkillNameFromTool(callEvent, resultEvent) {
 }
 function buildSkillMetricAttrs(event, skillName) {
   const attrs = {};
-  if (event["domain.id"]) attrs["domain.id"] = String(event["domain.id"]);
   if (event["gen_ai.resource.id"]) attrs["gen_ai.resource.id"] = String(event["gen_ai.resource.id"]);
   if (event["gen_ai.resource.type"]) attrs["gen_ai.resource.type"] = String(event["gen_ai.resource.type"]);
   const convId = event["gen_ai.conversation.id"] || event["gen_ai.session.id"];
