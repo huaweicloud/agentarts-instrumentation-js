@@ -41695,7 +41695,7 @@ var PLUGIN_HOME = path.join(
 var CONFIG_PATH = path.join(PLUGIN_HOME, "config.json");
 var DEFAULT_CONFIG = {
   // 基础配置
-  version: "1.0.0",
+  version: "1.0.1",
   enabled: true,
   agent_name: "",
   outputDir: path.join(PLUGIN_HOME, "data"),
@@ -43086,7 +43086,7 @@ var import_exporter_trace_otlp_grpc = __toESM(require_src12(), 1);
 var import_exporter_metrics_otlp_grpc = __toESM(require_src14(), 1);
 
 // src/probe-version.generated.ts
-var PROBE_VERSION = "1.0.0";
+var PROBE_VERSION = "1.0.1";
 
 // src/otel-reporter.ts
 var tracerProvider = null;
@@ -43216,6 +43216,11 @@ function ensureContextManager() {
   }
   contextManagerRegistered = true;
 }
+var SERVICE_NAME_PREFIX = "AgentArts";
+function buildServiceName(resourceId) {
+  const id = String(resourceId ?? "").trim();
+  return `${SERVICE_NAME_PREFIX}.${id === "" ? "default" : id}.default`;
+}
 function initOtel(config) {
   ensureContextManager();
   const apmEnabled = config.agentarts_agentops_otel_agent_apm_enable === true;
@@ -43246,8 +43251,9 @@ function initOtel(config) {
     projectId: config.agentarts_project_id,
     promId: config.agentarts_agentops_aom_prometheus_id
   });
+  const serviceName = buildServiceName(config.agent_resource_id);
   const resource = (0, import_resources.resourceFromAttributes)({
-    "service.name": "AgentArts.default.default",
+    "service.name": serviceName,
     "domain.id": config.agent_domain_id,
     "gen_ai.resource.id": config.agent_resource_id,
     "gen_ai.resource.type": config.resource_type || DEFAULT_RESOURCE_TYPE,
@@ -43318,6 +43324,7 @@ function initOtel(config) {
       tracer = tracerProvider.getTracer(SCOPE_NAME, PROBE_VERSION);
       log("[agentarts-dsh] APM (Traces) initialized", {
         endpoint: config.agentarts_agentops_apm_exporter_endpoint,
+        serviceName,
         maxExportBatchSize,
         maxExportBytes
       });

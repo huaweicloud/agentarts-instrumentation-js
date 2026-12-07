@@ -285,6 +285,20 @@ function ensureContextManager() {
   contextManagerRegistered = true
 }
 
+/** service.name 前缀，最终形如 AgentArts.<resource_id>.default */
+export const SERVICE_NAME_PREFIX = "AgentArts"
+
+/**
+ * 由资源 ID 生成 service.name。
+ *
+ * 平台按 service.name 区分服务，资源 ID 缺失时回退到历史默认值
+ * `AgentArts.default.default`，避免升级后新建一个空服务。
+ */
+export function buildServiceName(resourceId?: string | null): string {
+  const id = String(resourceId ?? "").trim()
+  return `${SERVICE_NAME_PREFIX}.${id === "" ? "default" : id}.default`
+}
+
 function initOtel(config: AgentArtsOtelConfig) {
   ensureContextManager()
   const apmEnabled = config.agentarts_agentops_otel_agent_apm_enable === true
@@ -314,8 +328,9 @@ function initOtel(config: AgentArtsOtelConfig) {
     projectId: config.agentarts_project_id,
     promId: config.agentarts_agentops_aom_prometheus_id
   })
+  const serviceName = buildServiceName(config.agent_resource_id)
   const resource = resourceFromAttributes({
-    "service.name": "AgentArts.default.default",
+    "service.name": serviceName,
     "domain.id": config.agent_domain_id,
     "gen_ai.resource.id": config.agent_resource_id,
     "gen_ai.resource.type": config.resource_type || DEFAULT_RESOURCE_TYPE,
@@ -387,6 +402,7 @@ function initOtel(config: AgentArtsOtelConfig) {
       tracer = tracerProvider.getTracer(SCOPE_NAME, PROBE_VERSION)
       log("[agentarts-dsh] APM (Traces) initialized", {
         endpoint: config.agentarts_agentops_apm_exporter_endpoint,
+        serviceName,
         maxExportBatchSize,
         maxExportBytes
       })
