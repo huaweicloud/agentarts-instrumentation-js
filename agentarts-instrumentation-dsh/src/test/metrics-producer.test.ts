@@ -328,6 +328,68 @@ test("buildStateMetrics：多个 DSH 进程的状态指标由 instance 区分，
   assert.equal(total(ofName(METRIC_NAMES.activeSessions)), 5, "对 instance 求和即为全部进程的活跃会话数")
 })
 
+test("自监控指标：按周期增量上报各通道的导出次数与导出失败次数，空闲周期为 0", async () => {
+  let counters = { trace: { ok: 0, fail: 0 }, metrics: { ok: 0, fail: 0 } }
+  const aggregator = new CallMetricsAggregator({}, millisToHrTime(0))
+  const producer = new GenaiMetricProducer({
+    commonLabels: common,
+    userId: "u1",
+    aggregator,
+    probeExport: { channels: ["trace", "metrics"], counters: () => counters, instanceId: "dsh-1-1000" }
+  })
+  const collect = async () => (await producer.collect()).resourceMetrics.scopeMetrics[0].metrics
+
+  counters = { trace: { ok: 3, fail: 1 }, metrics: { ok: 1, fail: 0 } }
+  const first = await collect()
+  assert.equal(value(first, METRIC_NAMES.probeExportCount, { channel: "trace" }), 4, "导出次数 = 成功 + 失败")
+  assert.equal(value(first, METRIC_NAMES.probeExportFailure, { channel: "trace" }), 1)
+  assert.equal(value(first, METRIC_NAMES.probeExportCount, { channel: "metrics" }), 1)
+  assert.equal(value(first, METRIC_NAMES.probeExportFailure, { channel: "metrics" }), 0)
+  const point = points(first, METRIC_NAMES.probeExportCount, { channel: "trace" })[0]
+  assert.equal(point.attributes[LABELS.channel], "trace")
+  assert.equal(point.attributes[LABELS.instance], "dsh-1-1000", "带 instance：多进程时不会相互覆盖")
+  assert.equal(point.attributes[LABELS.conversationId], "")
+  assert.equal(point.attributes[LABELS.probeVersion], "1.0.2")
+  assert.equal(points(first, METRIC_NAMES.probeExportCount, { channel: "metrics" })[0].attributes[LABELS.channel], "metrics")
+  // 只上报两类计数：没有成功率或缓冲水位之类的指标
+  const probeNames = first.map((m) => m.descriptor.name).filter((name) => name.startsWith("agentarts_probe_"))
+  assert.deepEqual(probeNames.sort(), [METRIC_NAMES.probeExportCount, METRIC_NAMES.probeExportFailure])
+
+  // 下一个周期没有新的导出：增量为 0，而不是重复上报累计值
+  const idle = await collect()
+  assert.equal(value(idle, METRIC_NAMES.probeExportCount, { channel: "trace" }), 0)
+  assert.equal(value(idle, METRIC_NAMES.probeExportFailure, { channel: "trace" }), 0)
+
+  counters = { trace: { ok: 4, fail: 1 }, metrics: { ok: 1, fail: 2 } }
+  const next = await collect()
+  assert.equal(value(next, METRIC_NAMES.probeExportCount, { channel: "trace" }), 1)
+  assert.equal(value(next, METRIC_NAMES.probeExportFailure, { channel: "trace" }), 0)
+  assert.equal(value(next, METRIC_NAMES.probeExportCount, { channel: "metrics" }), 2)
+  assert.equal(value(next, METRIC_NAMES.probeExportFailure, { channel: "metrics" }), 2, "两次重试耗尽的失败")
+})
+
+test("自监控指标：只为启用的通道产出；未提供计数来源时不产出", async () => {
+  const aggregator = new CallMetricsAggregator({}, millisToHrTime(0))
+  const traceOnly = new GenaiMetricProducer({
+    commonLabels: common,
+    userId: "u1",
+    aggregator,
+    probeExport: {
+      channels: ["trace"],
+      counters: () => ({ trace: { ok: 1, fail: 0 }, metrics: { ok: 9, fail: 9 } }),
+      instanceId: "dsh-2-1"
+    }
+  })
+  const metrics = (await traceOnly.collect()).resourceMetrics.scopeMetrics[0].metrics
+  assert.deepEqual(points(metrics, METRIC_NAMES.probeExportCount, { channel: "metrics" }), [], "未启用的通道不产出")
+  assert.equal(value(metrics, METRIC_NAMES.probeExportCount, { channel: "trace" }), 1)
+
+  const none = new GenaiMetricProducer({ commonLabels: common, userId: "u1", aggregator })
+  const names = (await none.collect()).resourceMetrics.scopeMetrics[0].metrics.map((metric) => metric.descriptor.name)
+  assert.equal(names.includes(METRIC_NAMES.probeExportCount), false)
+  assert.equal(names.includes(METRIC_NAMES.probeExportFailure), false)
+})
+
 test("OTLP 序列化冒烟：自定义 Gauge 数据点可被 protobuf 序列化器编码", async (t) => {
   let serializer: { serializeRequest(request: unknown): Uint8Array | undefined } | undefined
   try {

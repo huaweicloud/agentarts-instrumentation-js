@@ -25,6 +25,8 @@ import { CallMetricsAggregator } from "./metrics/aggregator.js"
 import { GenaiMetricProducer } from "./metrics/producer.js"
 import { StateMetricsSampler } from "./metrics/state.js"
 import type { CallMetricEvent } from "./metrics/types.js"
+import { ExportResendBuffer } from "./export-resend.js"
+import type { ResendBufferOptions } from "./export-resend.js"
 import {
   addDropped,
   healthSnapshot,
@@ -37,6 +39,7 @@ import {
   resetHealth,
   setMetricGauges,
   setQueueDepth,
+  setTracePending,
   setSuppressedLogs
 } from "./health.js"
 import type { ChannelName, ProbeHealth } from "./health.js"
@@ -121,6 +124,10 @@ let activeSessionsSupplier: (() => number) | null = null
 let batchSpanProcessor: (SpanProcessor & { _finishedSpans?: unknown[]; _maxQueueSize?: number }) | null = null
 /** 指标 producer（导出失败窗口保留、健康计数用） */
 let metricProducer: GenaiMetricProducer | null = null
+/** 调用链导出失败的内存缓冲（APM 开启时创建；随所属管线一起关闭） */
+let traceResend: ExportResendBuffer | null = null
+/** 已交给导出器、尚未得到最终结果的 span 数（当前管线的导出包装器写入，用于健康快照） */
+let traceInFlightSpans = 0
 /** health.json 的输出路径；未配置时不写文件 */
 let healthFilePath: string | null = null
 let lastHealthWriteTs = 0
@@ -186,7 +193,8 @@ function exportWithRetry<T>(
   label: string,
   describe: () => Record<string, unknown>,
   onSuccess?: () => void,
-  channel?: ChannelName
+  channel?: ChannelName,
+  backoffMs: readonly number[] = EXPORT_RETRY_BACKOFF_MS
 ) {
   let attempt = 0
   const run = () => {
@@ -207,7 +215,7 @@ function exportWithRetry<T>(
         error: result.error?.message || "unknown"
       }
       if (attempt < EXPORT_MAX_ATTEMPTS) {
-        const delay = EXPORT_RETRY_BACKOFF_MS[Math.min(attempt - 1, EXPORT_RETRY_BACKOFF_MS.length - 1)]
+        const delay = backoffMs[Math.min(attempt - 1, backoffMs.length - 1)]
         log(`[agentarts-dsh] ${label} export failed, retrying in ${delay}ms`, detail)
         if (channel) recordExportRetry(channel, result.error)
         // unref：重试定时器不能拖住 DSH 进程退出
@@ -244,6 +252,141 @@ class CountingSpanProcessor implements SpanProcessor {
 
   shutdown() {
     return this.inner.shutdown()
+  }
+}
+
+/** 调用链内存缓冲的默认上限：条数、估算字节、最长缓存时间 */
+export const DEFAULT_RESEND_MAX_SPANS = 4096
+export const DEFAULT_RESEND_MAX_BYTES = 32 * 1024 * 1024
+export const DEFAULT_RESEND_MAX_AGE_MS = 30 * 60_000
+/** 补报的退避：首次等待与上限 */
+export const RESEND_RETRY_MIN_MS = 5_000
+export const RESEND_RETRY_MAX_MS = 60_000
+
+/** 读取调用链内存缓冲的上限（环境变量可覆盖；取非负整数，非法值回退默认） */
+export function resolveResendOptions(env: NodeJS.ProcessEnv = process.env): ResendBufferOptions {
+  const read = (name: string, fallback: number) => {
+    const raw = env[name]
+    if (raw === undefined || raw.trim() === "") return fallback
+    const parsed = Number(raw)
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      logError(`[agentarts-dsh] invalid ${name} "${raw}", using ${fallback}`)
+      return fallback
+    }
+    return Math.floor(parsed)
+  }
+  return {
+    maxSpans: read("AGENTARTS_TRACE_RESEND_MAX_SPANS", DEFAULT_RESEND_MAX_SPANS),
+    maxBytes: Math.max(1024, read("AGENTARTS_TRACE_RESEND_MAX_BYTES", DEFAULT_RESEND_MAX_BYTES)),
+    maxAgeMs: read("AGENTARTS_TRACE_RESEND_MAX_AGE_SECONDS", DEFAULT_RESEND_MAX_AGE_MS / 1000) * 1000,
+    retryMinMs: RESEND_RETRY_MIN_MS,
+    retryMaxMs: RESEND_RETRY_MAX_MS
+  }
+}
+
+/** 多个 span 的估算字节之和 */
+function estimateSpansBytes(spans: readonly ReadableSpan[]): number {
+  let total = 0
+  for (const span of spans) total += estimateSpanBytes(span)
+  return total
+}
+
+/** 调用链导出包装的回调：initOtel 把它们接到日志与健康计数上；测试只关心 onSettled / onBuffered */
+export interface TraceExportHooks {
+  describe: (count: number, chunk?: string) => Record<string, unknown>
+  /** 一次导出调用（可能含多个分块）结束：exportedCount 为其中已成功导出的 span 数 */
+  onSettled: (exportedCount: number, result: ExportResult) => void
+  /** 有 span 进入内存缓冲：buffered 为进入缓冲的数量，dropped 为因缓冲容量不足而丢弃的数量 */
+  onBuffered?: (buffered: number, dropped: number) => void
+  /** 导出中的 span 数变化 */
+  onInFlight?: (count: number) => void
+}
+
+/**
+ * 构造调用链的导出函数：按字节预算分块，每块有界重试；
+ * 重试耗尽后不再丢弃——未成功导出的分块（失败的那一块及其后尚未发送的块）进入内存缓冲，
+ * 等待网络恢复后按先进先出补报。
+ */
+export function createBufferedTraceExport(
+  rawExport: (spans: ReadableSpan[], callback: (result: ExportResult) => void) => void,
+  maxExportBytes: number,
+  resend: ExportResendBuffer,
+  hooks: TraceExportHooks,
+  retryBackoffMs: readonly number[] = EXPORT_RETRY_BACKOFF_MS
+): (spans: ReadableSpan[], callback: (result: ExportResult) => void) => void {
+  let inFlight = 0
+  const setInFlight = (next: number) => {
+    inFlight = next
+    hooks.onInFlight?.(inFlight)
+  }
+  return (spans, callback) => {
+    setInFlight(inFlight + spans.length)
+    const chunks = splitSpansBySize(spans, maxExportBytes)
+    const finish = (exportedCount: number, result: ExportResult, unsent: readonly ReadableSpan[][] = []) => {
+      setInFlight(inFlight - spans.length)
+      if (unsent.length > 0) {
+        let count = 0
+        let dropped = 0
+        for (const chunk of unsent) {
+          count += chunk.length
+          dropped += resend.push(chunk)
+        }
+        hooks.onBuffered?.(count - dropped, dropped)
+      }
+      hooks.onSettled(exportedCount, result)
+      callback(result)
+    }
+    if (chunks.length <= 1) {
+      exportWithRetry(
+        rawExport,
+        spans,
+        (result) => {
+          if (result.code === ExportResultCode.SUCCESS) finish(spans.length, result)
+          else finish(0, result, [spans])
+        },
+        "APM (Traces)",
+        () => hooks.describe(spans.length),
+        undefined,
+        "trace",
+        retryBackoffMs
+      )
+      return
+    }
+    log("[agentarts-dsh] APM (Traces) splitting export by size", {
+      spanCount: spans.length,
+      chunks: chunks.length,
+      maxExportBytes
+    })
+    let index = 0
+    /** 已成功导出的 span 数（分块部分失败时用于精确计数） */
+    let exportedSpans = 0
+    const sendNext = () => {
+      if (index >= chunks.length) {
+        finish(spans.length, { code: ExportResultCode.SUCCESS })
+        return
+      }
+      const chunk = chunks[index]
+      index += 1
+      exportWithRetry(
+        rawExport,
+        chunk,
+        (result) => {
+          if (result.code !== ExportResultCode.SUCCESS) {
+            // 失败的这一块（index - 1）及其后尚未发送的分块都进入缓冲
+            finish(exportedSpans, result, chunks.slice(index - 1))
+            return
+          }
+          exportedSpans += chunk.length
+          sendNext()
+        },
+        "APM (Traces)",
+        () => hooks.describe(chunk.length, `${index}/${chunks.length}`),
+        undefined,
+        "trace",
+        retryBackoffMs
+      )
+    }
+    sendNext()
   }
 }
 
@@ -486,6 +629,7 @@ function initOtel(config: AgentArtsOtelConfig, options: InitOtelOptions = {}): s
   lastHealthWriteTs = 0
   resetHealth(PROBE_VERSION)
   syncedDroppedWindows = 0
+  traceInFlightSpans = 0
   const apmEnabled = config.agentarts_agentops_otel_agent_apm_enable === true
   const aomEnabled = config.agentarts_agentops_otel_agent_aom_enable === true
   if (!apmEnabled && !aomEnabled) {
@@ -551,65 +695,63 @@ function initOtel(config: AgentArtsOtelConfig, options: InitOtelOptions = {}): s
       const apmEndpoint = config.agentarts_agentops_apm_exporter_endpoint
       const origTraceExport = traceExporter.export.bind(traceExporter)
       const maxExportBytes = resolveExportMaxBytes()
+      // 导出重试耗尽后进入内存缓冲，网络恢复后补报；补报的结果同样进入健康计数
+      const resendOptions = resolveResendOptions()
+      const resend = new ExportResendBuffer(
+        (spans, done) => {
+          origTraceExport(spans, (result) => {
+            const ok = result.code === ExportResultCode.SUCCESS
+            if (ok) recordExportSuccess("trace", spans.length)
+            else recordExportRetry("trace", result.error)
+            done(result)
+            if (ok && resend.stats.spans === 0) {
+              log(`[agentarts-dsh] APM (Traces) resend buffer drained; ${resend.stats.resentSpans} span(s) re-sent in total`, {
+                endpoint: redactEndpoint(apmEndpoint)
+              })
+            }
+            syncTraceGauges()
+            scheduleHealthWrite()
+          })
+        },
+        estimateSpansBytes,
+        resendOptions,
+        (count, reason) =>
+          logErrorLimited(
+            "trace-resend-drop",
+            `[agentarts-dsh] APM (Traces) ${count} span(s) dropped from the resend buffer: ${reason}`
+          )
+      )
+      traceResend = resend
+      traceInFlightSpans = 0
       // 一次导出调用（可能含多个分块）的最终结果 → 健康计数；exportedCount 为本次已成功导出的 span 数
       const settleTraceExport = (exportedCount: number, result: ExportResult) => {
         if (result.code === ExportResultCode.SUCCESS) recordExportSuccess("trace", exportedCount)
         else recordExportPartial("trace", exportedCount, result.error)
-        setQueueDepth("trace", traceQueueDepth())
+        syncTraceGauges()
         scheduleHealthWrite()
       }
       // 按字节预算切分：单条 gRPC 消息不会超过服务端接收上限
-      traceExporter.export = (spans: ReadableSpan[], callback: (result: ExportResult) => void) => {
-        const chunks = splitSpansBySize(spans, maxExportBytes)
-        const describe = (count: number, chunk?: string) => ({
-          spanCount: count,
-          chunk,
-          endpoint: redactEndpoint(apmEndpoint)
-        })
-        if (chunks.length <= 1) {
-          exportWithRetry(origTraceExport, spans, (result) => {
-            settleTraceExport(spans.length, result)
-            callback(result)
-          }, "APM (Traces)", () => describe(spans.length), undefined, "trace")
-          return
-        }
-        log("[agentarts-dsh] APM (Traces) splitting export by size", {
-          spanCount: spans.length,
-          chunks: chunks.length,
-          maxExportBytes
-        })
-        let index = 0
-        /** 已成功导出的 span 数（分块部分失败时用于精确计数） */
-        let exportedSpans = 0
-        const sendNext = () => {
-          if (index >= chunks.length) {
-            const result = { code: ExportResultCode.SUCCESS }
-            settleTraceExport(spans.length, result)
-            callback(result)
-            return
+      traceExporter.export = createBufferedTraceExport(
+        origTraceExport,
+        maxExportBytes,
+        resend,
+        {
+          describe: (count, chunk) => ({ spanCount: count, chunk, endpoint: redactEndpoint(apmEndpoint) }),
+          onSettled: settleTraceExport,
+          onBuffered: (buffered, dropped) => {
+            log(`[agentarts-dsh] APM (Traces) ${buffered} span(s) buffered for re-send after export retries were exhausted`, {
+              dropped,
+              buffered: resend.stats.spans
+            })
+            syncTraceGauges()
+          },
+          onInFlight: (count) => {
+            // 只接受当前管线的计数：被替换的旧管线的迟到回调不能覆盖新管线的状态
+            if (traceResend === resend) traceInFlightSpans = count
           }
-          const chunk = chunks[index]
-          index += 1
-          exportWithRetry(
-            origTraceExport,
-            chunk,
-            (result) => {
-              if (result.code !== ExportResultCode.SUCCESS) {
-                settleTraceExport(exportedSpans, result)
-                callback(result)
-                return
-              }
-              exportedSpans += chunk.length
-              sendNext()
-            },
-            "APM (Traces)",
-            () => describe(chunk.length, `${index}/${chunks.length}`),
-            undefined,
-            "trace"
-          )
-        }
-        sendNext()
-      }
+        },
+        EXPORT_RETRY_BACKOFF_MS
+      )
       const maxExportBatchSize = resolveExportBatchSize()
       const batchProcessor = new BatchSpanProcessor(traceExporter, {
         maxExportBatchSize,
@@ -634,7 +776,13 @@ function initOtel(config: AgentArtsOtelConfig, options: InitOtelOptions = {}): s
         maxExportBytes,
         exportTimeoutMs: EXPORT_TIMEOUT_MS,
         maxAttempts: EXPORT_MAX_ATTEMPTS,
-        retryBackoffMs: EXPORT_RETRY_BACKOFF_MS
+        retryBackoffMs: EXPORT_RETRY_BACKOFF_MS,
+        // 重试耗尽后的内存缓冲：条数 / 估算字节 / 最长缓存时间；maxSpans 为 0 表示关闭
+        resendBuffer: {
+          maxSpans: resendOptions.maxSpans,
+          maxBytes: resendOptions.maxBytes,
+          maxAgeMs: resendOptions.maxAgeMs
+        }
       })
     } catch (error) {
       logError("[agentarts-dsh] APM init failed:", error)
@@ -742,6 +890,8 @@ function initOtel(config: AgentArtsOtelConfig, options: InitOtelOptions = {}): s
         maxUserCardinality: settings.maxUserCardinality,
         maxSeriesPerWindow: settings.maxSeriesPerWindow
       })
+      // 采样器同时提供进程级实例标识：状态类指标与探针自监控指标共用同一个，两者的 instance 一致
+      const sampler = new StateMetricsSampler(settings.stateScope)
       const producer = new GenaiMetricProducer({
         commonLabels: {
           resource_id: config.agent_resource_id ?? "",
@@ -754,13 +904,26 @@ function initOtel(config: AgentArtsOtelConfig, options: InitOtelOptions = {}): s
         scope: { name: SCOPE_NAME, version: PROBE_VERSION },
         state: settings.stateMetrics
           ? {
-              sampler: new StateMetricsSampler(settings.stateScope),
+              sampler,
               activeSessions: () => activeSessionsSupplier?.() ?? 0
             }
           : undefined,
         onStateError: (error) => {
           noteObserverError(error)
           logErrorLimited("state-metrics", "[agentarts-dsh] state metrics sampling failed (call metrics unaffected):", error)
+        },
+        // 探针自监控指标：本周期各通道的导出次数与导出失败次数（周期增量），经 AOM 通道上报；
+        // 只上报计数，成功率与缓冲水位不作为指标上报
+        probeExport: {
+          channels: apmEnabled ? ["trace", "metrics"] : ["metrics"],
+          counters: () => {
+            const { trace, metrics } = healthSnapshot().channels
+            return {
+              trace: { ok: trace.exportOk, fail: trace.exportFail },
+              metrics: { ok: metrics.exportOk, fail: metrics.exportFail }
+            }
+          },
+          instanceId: sampler.instanceId
         }
       })
       metricProducer = producer
@@ -813,19 +976,32 @@ function traceQueueDepth(): number {
 /** 已同步到健康计数的「指标窗口丢弃数」，用于按增量累加 */
 let syncedDroppedWindows = 0
 
-/** 把指标管道的内部计数同步到健康快照 */
-function syncMetricGauges() {
+/**
+ * 把指标管道的内部计数同步到健康快照。
+ * 默认取当前管线；关闭流程传入关闭开始时捕获的引用——await 之后模块级变量可能已经指向新管线。
+ */
+function syncMetricGauges(
+  metrics: CallMetricsAggregator | null = callMetrics,
+  producer: GenaiMetricProducer | null = metricProducer
+) {
   setMetricGauges({
-    ...(callMetrics ? callMetrics.stats : {}),
-    pendingWindows: metricProducer?.pendingWindowCount ?? 0,
-    resentWindows: metricProducer?.resentWindowCount ?? 0
+    ...(metrics ? metrics.stats : {}),
+    pendingWindows: producer?.pendingWindowCount ?? 0,
+    resentWindows: producer?.resentWindowCount ?? 0
   })
   // 指标通道的「队列深度」即等待重发的窗口数；丢弃数按 producer 的增量累加
-  setQueueDepth("metrics", metricProducer?.pendingWindowCount ?? 0)
-  const dropped = metricProducer?.droppedWindowCount ?? syncedDroppedWindows
+  setQueueDepth("metrics", producer?.pendingWindowCount ?? 0)
+  const dropped = producer?.droppedWindowCount ?? 0
   if (dropped > syncedDroppedWindows) addDropped("metrics", dropped - syncedDroppedWindows)
   syncedDroppedWindows = Math.max(syncedDroppedWindows, dropped)
   setSuppressedLogs(suppressedLogCount())
+}
+
+/** 把 trace 通道的队列深度、导出中数量与内存缓冲（等待补报 / 已补报）状态同步到健康快照 */
+function syncTraceGauges() {
+  setQueueDepth("trace", traceQueueDepth())
+  const stats = traceResend?.stats
+  setTracePending(traceInFlightSpans, stats?.spans ?? 0, stats?.resentSpans ?? 0)
 }
 
 /** 健康快照的落盘节流间隔 */
@@ -852,7 +1028,7 @@ function scheduleHealthWrite(force = false) {
 /** 进程内健康快照（深拷贝）：通道是否在工作、发了多少、丢了多少、最近一次成功 / 失败 */
 export function getHealth(): ProbeHealth {
   syncMetricGauges()
-  setQueueDepth("trace", traceQueueDepth())
+  syncTraceGauges()
   return healthSnapshot()
 }
 
@@ -1982,14 +2158,23 @@ async function shutdownOtel(token?: symbol) {
     return
   }
   pipelineToken = null
+  const startedAt = Date.now()
   const provider = tracerProvider
   const meter = meterProvider
+  // 关闭过程是异步的：await 之后只能使用这里捕获的引用。重新初始化或新实例接管时，
+  // 模块级变量可能已经指向新管线，旧管线的收尾不能再去读写它们（否则会清掉新管线的 producer，
+  // 使新管线的指标失败重发失效）。
+  const producer = metricProducer
+  const metrics = callMetrics
+  const resend = traceResend
   tracerProvider = null
   tracer = null
   meterProvider = null
   legacyInstruments = null
   callMetrics = null
+  metricProducer = null
   batchSpanProcessor = null
+  traceResend = null
   activeSessionsSupplier = null
   const promises: Promise<void>[] = []
   if (provider) {
@@ -2021,15 +2206,26 @@ async function shutdownOtel(token?: symbol) {
     )
   }
   await Promise.allSettled(promises)
+  // 调用链：在关闭预算内尽力补报内存缓冲里的 span；仍未能发出的明确记为丢弃
+  if (resend && resend.stats.spans > 0) {
+    await resend.flush(Math.max(0, SHUTDOWN_TIMEOUT_MS - (Date.now() - startedAt)))
+  }
+  const lostSpans = resend?.close("shutdown before a successful re-send") ?? 0
+  if (lostSpans > 0) {
+    logError(
+      `[agentarts-dsh] ${lostSpans} span(s) failed to export and could not be re-sent before shutdown; their data is lost`
+    )
+  }
   // 关闭时仍未能重发的指标窗口只能丢弃：明确写出丢弃量，不静默
-  const dropped = metricProducer?.discardPending("shutdown before a successful re-export") ?? 0
+  const dropped = producer?.discardPending("shutdown before a successful re-export") ?? 0
   if (dropped > 0) {
     logError(`[agentarts-dsh] ${dropped} metric window(s) failed to export and could not be re-sent before shutdown; their data is lost`)
   }
-  syncMetricGauges()
+  // 期间已有新管线接管：健康快照与 health.json 属于新管线，不再用旧管线的计数覆盖
+  if (pipelineToken !== null) return
+  syncMetricGauges(metrics, producer)
   log("[agentarts-dsh] OTel shutdown complete;", healthSummaryLine())
   scheduleHealthWrite(true)
-  metricProducer = null
 }
 
 /**

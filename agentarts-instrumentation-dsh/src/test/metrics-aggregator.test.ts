@@ -217,7 +217,7 @@ test("基数上限：旧会话连续多个周期不活跃后被淘汰，新会�
 test("error_type：DSH LLM_FAILURE_CODES 全量码都有明确分类，且取值都在受控枚举内", () => {
   // 来源：@deepseek-ai/dsh-llm/src/error.ts（LLM_FAILURE_CODES）
   const dshCodes = [
-    "ABORTED", "ACCOUNT_QUOTA", "ACCOUNT_SIGN_IN_REQUIRED",
+    "ABORTED", "ABORTED_BEFORE_DISPATCH", "ACCOUNT_QUOTA", "ACCOUNT_SIGN_IN_REQUIRED",
     "ACCOUNT_TOKEN_INVALID", "AUTH", "CLIENT_UPGRADE_REQUIRED", "CONTENT_REFUSED",
     "CONTEXT_WINDOW_EXCEEDED", "DISCOVERY_FAILED",
     "DISCOVERY_UNSUPPORTED", "DUPLICATE_ADAPTER", "DUPLICATE_DIRECTORY", "DUPLICATE_DISCOVERY",
@@ -233,7 +233,7 @@ test("error_type：DSH LLM_FAILURE_CODES 全量码都有明确分类，且取值
   ]
   for (const code of dshCodes) {
     const type = classifyErrorType("LLM", code)
-    if (code === "ABORTED") {
+    if (code === "ABORTED" || code === "ABORTED_BEFORE_DISPATCH") {
       assert.equal(type, undefined, "用户取消不计入错误")
       continue
     }
@@ -301,6 +301,8 @@ test("error_type：工具与记忆失败按调用类型归类，未识别码与�
   )
   assert.equal(classifyErrorType("TOOL", "PLUGIN_UNLOADED"), "internal_error")
   assert.equal(classifyErrorType("MEMORY", "INTERRUPTED"), "internal_error", "harness 中断码不区分调用类型")
+  assert.equal(classifyErrorType("LLM", "ABORTED_BEFORE_DISPATCH"), undefined, "请求发出前被取消同样不计入错误")
+  assert.equal(classifyErrorType("AGENT", "ABORTED_BEFORE_DISPATCH"), undefined, "turn 级的提前取消同样不计入错误")
 })
 
 test("truncateUtf8：按 UTF-8 字节截断，结果不超过上限且不截断多字节字符", () => {

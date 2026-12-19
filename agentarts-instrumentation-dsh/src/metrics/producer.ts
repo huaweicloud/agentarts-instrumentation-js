@@ -59,6 +59,22 @@ export interface StateMetricsSource {
   activeSessions: () => number
 }
 
+/** 探针自身的上报通道 */
+export type ProbeChannel = "trace" | "metrics"
+
+/** 探针自身导出行为的计数：自监控指标的数据来源 */
+export interface ProbeExportCountersSource {
+  /** 本管线启用的上报通道（只为它们产出指标） */
+  channels: ProbeChannel[]
+  /**
+   * 每个通道自启动以来的累计值：ok 为成功的导出调用次数，
+   * fail 为重试耗尽后仍失败的导出调用次数
+   */
+  counters: () => Record<ProbeChannel, { ok: number; fail: number }>
+  /** 进程级实例标识：与状态类指标一致，区分同一用户同时运行的多个 DSH 进程 */
+  instanceId: string
+}
+
 export interface GenaiMetricProducerOptions {
   /** 进程内恒定的公共 Label */
   commonLabels: CommonLabels
@@ -70,6 +86,8 @@ export interface GenaiMetricProducerOptions {
   state?: StateMetricsSource
   /** 状态类指标采样 / 构造失败时的回调（调用类指标不受影响，仍正常导出） */
   onStateError?: (error: unknown) => void
+  /** 未提供时不上报探针自监控指标 */
+  probeExport?: ProbeExportCountersSource
 }
 
 const INT = ValueType.INT
@@ -311,6 +329,50 @@ export function groupGaugeMetrics(points: MetricPoint[], startTime: HrTime, endT
   return metrics
 }
 
+/** 各通道在一个周期内的导出增量 */
+export type ProbeExportDeltas = Record<ProbeChannel, { exports: number; failures: number }>
+
+/**
+ * 探针自监控指标：本周期内各通道的导出次数与导出失败次数（周期增量 Gauge）。
+ * 只上报这两类计数；成功率与缓冲水位不上报，可在本机的 health.json 与日志摘要里查看。
+ */
+export function buildProbeExportMetrics(
+  common: CommonLabels,
+  userId: string,
+  source: ProbeExportCountersSource,
+  deltas: ProbeExportDeltas,
+  startTime: HrTime,
+  endTime: HrTime
+): MetricData[] {
+  const points: MetricPoint[] = []
+  for (const channel of source.channels) {
+    const delta = deltas[channel] ?? { exports: 0, failures: 0 }
+    const attributes: Attributes = {
+      [LABELS.resourceId]: common.resource_id,
+      [LABELS.resourceType]: common.resource_type,
+      [LABELS.userId]: userId,
+      [LABELS.conversationId]: "",
+      [LABELS.projectId]: common.agentarts_project_id,
+      [LABELS.probeVersion]: common.probe_version,
+      [LABELS.instance]: source.instanceId,
+      [LABELS.channel]: channel
+    }
+    points.push({
+      name: METRIC_NAMES.probeExportCount,
+      value: Math.max(0, Math.trunc(delta.exports)),
+      attributes,
+      valueType: INT
+    })
+    points.push({
+      name: METRIC_NAMES.probeExportFailure,
+      value: Math.max(0, Math.trunc(delta.failures)),
+      attributes,
+      valueType: INT
+    })
+  }
+  return groupGaugeMetrics(points, startTime, endTime)
+}
+
 /** 等待合并重发的窗口数上限：超过后整体丢弃并计数（连续长时间导出失败才会触发） */
 export const MAX_PENDING_WINDOWS = 50
 
@@ -335,6 +397,8 @@ export class GenaiMetricProducer implements MetricProducer {
   private issuedCarry = 0
   /** 最近一次丢弃待重发窗口的原因 */
   private discardReason: string | null = null
+  /** 上一次采集时的探针导出累计值：用于计算本周期的增量 */
+  private lastProbeCounters: Record<ProbeChannel, { ok: number; fail: number }> | null = null
 
   constructor(private readonly options: GenaiMetricProducerOptions) {
     this.scope = options.scope ?? { name: "agentarts-instrumentation-dsh" }
@@ -408,6 +472,27 @@ export class GenaiMetricProducer implements MetricProducer {
     return merged
   }
 
+  /** 取走本周期的探针导出增量（导出次数 / 导出失败次数），并记下本次的累计值 */
+  private takeProbeExportMetrics(
+    source: ProbeExportCountersSource,
+    startTime: HrTime,
+    endTime: HrTime
+  ): MetricData[] {
+    const current = source.counters()
+    const previous = this.lastProbeCounters
+    this.lastProbeCounters = current
+    const deltas = {} as ProbeExportDeltas
+    for (const channel of source.channels) {
+      const now = current[channel] ?? { ok: 0, fail: 0 }
+      const before = previous?.[channel] ?? { ok: 0, fail: 0 }
+      deltas[channel] = {
+        exports: now.ok + now.fail - (before.ok + before.fail),
+        failures: now.fail - before.fail
+      }
+    }
+    return buildProbeExportMetrics(this.options.commonLabels, this.options.userId, source, deltas, startTime, endTime)
+  }
+
   async collect(): Promise<CollectionResult> {
     const endTime = nowHrTime()
     // 本次交给导出器的窗口：构造失败时据此把已取走的数据留给下一次重发
@@ -432,6 +517,15 @@ export class GenaiMetricProducer implements MetricProducer {
           )
         } catch (error) {
           // 状态类指标只是附加信息：采样或构造失败不能带走已取走的调用指标窗口
+          this.options.onStateError?.(error)
+        }
+      }
+      const probe = this.options.probeExport
+      if (probe) {
+        try {
+          metrics.push(...this.takeProbeExportMetrics(probe, snapshot.startTime, endTime))
+        } catch (error) {
+          // 自监控指标同样只是附加信息：构造失败不能带走已取走的调用指标窗口
           this.options.onStateError?.(error)
         }
       }

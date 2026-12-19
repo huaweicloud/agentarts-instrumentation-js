@@ -36,7 +36,10 @@ export const METRIC_NAMES = {
   activeSessions: "agent_active_sessions",
   instances: "agent_instances",
   cpuUtilization: "agent_cpu_utilization_ratio",
-  memoryUtilization: "agent_memory_utilization_ratio"
+  memoryUtilization: "agent_memory_utilization_ratio",
+  // 探针自监控：只上报导出次数与导出失败次数两类计数
+  probeExportCount: "agentarts_probe_export_count",
+  probeExportFailure: "agentarts_probe_export_failure_count"
 } as const
 
 /** 指标描述（随 MetricDescriptor 上报） */
@@ -52,7 +55,10 @@ export const METRIC_DESCRIPTIONS = {
   [METRIC_NAMES.activeSessions]: "Number of sessions with a turn in progress",
   [METRIC_NAMES.instances]: "Number of running agent instances reported by this process",
   [METRIC_NAMES.cpuUtilization]: "CPU utilization of the agent process, 0 to 1",
-  [METRIC_NAMES.memoryUtilization]: "Memory utilization of the agent process, 0 to 1"
+  [METRIC_NAMES.memoryUtilization]: "Memory utilization of the agent process, 0 to 1",
+  [METRIC_NAMES.probeExportCount]: "Number of probe export calls completed in the current export interval",
+  [METRIC_NAMES.probeExportFailure]:
+    "Number of probe export calls that failed after retries in the current export interval"
 } as const
 
 /**
@@ -86,7 +92,8 @@ export const LABELS = {
   usageType: "usage_type",
   errorType: "error_type",
   le: "le",
-  instance: "instance"
+  instance: "instance",
+  channel: "channel"
 } as const
 
 /**

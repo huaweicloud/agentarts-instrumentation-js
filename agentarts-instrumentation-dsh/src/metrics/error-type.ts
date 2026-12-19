@@ -7,8 +7,14 @@ import type { ErrorType, SpanKind } from "./types.js"
  *
  * 用户取消（AbortSignal 触发）不是调用失败：调用仍然计数并计入耗时，
  * 但不进入 genai_call_errors_count，避免错误率告警因用户主动取消而误报。
+ * ABORTED_BEFORE_DISPATCH 是 DSH 在请求发往模型之前就被取消时的失败码，同样属于用户取消。
  */
-export const NON_ERROR_CODES: ReadonlySet<string> = new Set(["ABORTED", "ABORT_ERR", "ABORTERROR"])
+export const NON_ERROR_CODES: ReadonlySet<string> = new Set([
+  "ABORTED",
+  "ABORT_ERR",
+  "ABORTERROR",
+  "ABORTED_BEFORE_DISPATCH"
+])
 
 /**
  * 协调器在 harness 生命周期中断时合成的失败码：会话被替代、步骤被新步骤顶替、插件卸载。

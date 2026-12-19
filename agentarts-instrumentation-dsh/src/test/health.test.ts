@@ -14,6 +14,7 @@ import {
   resetHealth,
   setMetricGauges,
   setQueueDepth,
+  setTracePending,
   setSuppressedLogs
 } from "../health.js"
 import { REDACTED_PLACEHOLDER, setRedactedValues } from "../logger.js"
@@ -55,7 +56,7 @@ test("trace 通道：入队、导出成功 / 失败、重试与时间戳", () =>
   assert.ok(failed.lastFailureTs! >= failed.lastSuccessTs!)
 })
 
-test("trace 丢弃量：入队 − 已导出 − 当前队列深度，队列清空后仍保留历史丢弃量", () => {
+test("trace 丢弃量：入队 − 已导出 − 当前队列深度（扣除导出中与待补报），队列清空后仍保留历史丢弃量", () => {
   resetHealth("t", 0)
   recordExportEnqueued("trace", 100)
   setQueueDepth("trace", 10)
@@ -70,6 +71,25 @@ test("trace 丢弃量：入队 − 已导出 − 当前队列深度，队列清�
   resetHealth("t", 0)
   recordExportSuccess("trace", 5)
   assert.equal(healthSnapshot().channels.trace.dropped, 0)
+})
+
+test("trace 丢弃量：导出中与等待补报的 span 不计为丢弃，离开缓冲且未导出时才计为丢弃", () => {
+  resetHealth("t", 0)
+  recordExportEnqueued("trace", 100)
+  // 64 条正在导出、36 条还在队列里：此时没有任何丢失
+  setQueueDepth("trace", 36)
+  setTracePending(64, 0, 0)
+  assert.equal(healthSnapshot().channels.trace.dropped, 0, "导出中的 span 不是丢弃")
+  // 这 64 条导出失败，进入内存缓冲等待补报：仍然不是丢失
+  setTracePending(0, 64, 0)
+  assert.equal(healthSnapshot().channels.trace.dropped, 0, "等待补报的 span 不是丢弃")
+  // 补报成功 40 条，其余 24 条因超过缓存时限被丢弃
+  recordExportSuccess("trace", 40)
+  setTracePending(0, 0, 40)
+  const trace = healthSnapshot().channels.trace
+  assert.equal(trace.dropped, 24)
+  assert.equal(trace.buffered, 0)
+  assert.equal(trace.resent, 40)
 })
 
 test("metrics 通道：分块部分成功时 exported 计入已成功的部分，整体记一次失败", () => {
@@ -127,7 +147,7 @@ test("healthSummaryLine：一行内包含两条通道的关键计数", () => {
   recordExportFailure("metrics", new Error("x"))
   setMetricGauges({ pendingWindows: 2 })
   const line = healthSummaryLine()
-  assert.match(line, /trace\[ok=1 fail=0 retries=0 exported=3 dropped=0 queue=0\]/)
+  assert.match(line, /trace\[ok=1 fail=0 retries=0 exported=3 dropped=0 queue=0 buffered=0 resent=0\]/)
   assert.match(line, /metrics\[ok=0 fail=1 retries=0 exported=0 dropped=0 pending=2\]/)
   assert.match(line, /observer\[errors=0\]/)
 })

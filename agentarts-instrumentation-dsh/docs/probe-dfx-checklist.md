@@ -31,7 +31,7 @@ DSH 探针不是 import hook / javaagent 式的自动插桩，而是运行在 DS
 5. **凭据最小暴露**：凭据只进入 gRPC metadata；登记为敏感值后任何日志参数都会被替换为 `***`；
    端点 userinfo 在日志里脱敏；告警信息不回显凭据；内容采集有总开关且支持热关闭。
 6. **可回归、可回滚**：`dsh plugin add / remove` 即安装 / 卸载；插件卸载（含热重载）时解除监听、flush 并关闭管线；
-   193 个单元测试覆盖配置、导出、聚合、协调器与各项 DFX 保护。
+   206 个单元测试覆盖配置、导出、聚合、协调器与各项 DFX 保护。
 
 ## 2. 参考架构（DSH 版：数据面 / 控制面）
 
@@ -47,7 +47,7 @@ DSH 宿主进程
 │    ├─ otel-reporter.ts：EventRecord → invoke_agent / react step / chat / execute_tool span
 │    └─ metrics/aggregator.ts：调用结束时即时累计（周期增量，双缓冲窗口，基数 / 序列 / 字节上限）
 ├─ 导出面（SDK 后台定时器）
-│    ├─ TracePipeline：BatchSpanProcessor（队列 2048）→ 按 64 条 / 3 MiB 分批 → 有界重试 → 丢弃可观测
+│    ├─ TracePipeline：BatchSpanProcessor（队列 2048）→ 按 64 条 / 3 MiB 分批 → 有界重试 → 失败批次内存缓冲补报 → 丢弃可观测
 │    └─ MetricsPipeline：PeriodicExportingMetricReader → GenaiMetricProducer → 按数据点分批 → 有界重试
 │                                                             └─ 失败窗口保留，合并进下一窗口重发
 └─ 控制面 / 观测面
@@ -87,12 +87,12 @@ DSH 宿主进程
 | 项 | 优先级 | 状态 | 说明与证据 |
 |---|---|---|---|
 | 有界队列 | P0 | ✅ | trace：队列 2048 条，单批 64 条 / 3 MiB；metrics：单批 5000 个数据点。队列满时 SDK 丢弃新 span，探针按「入队 − 已导出 − 队列深度」推导丢弃量写入 `health.json`，SDK 的 WARN 也会进入日志 |
-| 有限重试 | P0 | ✅ | 每批最多 3 次，退避 2s / 8s，单次超时 30s；耗尽后 `export FAILED` 日志含端点、错误码与错误信息，便于排查端点 / 凭据 / 网络（`exportWithRetry`） |
+| 有限重试 | P0 | ✅ | 每批最多 3 次，退避 2s / 8s，单次超时 30s；耗尽后 `export FAILED` 日志含端点、错误码与错误信息，便于排查端点 / 凭据 / 网络（`exportWithRetry`）；调用链重试耗尽的批次进入内存缓冲（`src/export-resend.ts`），网络恢复后按先进先出补报，不立即丢弃 |
 | 重试恢复可观察 | P0 | ✅ | 重试与最终成功都有日志并带 `attempt`；`health.json` 记录累计重试次数与最近一次失败原因 |
 | Metrics 失败窗口保留 | P0 | ✅ | 导出失败的窗口进入待重发队列，下一次采集时与新窗口合并重发（至少一次语义：平台已入库但回调报告失败时可能重复计数）；最多保留 50 个原始窗口，超过后丢弃并计数；关闭时仍未能重发的窗口明确记录为丢弃（`GenaiMetricProducer.settle`） |
 | 高基数防护 | P0 | ✅ | `conversation_id` / `user_id` 各有基数上限（默认 100，超限归并 `other`，长期不活跃的取值被淘汰）；单窗口序列总数上限（默认 2000，超限折叠到 `other`）；Label 取值 128 字节上限（超长截断并加省略号）；三类折叠 / 截断都有计数 |
 | 优雅关闭与 flush | P0 | ✅ | 卸载时收尾进行中的 span，两通道各自完成最后一次导出；超时与失败都有日志；`health.json` 写入最终快照 |
-| 进程异常退出语义 | P0 | ⚠️ | 已声明：插件卸载（含热重载）会 flush；进程被强杀或崩溃时，丢失导出队列中尚未导出的 span（最多 2048 条）、当前指标窗口（最多一个周期）与待重发窗口。不做磁盘 spool（有意取舍）。Ctrl+C 是否触发插件卸载取决于 DSH 宿主 |
+| 进程异常退出语义 | P0 | ⚠️ | 已声明：插件卸载（含热重载）会 flush；进程被强杀或崩溃时，丢失导出队列中尚未导出的 span（最多 2048 条）、内存缓冲中待补报的 span（最多 4096 条 / 32 MiB）、当前指标窗口（最多一个周期）与待重发窗口。不做磁盘 spool（有意取舍）。Ctrl+C 是否触发插件卸载取决于 DSH 宿主 |
 | 过载降级 | P1 | ❌ | 没有采样或按优先级丢弃 |
 
 ### D. 可观测性 / 自监控
@@ -101,10 +101,10 @@ DSH 宿主进程
 |---|---|---|---|
 | 启动摘要 | P0 | ✅ | `OTel init config` 与 `APM (Traces) initialized` / `AOM (Metrics) initialized` 输出通道开关、脱敏后的端点、协议、导出超时、重试次数与退避、导出周期、队列与批次上限、基数上限；不输出凭据 |
 | 禁用原因明确 | P0 | ✅ | `collection is disabled` / `not configured, plugin stays idle (incomplete: APM (endpoint + token), ...)`；`validateConfig` 对拼错键、缺失项、越界值、含控制字符的凭据逐项告警；通道初始化失败有独立日志 |
-| 健康计数 | P0 | ✅ | `src/health.ts`：trace 与 metrics 各有 `enqueued / exported / exportOk / exportFail / retries / dropped / queueDepth / lastSuccessTs / lastFailureTs / lastError`；metrics 另有 `pendingWindows / resentWindows / foldedOther / seriesCapFolded / labelsTruncated`；observer 有 `errors / lastError / suppressedLogs` |
+| 健康计数 | P0 | ✅ | `src/health.ts`：trace 与 metrics 各有 `enqueued / exported / exportOk / exportFail / retries / dropped / queueDepth / inFlight / buffered / resent / lastSuccessTs / lastFailureTs / lastError`（`inFlight / buffered / resent` 用于 trace：导出中、内存缓冲待补报、已补报成功的 span 数）；metrics 另有 `pendingWindows / resentWindows / foldedOther / seriesCapFolded / labelsTruncated`；observer 有 `errors / lastError / suppressedLogs` |
 | 关键节点汇总日志 | P0 | ✅ | 每次指标导出的 `exporting` 行附带一行健康摘要；关闭时输出 `OTel shutdown complete; health: ...`；导出最终失败、待重发窗口被丢弃都有明确日志 |
 | 告警限频 | P0 | ✅ | 协调器的告警按事件类型限频（60 秒窗口只输出第一条，窗口结束后的第一条注明抑制条数），DSH 主日志与文件日志同步限频；上报层的异常按位置限频；被抑制条数计入 `observer.suppressedLogs` |
-| 可查询接口 | P0 | ✅ | 进程内 `getHealth()`；运行期间每次导出后更新 `<outputDir>/health.json`，不必翻日志即可判断通道状态 |
+| 可查询接口 | P0 | ✅ | 进程内 `getHealth()`；运行期间每次导出后更新 `<outputDir>/health.json`，不必翻日志即可判断通道状态；各通道的导出次数与导出失败次数另作为周期增量指标经 AOM 上报（`agentarts_probe_export_count` / `agentarts_probe_export_failure_count`），可在平台上对导出失败告警 |
 | 诊断审计模式 | P1 | ✅ | `features.debug` 输出每个数据点的 Label 与取值、step 事件时间戳、span 创建明细 |
 
 ### E. 安全与隐私
@@ -124,7 +124,7 @@ DSH 宿主进程
 | 项 | 优先级 | 状态 | 说明与证据 |
 |---|---|---|---|
 | 异步导出 | P0 | ✅ | trace 批处理 + 后台导出；指标按窗口聚合，每个周期导出一次，不逐事件上报 |
-| 内存封顶 | P0 | ⚠️ | 导出队列条数、单批字节、单窗口序列数、Label 字节、待重发窗口数都有硬上限。缺口：单个 span 的属性长度没有上限，内容采集开启时超大工具结果会完整进入 span |
+| 内存封顶 | P0 | ⚠️ | 导出队列条数、单批字节、调用链内存缓冲（条数与估算字节）、单窗口序列数、Label 字节、待重发窗口数都有硬上限。缺口：单个 span 的属性长度没有上限，内容采集开启时超大工具结果会完整进入 span |
 | 日志上限 | P0 | ✅ | 错误与告警限频；每条 span 的明细日志只在 debug 级别输出；日志按天切分并按 `logRetentionDays` 清理 |
 | 不做无谓深拷贝 | P0 | ✅ | 只在导出前按 JSON 估算字节做分批，事件回调里没有序列化 |
 | 基准测试门禁 | P1 | ❌ | 没有延迟、CPU、内存、启动与关闭时长的基线 |
@@ -143,7 +143,7 @@ DSH 宿主进程
 
 | 项 | 优先级 | 状态 | 说明与证据 |
 |---|---|---|---|
-| 单元测试覆盖 | P0 | ✅ | 193 个用例（`node --test`）：配置加载与校验、环境变量、导出重试与分批、聚合与基数、producer、协调器口径、映射、脱敏、限频、失败窗口保留、投影回退、健康计数 |
+| 单元测试覆盖 | P0 | ✅ | 206 个用例（`node --test`）：配置加载与校验、环境变量、导出重试与分批、失败批次内存缓冲与补报、聚合与基数、producer、自监控指标、协调器口径、映射、脱敏、限频、失败窗口保留、投影回退、健康计数 |
 | 故障注入测试 | P0 | ⚠️ | 已覆盖：导出失败 / 重试耗尽 / 重试后成功、状态指标采样抛错、采集构造失败、畸形事件负载。缺口：阻塞型 exporter、shutdown 抛异常、导出超时的注入用例 |
 | 契约测试 | P0 | ✅ | 指标名、公共 Label、`le` 边界、`error_type` 受控枚举与失败码映射、span 公共属性都有断言 |
 | 安全测试 | P0 | ✅ | 断言 token / access code 不出现在日志文件、告警不回显凭据、CR / LF 被清理、端点 userinfo 脱敏 |
@@ -177,7 +177,7 @@ DSH 宿主进程
 | # | 问题 | DSH 探针的回答 |
 |---|---|---|
 | 1 | 全新环境一条命令能安装、生效、卸载 / 回滚吗？ | 能：`dsh plugin add` 安装，配置脚本或环境变量写入接入信息后重启生效，`dsh plugin remove` 卸载；回滚即安装旧版本产物 |
-| 2 | 断网 10 分钟，宿主延迟 / 内存是否仍然有界，丢弃量是否可见？ | 是：导出在后台定时器上进行，重试有界；trace 队列 2048 条封顶，溢出量见 `health.json` 的 `trace.dropped`；指标窗口合并重发，最多保留 50 个 |
+| 2 | 断网 10 分钟，宿主延迟 / 内存是否仍然有界，丢弃量是否可见？ | 是：导出在后台定时器上进行，重试有界；trace 队列 2048 条封顶，溢出量见 `health.json` 的 `trace.dropped`；重试耗尽的 span 进入内存缓冲（最多 4096 条 / 32 MiB，缓存 30 分钟），网络恢复后补报；指标窗口合并重发，最多保留 50 个 |
 | 3 | trace / metrics 各自丢了什么、丢了多少、为什么丢，能否从日志或 `health()` 得到？ | 能：`getHealth()` / `health.json` 的 `dropped`、`exportFail`、`lastError`；日志有 `export FAILED` 与待重发窗口丢弃记录 |
 | 4 | 启动摘要能否回答「开没开、连哪里、参数是什么、为什么没开」？ | 能：通道开关、脱敏端点、协议、超时、重试、周期、上限；未开启时说明缺少哪些必填项 |
 | 5 | 投影 / 派生 / observer 异常是否绝不影响宿主与另一通道？ | 是：每层独立捕获；映射失败回退而不丢事件；状态指标失败不影响调用指标；一路通道初始化失败不影响另一路 |
@@ -244,10 +244,12 @@ DSH 宿主进程
 | 补齐项 | 实现 |
 |---|---|
 | 健康计数、汇总日志、可查询接口 | 新增 `src/health.ts`；`health.json` 与 `getHealth()` |
+| 自监控指标上报 | `GenaiMetricProducer` 的 `probeExport`：导出次数与导出失败次数按周期增量经 AOM 上报 |
 | 凭据强制脱敏、端点脱敏、告警限频 | `src/logger.ts`；协调器与上报层接入 |
 | 指标失败窗口保留重发 | `GenaiMetricProducer.settle` 与 `mergeSnapshots` |
+| 调用链失败批次内存缓冲与补报 | `src/export-resend.ts`；`createBufferedTraceExport`（`otel-reporter.ts`） |
 | 单窗口序列总数上限、Label 字节上限 | `CallMetricsAggregator`（新配置键 `metrics.maxSeriesPerWindow`） |
-| 初始化失败隔离、重复初始化保护、同进程冲突接管 | `src/plugin.ts`、`initOtel` / `shutdownOtel` 的归属令牌 |
+| 初始化失败隔离、重复初始化保护、同进程冲突接管 | `src/plugin.ts`、`initOtel` / `shutdownOtel` 的归属令牌；`shutdownOtel` 在 await 之后只使用关闭开始时捕获的引用，不再清掉新管线的 producer |
 | 投影失败回退 | `src/mapping.ts` 对畸形输入设防 |
 | 状态指标异常隔离 | `GenaiMetricProducer.collect` |
 | 导出超时与重试总时长对齐、重试定时器 unref | `EXPORT_TOTAL_DEADLINE_MS` |
@@ -262,4 +264,4 @@ npm run build   # tsc + esbuild，重新生成 dist/plugin.mjs
 npm test        # node --test dist/test/*.test.js
 ```
 
-本次提交：`tsc` 与 esbuild 构建通过，`dist/plugin.mjs` 已重新构建；全量 193 个测试通过（此前 167 个）。
+本次提交：`tsc` 与 esbuild 构建通过，`dist/plugin.mjs` 已重新构建；全量 206 个测试通过（此前 167 个）。

@@ -5415,11 +5415,11 @@ var require_ExportResult = __commonJS({
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     exports.ExportResultCode = void 0;
-    var ExportResultCode3;
-    (function(ExportResultCode4) {
-      ExportResultCode4[ExportResultCode4["SUCCESS"] = 0] = "SUCCESS";
-      ExportResultCode4[ExportResultCode4["FAILED"] = 1] = "FAILED";
-    })(ExportResultCode3 || (exports.ExportResultCode = ExportResultCode3 = {}));
+    var ExportResultCode4;
+    (function(ExportResultCode5) {
+      ExportResultCode5[ExportResultCode5["SUCCESS"] = 0] = "SUCCESS";
+      ExportResultCode5[ExportResultCode5["FAILED"] = 1] = "FAILED";
+    })(ExportResultCode4 || (exports.ExportResultCode = ExportResultCode4 = {}));
   }
 });
 
@@ -42511,6 +42511,9 @@ function newChannelHealth() {
     retries: 0,
     dropped: 0,
     queueDepth: 0,
+    inFlight: 0,
+    buffered: 0,
+    resent: 0,
     lastSuccessTs: null,
     lastFailureTs: null,
     lastError: null
@@ -42561,6 +42564,12 @@ function recordExportPartial(channel, exportedCount, error) {
 function setQueueDepth(channel, depth) {
   state.channels[channel].queueDepth = Math.max(0, Math.trunc(depth));
 }
+function setTracePending(inFlight, buffered, resent) {
+  const trace2 = state.channels.trace;
+  trace2.inFlight = Math.max(0, Math.trunc(inFlight));
+  trace2.buffered = Math.max(0, Math.trunc(buffered));
+  trace2.resent = Math.max(0, Math.trunc(resent));
+}
 function addDropped(channel, count) {
   state.channels[channel].dropped += Math.max(0, count);
 }
@@ -42576,7 +42585,7 @@ function setSuppressedLogs(count) {
 }
 function healthSnapshot(now = Date.now()) {
   const trace2 = state.channels.trace;
-  const derivedDropped = Math.max(0, trace2.enqueued - trace2.exported - trace2.queueDepth);
+  const derivedDropped = Math.max(0, trace2.enqueued - trace2.exported - trace2.queueDepth - trace2.inFlight - trace2.buffered);
   const cloneChannel = (channel) => ({ ...channel });
   return {
     version: state.version,
@@ -42594,7 +42603,7 @@ function healthSummaryLine(now = Date.now()) {
   const snapshot = healthSnapshot(now);
   const { trace: trace2, metrics: metrics2 } = snapshot.channels;
   const brief = (channel) => `ok=${channel.exportOk} fail=${channel.exportFail} retries=${channel.retries} exported=${channel.exported} dropped=${channel.dropped}`;
-  return `health: trace[${brief(trace2)} queue=${trace2.queueDepth}] metrics[${brief(metrics2)} pending=${snapshot.metrics.pendingWindows}] observer[errors=${snapshot.observer.errors}]`;
+  return `health: trace[${brief(trace2)} queue=${trace2.queueDepth} buffered=${trace2.buffered} resent=${trace2.resent}] metrics[${brief(metrics2)} pending=${snapshot.metrics.pendingWindows}] observer[errors=${snapshot.observer.errors}]`;
 }
 
 // src/mapping.ts
@@ -42724,7 +42733,12 @@ function extractToolResultText(message) {
 }
 
 // src/metrics/error-type.ts
-var NON_ERROR_CODES = /* @__PURE__ */ new Set(["ABORTED", "ABORT_ERR", "ABORTERROR"]);
+var NON_ERROR_CODES = /* @__PURE__ */ new Set([
+  "ABORTED",
+  "ABORT_ERR",
+  "ABORTERROR",
+  "ABORTED_BEFORE_DISPATCH"
+]);
 var HARNESS_INTERRUPT_CODES = /* @__PURE__ */ new Set(["INTERRUPTED", "PLUGIN_UNLOADED"]);
 var ERROR_CODE_MAPPING = Object.freeze({
   // ── timeout：请求超时 ──
@@ -43600,7 +43614,7 @@ init_esm();
 var import_context_async_hooks = __toESM(require_src(), 1);
 var import_sdk_trace_base = __toESM(require_index_shim(), 1);
 var import_sdk_metrics2 = __toESM(require_src5(), 1);
-var import_core5 = __toESM(require_src2(), 1);
+var import_core6 = __toESM(require_src2(), 1);
 var import_resources2 = __toESM(require_src3(), 1);
 var import_grpc_js = __toESM(require_src8(), 1);
 var import_exporter_trace_otlp_grpc = __toESM(require_src12(), 1);
@@ -43622,7 +43636,10 @@ var METRIC_NAMES = {
   activeSessions: "agent_active_sessions",
   instances: "agent_instances",
   cpuUtilization: "agent_cpu_utilization_ratio",
-  memoryUtilization: "agent_memory_utilization_ratio"
+  memoryUtilization: "agent_memory_utilization_ratio",
+  // 探针自监控：只上报导出次数与导出失败次数两类计数
+  probeExportCount: "agentarts_probe_export_count",
+  probeExportFailure: "agentarts_probe_export_failure_count"
 };
 var METRIC_DESCRIPTIONS = {
   [METRIC_NAMES.callCount]: "Number of GenAI calls in the current export interval",
@@ -43635,7 +43652,9 @@ var METRIC_DESCRIPTIONS = {
   [METRIC_NAMES.activeSessions]: "Number of sessions with a turn in progress",
   [METRIC_NAMES.instances]: "Number of running agent instances reported by this process",
   [METRIC_NAMES.cpuUtilization]: "CPU utilization of the agent process, 0 to 1",
-  [METRIC_NAMES.memoryUtilization]: "Memory utilization of the agent process, 0 to 1"
+  [METRIC_NAMES.memoryUtilization]: "Memory utilization of the agent process, 0 to 1",
+  [METRIC_NAMES.probeExportCount]: "Number of probe export calls completed in the current export interval",
+  [METRIC_NAMES.probeExportFailure]: "Number of probe export calls that failed after retries in the current export interval"
 };
 var CALL_DURATION_BUCKET_BOUNDARIES = [
   0.01,
@@ -43685,7 +43704,8 @@ var LABELS = {
   usageType: "usage_type",
   errorType: "error_type",
   le: "le",
-  instance: "instance"
+  instance: "instance",
+  channel: "channel"
 };
 function formatLe(bound) {
   return String(bound);
@@ -44145,6 +44165,35 @@ function groupGaugeMetrics(points, startTime, endTime) {
   }
   return metrics2;
 }
+function buildProbeExportMetrics(common, userId, source, deltas, startTime, endTime) {
+  const points = [];
+  for (const channel of source.channels) {
+    const delta = deltas[channel] ?? { exports: 0, failures: 0 };
+    const attributes = {
+      [LABELS.resourceId]: common.resource_id,
+      [LABELS.resourceType]: common.resource_type,
+      [LABELS.userId]: userId,
+      [LABELS.conversationId]: "",
+      [LABELS.projectId]: common.agentarts_project_id,
+      [LABELS.probeVersion]: common.probe_version,
+      [LABELS.instance]: source.instanceId,
+      [LABELS.channel]: channel
+    };
+    points.push({
+      name: METRIC_NAMES.probeExportCount,
+      value: Math.max(0, Math.trunc(delta.exports)),
+      attributes,
+      valueType: INT
+    });
+    points.push({
+      name: METRIC_NAMES.probeExportFailure,
+      value: Math.max(0, Math.trunc(delta.failures)),
+      attributes,
+      valueType: INT
+    });
+  }
+  return groupGaugeMetrics(points, startTime, endTime);
+}
 var MAX_PENDING_WINDOWS = 50;
 var GenaiMetricProducer = class {
   constructor(options) {
@@ -44165,6 +44214,8 @@ var GenaiMetricProducer = class {
   issuedCarry = 0;
   /** 最近一次丢弃待重发窗口的原因 */
   discardReason = null;
+  /** 上一次采集时的探针导出累计值：用于计算本周期的增量 */
+  lastProbeCounters = null;
   /** 最近一次交给导出器的窗口；导出包装层在调用 export 时取走引用，结束时回传给 settle */
   peekIssued() {
     return this.issued;
@@ -44225,6 +44276,22 @@ var GenaiMetricProducer = class {
     this.pendingWindows = 0;
     return merged;
   }
+  /** 取走本周期的探针导出增量（导出次数 / 导出失败次数），并记下本次的累计值 */
+  takeProbeExportMetrics(source, startTime, endTime) {
+    const current = source.counters();
+    const previous = this.lastProbeCounters;
+    this.lastProbeCounters = current;
+    const deltas = {};
+    for (const channel of source.channels) {
+      const now = current[channel] ?? { ok: 0, fail: 0 };
+      const before = previous?.[channel] ?? { ok: 0, fail: 0 };
+      deltas[channel] = {
+        exports: now.ok + now.fail - (before.ok + before.fail),
+        failures: now.fail - before.fail
+      };
+    }
+    return buildProbeExportMetrics(this.options.commonLabels, this.options.userId, source, deltas, startTime, endTime);
+  }
   async collect() {
     const endTime = nowHrTime();
     let issued = null;
@@ -44246,6 +44313,14 @@ var GenaiMetricProducer = class {
               endTime
             )
           );
+        } catch (error) {
+          this.options.onStateError?.(error);
+        }
+      }
+      const probe = this.options.probeExport;
+      if (probe) {
+        try {
+          metrics2.push(...this.takeProbeExportMetrics(probe, snapshot.startTime, endTime));
         } catch (error) {
           this.options.onStateError?.(error);
         }
@@ -44322,6 +44397,212 @@ var StateMetricsSampler = class {
   }
 };
 
+// src/export-resend.ts
+var import_core5 = __toESM(require_src2(), 1);
+var FLUSH_POLL_MS = 20;
+var ExportResendBuffer = class {
+  constructor(sender, estimateBytes, options, onDrop) {
+    this.sender = sender;
+    this.estimateBytes = estimateBytes;
+    this.options = options;
+    this.onDrop = onDrop;
+    this.delayMs = Math.max(0, options.retryMinMs);
+  }
+  sender;
+  estimateBytes;
+  options;
+  onDrop;
+  queue = [];
+  bytes = 0;
+  delayMs;
+  timer = null;
+  draining = false;
+  closed = false;
+  resentSpans = 0;
+  attempts = 0;
+  failures = 0;
+  droppedSpans = 0;
+  lastDropReason = null;
+  /** 是否启用缓冲（maxSpans <= 0 时关闭） */
+  get enabled() {
+    return this.options.maxSpans > 0;
+  }
+  get stats() {
+    let spans = 0;
+    for (const batch of this.queue) spans += batch.spans.length;
+    return {
+      batches: this.queue.length,
+      spans,
+      bytes: this.bytes,
+      resentSpans: this.resentSpans,
+      attempts: this.attempts,
+      failures: this.failures,
+      droppedSpans: this.droppedSpans,
+      lastDropReason: this.lastDropReason
+    };
+  }
+  /**
+   * 缓存一批导出失败的 span（调用方已按单次导出的字节预算切分）。
+   * 容量不足时丢弃最旧的批次；返回本次因容量不足（或缓冲已关闭 / 未启用）而丢弃的 span 数。
+   */
+  push(spans) {
+    if (spans.length === 0) return 0;
+    if (this.closed) {
+      this.noteDrop(spans.length, "resend buffer is closed");
+      return spans.length;
+    }
+    if (!this.enabled) {
+      this.noteDrop(spans.length, "resend buffer is disabled");
+      return spans.length;
+    }
+    const bytes = this.estimateBytes(spans);
+    const { maxSpans, maxBytes } = this.options;
+    if (spans.length > maxSpans || bytes > maxBytes) {
+      this.noteDrop(spans.length, "a single batch exceeds the resend buffer capacity");
+      return spans.length;
+    }
+    let dropped = 0;
+    let bufferedSpans = this.stats.spans;
+    while (bufferedSpans + spans.length > maxSpans || this.bytes + bytes > maxBytes) {
+      const evicted = this.dropOldest("resend buffer is full");
+      if (evicted === 0) break;
+      dropped += evicted;
+      bufferedSpans -= evicted;
+    }
+    this.queue.push({ spans, bytes, enqueuedAt: Date.now(), sending: false });
+    this.bytes += bytes;
+    if (!this.draining) this.schedule(this.delayMs);
+    return dropped;
+  }
+  /**
+   * 在给定预算内尽力补报：立即开始一次补报，缓冲清空或超时后返回仍在缓冲中的 span 数。
+   * 供关闭流程使用；不改变缓冲自身的退避状态。
+   */
+  flush(timeoutMs) {
+    if (timeoutMs <= 0 || this.closed) return Promise.resolve(this.stats.spans);
+    const deadline = Date.now() + Math.max(0, timeoutMs);
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    if (!this.draining && this.queue.length > 0) {
+      this.delayMs = 0;
+      this.drain();
+    }
+    return new Promise((resolve2) => {
+      const check = () => {
+        if (this.closed || this.queue.length === 0 || Date.now() >= deadline) {
+          resolve2(this.stats.spans);
+          return;
+        }
+        const poll = setTimeout(check, FLUSH_POLL_MS);
+        poll.unref?.();
+      };
+      check();
+    });
+  }
+  /** 关闭缓冲：停止补报并丢弃仍在排队的批次，返回丢弃的 span 数。在途批次由其回调自行结算。 */
+  close(reason) {
+    if (this.closed) return 0;
+    this.closed = true;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    const inFlight = this.queue.find((batch) => batch.sending);
+    let dropped = 0;
+    for (const batch of this.queue) {
+      if (batch === inFlight) continue;
+      dropped += batch.spans.length;
+      this.noteDrop(batch.spans.length, reason);
+    }
+    this.queue.length = 0;
+    this.bytes = 0;
+    if (inFlight) {
+      this.queue.push(inFlight);
+      this.bytes = inFlight.bytes;
+    }
+    return dropped;
+  }
+  drain = () => {
+    this.timer = null;
+    if (this.closed || this.draining) return;
+    this.draining = true;
+    this.step();
+  };
+  /** 发送队首的批次；成功后立即发送下一个，失败则按退避约定下一次补报 */
+  step() {
+    if (this.closed) {
+      this.draining = false;
+      return;
+    }
+    const batch = this.queue[0];
+    if (batch === void 0) {
+      this.draining = false;
+      this.delayMs = Math.max(0, this.options.retryMinMs);
+      return;
+    }
+    if (Date.now() - batch.enqueuedAt > this.options.maxAgeMs) {
+      this.remove(batch, "waited longer than the resend buffer's max age");
+      this.step();
+      return;
+    }
+    batch.sending = true;
+    this.attempts += 1;
+    let settled = false;
+    const settle = (result) => {
+      if (settled) return;
+      settled = true;
+      batch.sending = false;
+      if (result.code === import_core5.ExportResultCode.SUCCESS) {
+        this.resentSpans += batch.spans.length;
+        this.remove(batch);
+        this.delayMs = Math.max(0, this.options.retryMinMs);
+        this.step();
+        return;
+      }
+      this.failures += 1;
+      this.draining = false;
+      if (this.closed) {
+        this.remove(batch, "resend buffer is closed");
+        return;
+      }
+      this.delayMs = Math.min(Math.max(this.delayMs, this.options.retryMinMs) * 2, this.options.retryMaxMs);
+      this.schedule(this.delayMs);
+    };
+    try {
+      this.sender(batch.spans, settle);
+    } catch (error) {
+      settle({ code: import_core5.ExportResultCode.FAILED, error: error instanceof Error ? error : new Error(String(error)) });
+    }
+  }
+  schedule(delay) {
+    if (this.timer || this.closed) return;
+    const timer = setTimeout(this.drain, Math.max(0, delay));
+    timer.unref?.();
+    this.timer = timer;
+  }
+  /** 丢弃最旧的未在途批次，返回其 span 数（没有可丢弃的批次时返回 0） */
+  dropOldest(reason) {
+    const batch = this.queue.find((item) => !item.sending);
+    if (batch === void 0) return 0;
+    const count = batch.spans.length;
+    this.remove(batch, reason);
+    return count;
+  }
+  remove(batch, reason) {
+    const index = this.queue.indexOf(batch);
+    if (index >= 0) this.queue.splice(index, 1);
+    this.bytes = Math.max(0, this.bytes - batch.bytes);
+    if (reason) this.noteDrop(batch.spans.length, reason);
+  }
+  noteDrop(count, reason) {
+    this.droppedSpans += count;
+    this.lastDropReason = reason;
+    this.onDrop?.(count, reason);
+  }
+};
+
 // src/otel-reporter.ts
 var tracerProvider = null;
 var meterProvider = null;
@@ -44331,6 +44612,8 @@ var callMetrics = null;
 var activeSessionsSupplier = null;
 var batchSpanProcessor = null;
 var metricProducer = null;
+var traceResend = null;
+var traceInFlightSpans = 0;
 var healthFilePath = null;
 var lastHealthWriteTs = 0;
 var pipelineToken = null;
@@ -44357,13 +44640,13 @@ function resolveExportBatchSize(raw = process.env.OTEL_BSP_MAX_EXPORT_BATCH_SIZE
   }
   return Math.floor(parsed);
 }
-function exportWithRetry(rawExport, payload, callback, label, describe, onSuccess, channel) {
+function exportWithRetry(rawExport, payload, callback, label, describe, onSuccess, channel, backoffMs = EXPORT_RETRY_BACKOFF_MS) {
   let attempt = 0;
   const run = () => {
     attempt += 1;
     if (attempt === 1) log(`[agentarts-dsh] ${label} exporting`, describe());
     rawExport(payload, (result) => {
-      if (result.code === import_core5.ExportResultCode.SUCCESS) {
+      if (result.code === import_core6.ExportResultCode.SUCCESS) {
         log(`[agentarts-dsh] ${label} export SUCCESS`, { ...describe(), attempt });
         onSuccess?.();
         callback(result);
@@ -44377,7 +44660,7 @@ function exportWithRetry(rawExport, payload, callback, label, describe, onSucces
         error: result.error?.message || "unknown"
       };
       if (attempt < EXPORT_MAX_ATTEMPTS) {
-        const delay = EXPORT_RETRY_BACKOFF_MS[Math.min(attempt - 1, EXPORT_RETRY_BACKOFF_MS.length - 1)];
+        const delay = backoffMs[Math.min(attempt - 1, backoffMs.length - 1)];
         log(`[agentarts-dsh] ${label} export failed, retrying in ${delay}ms`, detail);
         if (channel) recordExportRetry(channel, result.error);
         const timer = setTimeout(run, delay);
@@ -44409,6 +44692,109 @@ var CountingSpanProcessor = class {
     return this.inner.shutdown();
   }
 };
+var DEFAULT_RESEND_MAX_SPANS = 4096;
+var DEFAULT_RESEND_MAX_BYTES = 32 * 1024 * 1024;
+var DEFAULT_RESEND_MAX_AGE_MS = 30 * 6e4;
+var RESEND_RETRY_MIN_MS = 5e3;
+var RESEND_RETRY_MAX_MS = 6e4;
+function resolveResendOptions(env = process.env) {
+  const read = (name, fallback) => {
+    const raw = env[name];
+    if (raw === void 0 || raw.trim() === "") return fallback;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      logError(`[agentarts-dsh] invalid ${name} "${raw}", using ${fallback}`);
+      return fallback;
+    }
+    return Math.floor(parsed);
+  };
+  return {
+    maxSpans: read("AGENTARTS_TRACE_RESEND_MAX_SPANS", DEFAULT_RESEND_MAX_SPANS),
+    maxBytes: Math.max(1024, read("AGENTARTS_TRACE_RESEND_MAX_BYTES", DEFAULT_RESEND_MAX_BYTES)),
+    maxAgeMs: read("AGENTARTS_TRACE_RESEND_MAX_AGE_SECONDS", DEFAULT_RESEND_MAX_AGE_MS / 1e3) * 1e3,
+    retryMinMs: RESEND_RETRY_MIN_MS,
+    retryMaxMs: RESEND_RETRY_MAX_MS
+  };
+}
+function estimateSpansBytes(spans) {
+  let total = 0;
+  for (const span of spans) total += estimateSpanBytes(span);
+  return total;
+}
+function createBufferedTraceExport(rawExport, maxExportBytes, resend, hooks, retryBackoffMs = EXPORT_RETRY_BACKOFF_MS) {
+  let inFlight = 0;
+  const setInFlight = (next) => {
+    inFlight = next;
+    hooks.onInFlight?.(inFlight);
+  };
+  return (spans, callback) => {
+    setInFlight(inFlight + spans.length);
+    const chunks = splitSpansBySize(spans, maxExportBytes);
+    const finish = (exportedCount, result, unsent = []) => {
+      setInFlight(inFlight - spans.length);
+      if (unsent.length > 0) {
+        let count = 0;
+        let dropped = 0;
+        for (const chunk of unsent) {
+          count += chunk.length;
+          dropped += resend.push(chunk);
+        }
+        hooks.onBuffered?.(count - dropped, dropped);
+      }
+      hooks.onSettled(exportedCount, result);
+      callback(result);
+    };
+    if (chunks.length <= 1) {
+      exportWithRetry(
+        rawExport,
+        spans,
+        (result) => {
+          if (result.code === import_core6.ExportResultCode.SUCCESS) finish(spans.length, result);
+          else finish(0, result, [spans]);
+        },
+        "APM (Traces)",
+        () => hooks.describe(spans.length),
+        void 0,
+        "trace",
+        retryBackoffMs
+      );
+      return;
+    }
+    log("[agentarts-dsh] APM (Traces) splitting export by size", {
+      spanCount: spans.length,
+      chunks: chunks.length,
+      maxExportBytes
+    });
+    let index = 0;
+    let exportedSpans = 0;
+    const sendNext = () => {
+      if (index >= chunks.length) {
+        finish(spans.length, { code: import_core6.ExportResultCode.SUCCESS });
+        return;
+      }
+      const chunk = chunks[index];
+      index += 1;
+      exportWithRetry(
+        rawExport,
+        chunk,
+        (result) => {
+          if (result.code !== import_core6.ExportResultCode.SUCCESS) {
+            finish(exportedSpans, result, chunks.slice(index - 1));
+            return;
+          }
+          exportedSpans += chunk.length;
+          sendNext();
+        },
+        "APM (Traces)",
+        () => hooks.describe(chunk.length, `${index}/${chunks.length}`),
+        void 0,
+        "trace",
+        retryBackoffMs
+      );
+    };
+    sendNext();
+  };
+}
 var DEFAULT_MAX_EXPORT_BYTES = 3 * 1024 * 1024;
 var SPAN_BASE_OVERHEAD_BYTES = 512;
 function resolveExportMaxBytes(raw = process.env.AGENTARTS_EXPORT_MAX_BYTES) {
@@ -44558,6 +44944,7 @@ function initOtel(config, options = {}) {
   lastHealthWriteTs = 0;
   resetHealth(PROBE_VERSION);
   syncedDroppedWindows = 0;
+  traceInFlightSpans = 0;
   const apmEnabled = config.agentarts_agentops_otel_agent_apm_enable === true;
   const aomEnabled = config.agentarts_agentops_otel_agent_aom_enable === true;
   if (!apmEnabled && !aomEnabled) {
@@ -44622,62 +45009,58 @@ function initOtel(config, options = {}) {
       const apmEndpoint = config.agentarts_agentops_apm_exporter_endpoint;
       const origTraceExport = traceExporter.export.bind(traceExporter);
       const maxExportBytes = resolveExportMaxBytes();
+      const resendOptions = resolveResendOptions();
+      const resend = new ExportResendBuffer(
+        (spans, done) => {
+          origTraceExport(spans, (result) => {
+            const ok = result.code === import_core6.ExportResultCode.SUCCESS;
+            if (ok) recordExportSuccess("trace", spans.length);
+            else recordExportRetry("trace", result.error);
+            done(result);
+            if (ok && resend.stats.spans === 0) {
+              log(`[agentarts-dsh] APM (Traces) resend buffer drained; ${resend.stats.resentSpans} span(s) re-sent in total`, {
+                endpoint: redactEndpoint(apmEndpoint)
+              });
+            }
+            syncTraceGauges();
+            scheduleHealthWrite();
+          });
+        },
+        estimateSpansBytes,
+        resendOptions,
+        (count, reason) => logErrorLimited(
+          "trace-resend-drop",
+          `[agentarts-dsh] APM (Traces) ${count} span(s) dropped from the resend buffer: ${reason}`
+        )
+      );
+      traceResend = resend;
+      traceInFlightSpans = 0;
       const settleTraceExport = (exportedCount, result) => {
-        if (result.code === import_core5.ExportResultCode.SUCCESS) recordExportSuccess("trace", exportedCount);
+        if (result.code === import_core6.ExportResultCode.SUCCESS) recordExportSuccess("trace", exportedCount);
         else recordExportPartial("trace", exportedCount, result.error);
-        setQueueDepth("trace", traceQueueDepth());
+        syncTraceGauges();
         scheduleHealthWrite();
       };
-      traceExporter.export = (spans, callback) => {
-        const chunks = splitSpansBySize(spans, maxExportBytes);
-        const describe = (count, chunk) => ({
-          spanCount: count,
-          chunk,
-          endpoint: redactEndpoint(apmEndpoint)
-        });
-        if (chunks.length <= 1) {
-          exportWithRetry(origTraceExport, spans, (result) => {
-            settleTraceExport(spans.length, result);
-            callback(result);
-          }, "APM (Traces)", () => describe(spans.length), void 0, "trace");
-          return;
-        }
-        log("[agentarts-dsh] APM (Traces) splitting export by size", {
-          spanCount: spans.length,
-          chunks: chunks.length,
-          maxExportBytes
-        });
-        let index = 0;
-        let exportedSpans = 0;
-        const sendNext = () => {
-          if (index >= chunks.length) {
-            const result = { code: import_core5.ExportResultCode.SUCCESS };
-            settleTraceExport(spans.length, result);
-            callback(result);
-            return;
+      traceExporter.export = createBufferedTraceExport(
+        origTraceExport,
+        maxExportBytes,
+        resend,
+        {
+          describe: (count, chunk) => ({ spanCount: count, chunk, endpoint: redactEndpoint(apmEndpoint) }),
+          onSettled: settleTraceExport,
+          onBuffered: (buffered, dropped) => {
+            log(`[agentarts-dsh] APM (Traces) ${buffered} span(s) buffered for re-send after export retries were exhausted`, {
+              dropped,
+              buffered: resend.stats.spans
+            });
+            syncTraceGauges();
+          },
+          onInFlight: (count) => {
+            if (traceResend === resend) traceInFlightSpans = count;
           }
-          const chunk = chunks[index];
-          index += 1;
-          exportWithRetry(
-            origTraceExport,
-            chunk,
-            (result) => {
-              if (result.code !== import_core5.ExportResultCode.SUCCESS) {
-                settleTraceExport(exportedSpans, result);
-                callback(result);
-                return;
-              }
-              exportedSpans += chunk.length;
-              sendNext();
-            },
-            "APM (Traces)",
-            () => describe(chunk.length, `${index}/${chunks.length}`),
-            void 0,
-            "trace"
-          );
-        };
-        sendNext();
-      };
+        },
+        EXPORT_RETRY_BACKOFF_MS
+      );
       const maxExportBatchSize = resolveExportBatchSize();
       const batchProcessor = new import_sdk_trace_base.BatchSpanProcessor(traceExporter, {
         maxExportBatchSize,
@@ -44699,7 +45082,13 @@ function initOtel(config, options = {}) {
         maxExportBytes,
         exportTimeoutMs: EXPORT_TIMEOUT_MS,
         maxAttempts: EXPORT_MAX_ATTEMPTS,
-        retryBackoffMs: EXPORT_RETRY_BACKOFF_MS
+        retryBackoffMs: EXPORT_RETRY_BACKOFF_MS,
+        // 重试耗尽后的内存缓冲：条数 / 估算字节 / 最长缓存时间；maxSpans 为 0 表示关闭
+        resendBuffer: {
+          maxSpans: resendOptions.maxSpans,
+          maxBytes: resendOptions.maxBytes,
+          maxAgeMs: resendOptions.maxAgeMs
+        }
       });
     } catch (error) {
       logError("[agentarts-dsh] APM init failed:", error);
@@ -44747,9 +45136,9 @@ function initOtel(config, options = {}) {
         };
         let exportedPoints = 0;
         const settleMetricExport = (result) => {
-          if (result.code === import_core5.ExportResultCode.SUCCESS) recordExportSuccess("metrics", totalDataPoints);
+          if (result.code === import_core6.ExportResultCode.SUCCESS) recordExportSuccess("metrics", totalDataPoints);
           else recordExportPartial("metrics", exportedPoints, result.error);
-          metricProducer?.settle(issued, result.code === import_core5.ExportResultCode.SUCCESS);
+          metricProducer?.settle(issued, result.code === import_core6.ExportResultCode.SUCCESS);
           syncMetricGauges();
           scheduleHealthWrite(true);
         };
@@ -44769,7 +45158,7 @@ function initOtel(config, options = {}) {
         let index = 0;
         const sendNext = () => {
           if (index >= chunks.length) {
-            const result = { code: import_core5.ExportResultCode.SUCCESS };
+            const result = { code: import_core6.ExportResultCode.SUCCESS };
             settleMetricExport(result);
             callback(result);
             return;
@@ -44780,7 +45169,7 @@ function initOtel(config, options = {}) {
             origMetricExport,
             chunk,
             (result) => {
-              if (result.code !== import_core5.ExportResultCode.SUCCESS) {
+              if (result.code !== import_core6.ExportResultCode.SUCCESS) {
                 settleMetricExport(result);
                 callback(result);
                 return;
@@ -44801,6 +45190,7 @@ function initOtel(config, options = {}) {
         maxUserCardinality: settings.maxUserCardinality,
         maxSeriesPerWindow: settings.maxSeriesPerWindow
       });
+      const sampler = new StateMetricsSampler(settings.stateScope);
       const producer = new GenaiMetricProducer({
         commonLabels: {
           resource_id: config.agent_resource_id ?? "",
@@ -44812,12 +45202,25 @@ function initOtel(config, options = {}) {
         aggregator: callMetrics,
         scope: { name: SCOPE_NAME, version: PROBE_VERSION },
         state: settings.stateMetrics ? {
-          sampler: new StateMetricsSampler(settings.stateScope),
+          sampler,
           activeSessions: () => activeSessionsSupplier?.() ?? 0
         } : void 0,
         onStateError: (error) => {
           noteObserverError(error);
           logErrorLimited("state-metrics", "[agentarts-dsh] state metrics sampling failed (call metrics unaffected):", error);
+        },
+        // 探针自监控指标：本周期各通道的导出次数与导出失败次数（周期增量），经 AOM 通道上报；
+        // 只上报计数，成功率与缓冲水位不作为指标上报
+        probeExport: {
+          channels: apmEnabled ? ["trace", "metrics"] : ["metrics"],
+          counters: () => {
+            const { trace: trace2, metrics: metrics2 } = healthSnapshot().channels;
+            return {
+              trace: { ok: trace2.exportOk, fail: trace2.exportFail },
+              metrics: { ok: metrics2.exportOk, fail: metrics2.exportFail }
+            };
+          },
+          instanceId: sampler.instanceId
         }
       });
       metricProducer = producer;
@@ -44865,17 +45268,22 @@ function traceQueueDepth() {
   return Array.isArray(queue) ? queue.length : 0;
 }
 var syncedDroppedWindows = 0;
-function syncMetricGauges() {
+function syncMetricGauges(metrics2 = callMetrics, producer = metricProducer) {
   setMetricGauges({
-    ...callMetrics ? callMetrics.stats : {},
-    pendingWindows: metricProducer?.pendingWindowCount ?? 0,
-    resentWindows: metricProducer?.resentWindowCount ?? 0
+    ...metrics2 ? metrics2.stats : {},
+    pendingWindows: producer?.pendingWindowCount ?? 0,
+    resentWindows: producer?.resentWindowCount ?? 0
   });
-  setQueueDepth("metrics", metricProducer?.pendingWindowCount ?? 0);
-  const dropped = metricProducer?.droppedWindowCount ?? syncedDroppedWindows;
+  setQueueDepth("metrics", producer?.pendingWindowCount ?? 0);
+  const dropped = producer?.droppedWindowCount ?? 0;
   if (dropped > syncedDroppedWindows) addDropped("metrics", dropped - syncedDroppedWindows);
   syncedDroppedWindows = Math.max(syncedDroppedWindows, dropped);
   setSuppressedLogs(suppressedLogCount());
+}
+function syncTraceGauges() {
+  setQueueDepth("trace", traceQueueDepth());
+  const stats = traceResend?.stats;
+  setTracePending(traceInFlightSpans, stats?.spans ?? 0, stats?.resentSpans ?? 0);
 }
 var HEALTH_WRITE_MIN_INTERVAL_MS = 5e3;
 function scheduleHealthWrite(force = false) {
@@ -44894,7 +45302,7 @@ function scheduleHealthWrite(force = false) {
 }
 function getHealth() {
   syncMetricGauges();
-  setQueueDepth("trace", traceQueueDepth());
+  syncTraceGauges();
   return healthSnapshot();
 }
 function createLegacyInstruments(meter) {
@@ -45872,14 +46280,20 @@ async function shutdownOtel(token) {
     return;
   }
   pipelineToken = null;
+  const startedAt = Date.now();
   const provider = tracerProvider;
   const meter = meterProvider;
+  const producer = metricProducer;
+  const metrics2 = callMetrics;
+  const resend = traceResend;
   tracerProvider = null;
   tracer = null;
   meterProvider = null;
   legacyInstruments = null;
   callMetrics = null;
+  metricProducer = null;
   batchSpanProcessor = null;
+  traceResend = null;
   activeSessionsSupplier = null;
   const promises3 = [];
   if (provider) {
@@ -45907,14 +46321,23 @@ async function shutdownOtel(token) {
     );
   }
   await Promise.allSettled(promises3);
-  const dropped = metricProducer?.discardPending("shutdown before a successful re-export") ?? 0;
+  if (resend && resend.stats.spans > 0) {
+    await resend.flush(Math.max(0, SHUTDOWN_TIMEOUT_MS - (Date.now() - startedAt)));
+  }
+  const lostSpans = resend?.close("shutdown before a successful re-send") ?? 0;
+  if (lostSpans > 0) {
+    logError(
+      `[agentarts-dsh] ${lostSpans} span(s) failed to export and could not be re-sent before shutdown; their data is lost`
+    );
+  }
+  const dropped = producer?.discardPending("shutdown before a successful re-export") ?? 0;
   if (dropped > 0) {
     logError(`[agentarts-dsh] ${dropped} metric window(s) failed to export and could not be re-sent before shutdown; their data is lost`);
   }
-  syncMetricGauges();
+  if (pipelineToken !== null) return;
+  syncMetricGauges(metrics2, producer);
   log("[agentarts-dsh] OTel shutdown complete;", healthSummaryLine());
   scheduleHealthWrite(true);
-  metricProducer = null;
 }
 function recordCallMetric(event) {
   if (!callMetrics) return;

@@ -12,14 +12,15 @@ DSH（DeepSeek Harness）可观测插件：采集 DSH 运行时的 **trace**（�
 ├── src/                        # TypeScript 源码（运行时代码全部内联打包，依赖仅 devDependencies）
 │   ├── plugin.ts               # 插件入口：服务类默认导出，订阅 session 事件 + 拦截 llm/stream
 │   ├── coordinator.ts          # 事件协调器：session/turn/step/LLM/tool 生命周期 → AgentArts EventRecord
-│   ├── otel-reporter.ts        # OTel 层：APM trace span 层级构建与上报、导出重试与分批、健康计数
+│   ├── otel-reporter.ts        # OTel 层：APM trace span 层级构建与上报、导出重试与分批、失败批次缓冲补报、健康计数
 │   ├── metrics/                # 指标聚合：周期增量累加器、error_type 映射、自定义 MetricProducer、状态指标采样
 │   ├── health.ts               # 探针自监控：通道计数与健康快照（health.json / 日志摘要）
+│   ├── export-resend.ts        # 调用链导出失败的内存缓冲：有界队列、退避补报、关闭时尽力清空
 │   ├── mapping.ts              # DSH 消息结构 → AgentArts gen_ai 规范字段映射
 │   ├── config.ts               # 运行配置加载（~/.dsh/plugins/<插件包名>/config.json，支持 JSONC）
 │   ├── logger.ts               # 按日切分的文件日志（<outputDir>/logs/plugin-YYYY-MM-DD.log），凭据脱敏与告警限频
 │   ├── probe-version.generated.ts  # 探针版本号（build.mjs 从 package.json 注入，勿手改）
-│   └── test/                   # 单元测试（node --test；含 DFX 相关的脱敏、限频、失败窗口保留、投影回退用例）
+│   └── test/                   # 单元测试（node --test；含 DFX 相关的脱敏、限频、失败窗口保留、缓冲补报、投影回退用例）
 ├── configure/                  # 配置脚本（只写 config.json，不安装插件）
 │   ├── dsh-agentarts-plugin.ps1   # Windows
 │   └── dsh-agentarts-plugin.sh     # Linux / macOS / WSL
@@ -60,6 +61,8 @@ DSH 运行时 ── session/created|event|disposed、llm/stream ──▶ coord
   `genai_call_count`、`genai_call_errors_count`（`error_type`）、`genai_call_duration_seconds_{sum,bucket}`、
   `genai_time_to_first_token_seconds_{sum,bucket}`、`genai_token_usage_count`（`usage_type`），以及状态类指标
   `agent_active_sessions`、`agent_instances`、`agent_cpu_utilization_ratio`、`agent_memory_utilization_ratio`。
+  探针自身的导出次数与导出失败次数也作为周期增量指标上报（`agentarts_probe_export_count`、
+  `agentarts_probe_export_failure_count`，按 `channel` 区分），用于对导出失败告警。
   公共 Label 为 Span 属性的去点号投影（`resource_id`、`resource_type`、`user_id`、`conversation_id`、
   `agentarts_project_id`、`probe_version`），并用 `span_kind` 区分 `AGENT` / `LLM` / `TOOL` / `STEP`。
   空闲周期对基础 Label 集合补 0，`conversation_id` / `user_id` 有基数上限。指标随 AOM 通道上报，
@@ -101,7 +104,7 @@ DSH 运行时 ── session/created|event|disposed、llm/stream ──▶ coord
 
 **故障隔离**：探针的任何异常都不会影响 DSH 会话——事件处理、span 构建、指标记录各自捕获异常；初始化失败时插件保持惰性并在 DSH 主日志给出原因；同一进程内若出现第二个探针实例，新实例会先让旧实例停止上报，避免双倍数据。
 
-**自监控**：运行期间把健康快照写到 `<outputDir>/health.json`（每次导出后更新），内容包括两条通道各自「入队 / 已导出 / 导出成功与失败次数 / 重试次数 / 丢弃数 / 队列深度 / 最近一次成功与失败时间及原因」，以及探针自身的异常计数和指标基数折叠次数；字段说明见 [docs/接入指导.md](docs/接入指导.md) 的「健康自检」。指标导出失败的窗口会保留并合并到下一个周期重发（至少一次语义），连续失败超过 50 个窗口才丢弃并计入 `dropped`。
+**自监控**：运行期间把健康快照写到 `<outputDir>/health.json`（每次导出后更新），内容包括两条通道各自「入队 / 已导出 / 导出成功与失败次数 / 重试次数 / 丢弃数 / 队列深度 / 最近一次成功与失败时间及原因」，以及探针自身的异常计数和指标基数折叠次数；字段说明见 [docs/接入指导.md](docs/接入指导.md) 的「健康自检」。导出失败不会立即丢失：指标窗口会保留并合并到下一个周期重发（至少一次语义），连续失败超过 50 个窗口才丢弃；调用链重试耗尽的批次进入内存缓冲（默认最多 4096 条 / 32 MiB，缓存 30 分钟），网络恢复后按先进先出补报。两者都只有 `dropped` 增长才表示有数据丢失。
 
 探针的 DFX（可靠性、可观测性、安全、性能、兼容性、可测试性、可维护性、可运维性）逐项评估与证据见 [docs/probe-dfx-checklist.md](docs/probe-dfx-checklist.md)。
 

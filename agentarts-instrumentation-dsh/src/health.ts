@@ -1,7 +1,8 @@
 // 探针自监控：进程内的健康计数与快照。
 //
 // 回答「通道是否启用、发了多少、丢了多少、最近一次成功 / 失败是什么时候、为什么失败」。
-// 计数只在内存中累加，不上报到平台；经日志摘要与 <outputDir>/health.json 暴露，
+// 计数在内存中累加：其中各通道的导出次数与导出失败次数另作为周期增量指标经 AOM 上报
+//（见 producer 的 probeExport），其余经日志摘要与 <outputDir>/health.json 暴露，
 // 异常时不必翻整份日志就能判断状态。
 import { redactText } from "./logger.js"
 
@@ -23,6 +24,12 @@ export interface ChannelHealth {
   dropped: number
   /** trace：当前导出队列深度；metrics：等待合并重发的窗口数 */
   queueDepth: number
+  /** trace：已交给导出器、尚未得到最终结果的 span 数（推导丢弃量时扣除） */
+  inFlight: number
+  /** trace：导出失败后进入内存缓冲、等待网络恢复后补报的 span 数 */
+  buffered: number
+  /** trace：经内存缓冲补报成功的 span 数 */
+  resent: number
   lastSuccessTs: number | null
   lastFailureTs: number | null
   lastError: string | null
@@ -69,6 +76,9 @@ function newChannelHealth(): ChannelHealth {
     retries: 0,
     dropped: 0,
     queueDepth: 0,
+    inFlight: 0,
+    buffered: 0,
+    resent: 0,
     lastSuccessTs: null,
     lastFailureTs: null,
     lastError: null
@@ -139,6 +149,14 @@ export function setQueueDepth(channel: ChannelName, depth: number) {
   state.channels[channel].queueDepth = Math.max(0, Math.trunc(depth))
 }
 
+/** 同步 trace 通道的导出中数量，以及内存缓冲里等待补报 / 已补报成功的 span 数 */
+export function setTracePending(inFlight: number, buffered: number, resent: number) {
+  const trace = state.channels.trace
+  trace.inFlight = Math.max(0, Math.trunc(inFlight))
+  trace.buffered = Math.max(0, Math.trunc(buffered))
+  trace.resent = Math.max(0, Math.trunc(resent))
+}
+
 /** 累加丢弃计数（metrics：重发仍失败而丢弃的窗口） */
 export function addDropped(channel: ChannelName, count: number) {
   state.channels[channel].dropped += Math.max(0, count)
@@ -163,12 +181,13 @@ export function setSuppressedLogs(count: number) {
 /**
  * 生成健康快照（深拷贝，可安全地序列化）。
  *
- * trace 的丢弃数按「入队 − 已导出 − 当前队列深度」推导：队列满时 SDK 会直接丢弃新 span，
- * 这个差值就是被丢掉的 span 数（队列被清空后仍能保留历史丢弃量）。
+ * trace 的丢弃数按「入队 − 已导出 − 当前队列深度 − 导出中 − 待补报」推导：队列满时 SDK 会直接丢弃新 span，
+ * 内存缓冲溢出 / 超时的 span 也一样离开缓冲且未被导出，这个差值就是被丢掉的 span 数
+ * （队列被清空后仍能保留历史丢弃量；导出中与等待补报的 span 尚未丢失，不计入）。
  */
 export function healthSnapshot(now: number = Date.now()): ProbeHealth {
   const trace = state.channels.trace
-  const derivedDropped = Math.max(0, trace.enqueued - trace.exported - trace.queueDepth)
+  const derivedDropped = Math.max(0, trace.enqueued - trace.exported - trace.queueDepth - trace.inFlight - trace.buffered)
   const cloneChannel = (channel: ChannelHealth): ChannelHealth => ({ ...channel })
   return {
     version: state.version,
@@ -190,7 +209,8 @@ export function healthSummaryLine(now: number = Date.now()): string {
   const brief = (channel: ChannelHealth) =>
     `ok=${channel.exportOk} fail=${channel.exportFail} retries=${channel.retries} exported=${channel.exported} dropped=${channel.dropped}`
   return (
-    `health: trace[${brief(trace)} queue=${trace.queueDepth}] metrics[${brief(metrics)} pending=${snapshot.metrics.pendingWindows}] ` +
+    `health: trace[${brief(trace)} queue=${trace.queueDepth} buffered=${trace.buffered} resent=${trace.resent}] ` +
+    `metrics[${brief(metrics)} pending=${snapshot.metrics.pendingWindows}] ` +
     `observer[errors=${snapshot.observer.errors}]`
   )
 }
