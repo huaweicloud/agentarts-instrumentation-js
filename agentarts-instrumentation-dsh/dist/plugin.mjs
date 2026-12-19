@@ -41707,8 +41707,10 @@ var DEFAULT_CONFIG = {
     // 采集 trace 输入/输出消息内容（默认开启；false 时不上报内容属性）
     linkSubagentTrace: true,
     // 串联子 agent trace 到父 trace（默认开启；false 时子独立上报）
-    logRetentionDays: 14
+    logRetentionDays: 14,
     // 日志保留天数：自动删除更早的 plugin-YYYY-MM-DD.log（0 关闭清理）
+    maxContentChars: 2e5
+    // 每个内容属性（消息、工具参数与结果）的字符预算，超出的部分截断或省略（0 表示不限制）
   },
   // OpenTelemetry 上报配置（默认不启用，需要用户配置）
   otel: void 0,
@@ -41744,7 +41746,8 @@ var KNOWN_FEATURES_KEYS = [
   "debug",
   "captureMessageContent",
   "linkSubagentTrace",
-  "logRetentionDays"
+  "logRetentionDays",
+  "maxContentChars"
 ];
 var KNOWN_METRICS_KEYS = [
   "exportIntervalSeconds",
@@ -41919,6 +41922,9 @@ var DIRECT_ENV_OTEL_KEYS = KNOWN_OTEL_KEYS.filter(
   (key) => !DEPRECATED_OTEL_KEYS.includes(key)
 );
 var DIRECT_ENV_FEATURE_KEYS = ["debug", "captureMessageContent", "linkSubagentTrace"];
+var DIRECT_ENV_FEATURE_INTEGER_KEYS = {
+  maxContentChars: { min: 0, max: 1e7 }
+};
 var DIRECT_ENV_METRICS_KEYS = KNOWN_METRICS_KEYS;
 function parseEnvBoolean(raw) {
   switch (raw.trim().toLowerCase()) {
@@ -41964,6 +41970,19 @@ function applyDirectEnvOverrides(config) {
     const parsed = parseEnvBoolean(raw);
     if (parsed === void 0) {
       console.warn(`[agentarts-dsh] env ${key} expects true/false, got "${raw}"; ignored`);
+      continue;
+    }
+    features[key] = parsed;
+    featuresChanged = true;
+  }
+  for (const [key, range] of Object.entries(DIRECT_ENV_FEATURE_INTEGER_KEYS)) {
+    const raw = process.env[key];
+    if (raw === void 0 || raw === "") continue;
+    const parsed = Number(raw);
+    if (!Number.isInteger(parsed) || parsed < range.min || parsed > range.max) {
+      console.warn(
+        `[agentarts-dsh] env ${key} expects an integer in [${range.min}, ${range.max}], got "${raw}"; ignored`
+      );
       continue;
     }
     features[key] = parsed;
@@ -42184,6 +42203,13 @@ function validateConfig(config) {
         issues.push({
           field: "features.logRetentionDays",
           message: `expected a non-negative integer, got ${JSON.stringify(retention)}`
+        });
+      }
+      const maxContentChars = config.features.maxContentChars;
+      if (maxContentChars !== void 0 && (typeof maxContentChars !== "number" || !Number.isInteger(maxContentChars) || maxContentChars < 0)) {
+        issues.push({
+          field: "features.maxContentChars",
+          message: `expected a non-negative integer (0 disables the limit), got ${JSON.stringify(maxContentChars)}`
         });
       }
     }
@@ -42525,7 +42551,8 @@ var state = {
   uptimeSeconds: 0,
   channels: { trace: newChannelHealth(), metrics: newChannelHealth() },
   observer: { errors: 0, lastError: null, suppressedLogs: 0 },
-  metrics: { foldedOther: 0, seriesCapFolded: 0, labelsTruncated: 0, pendingWindows: 0, resentWindows: 0 }
+  metrics: { foldedOther: 0, seriesCapFolded: 0, labelsTruncated: 0, pendingWindows: 0, resentWindows: 0 },
+  content: { truncated: 0, omitted: 0, oversizeSpans: 0 }
 };
 function resetHealth(version, now = Date.now()) {
   state.version = version;
@@ -42534,6 +42561,7 @@ function resetHealth(version, now = Date.now()) {
   state.channels.metrics = newChannelHealth();
   state.observer = { errors: 0, lastError: null, suppressedLogs: 0 };
   state.metrics = { foldedOther: 0, seriesCapFolded: 0, labelsTruncated: 0, pendingWindows: 0, resentWindows: 0 };
+  state.content = { truncated: 0, omitted: 0, oversizeSpans: 0 };
 }
 function errorText(error) {
   const text = error instanceof Error ? error.message || error.name : String(error ?? "unknown error");
@@ -42583,6 +42611,13 @@ function setMetricGauges(gauges) {
 function setSuppressedLogs(count) {
   state.observer.suppressedLogs = Math.max(0, Math.trunc(count));
 }
+function recordContentLimited(truncated, omitted) {
+  state.content.truncated += Math.max(0, Math.trunc(truncated));
+  state.content.omitted += Math.max(0, Math.trunc(omitted));
+}
+function recordOversizeSpan() {
+  state.content.oversizeSpans += 1;
+}
 function healthSnapshot(now = Date.now()) {
   const trace2 = state.channels.trace;
   const derivedDropped = Math.max(0, trace2.enqueued - trace2.exported - trace2.queueDepth - trace2.inFlight - trace2.buffered);
@@ -42596,14 +42631,15 @@ function healthSnapshot(now = Date.now()) {
       metrics: cloneChannel(state.channels.metrics)
     },
     observer: { ...state.observer },
-    metrics: { ...state.metrics }
+    metrics: { ...state.metrics },
+    content: { ...state.content }
   };
 }
 function healthSummaryLine(now = Date.now()) {
   const snapshot = healthSnapshot(now);
   const { trace: trace2, metrics: metrics2 } = snapshot.channels;
   const brief = (channel) => `ok=${channel.exportOk} fail=${channel.exportFail} retries=${channel.retries} exported=${channel.exported} dropped=${channel.dropped}`;
-  return `health: trace[${brief(trace2)} queue=${trace2.queueDepth} buffered=${trace2.buffered} resent=${trace2.resent}] metrics[${brief(metrics2)} pending=${snapshot.metrics.pendingWindows}] observer[errors=${snapshot.observer.errors}]`;
+  return `health: trace[${brief(trace2)} queue=${trace2.queueDepth} buffered=${trace2.buffered} resent=${trace2.resent}] metrics[${brief(metrics2)} pending=${snapshot.metrics.pendingWindows}] observer[errors=${snapshot.observer.errors}] content[truncated=${snapshot.content.truncated} omitted=${snapshot.content.omitted} oversizeSpans=${snapshot.content.oversizeSpans}]`;
 }
 
 // src/mapping.ts
@@ -44603,6 +44639,74 @@ var ExportResendBuffer = class {
   }
 };
 
+// src/content-limit.ts
+var DEFAULT_MAX_CONTENT_CHARS = 2e5;
+var PROTECTED_MAX_CHARS = 200;
+var MIN_KEEP_CHARS = 1e3;
+var TRUNCATED_MARKER = "\u2026[truncated by agentarts-dsh:";
+var OMITTED_TEXT = "[omitted by agentarts-dsh: content budget exhausted]";
+function cloneAndCollect(value, slots) {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) {
+    const out = new Array(value.length);
+    for (let i = 0; i < value.length; i++) {
+      const entry = value[i];
+      if (typeof entry === "string") {
+        out[i] = entry;
+        if (entry.length > PROTECTED_MAX_CHARS) slots.push({ holder: out, key: i, text: entry });
+      } else {
+        out[i] = cloneAndCollect(entry, slots);
+      }
+    }
+    return out;
+  }
+  if (value !== null && typeof value === "object") {
+    const out = {};
+    for (const [key, entry] of Object.entries(value)) {
+      if (typeof entry === "string") {
+        out[key] = entry;
+        if (entry.length > PROTECTED_MAX_CHARS) slots.push({ holder: out, key, text: entry });
+      } else {
+        out[key] = cloneAndCollect(entry, slots);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+function truncateText(text, keep) {
+  return `${text.slice(0, keep)}${TRUNCATED_MARKER} ${text.length - keep} more characters]`;
+}
+function limitContent(value, maxChars) {
+  if (maxChars <= 0) return { value, truncated: 0, omitted: 0 };
+  if (typeof value === "string") {
+    if (value.length <= maxChars) return { value, truncated: 0, omitted: 0 };
+    return { value: truncateText(value, maxChars), truncated: 1, omitted: 0 };
+  }
+  if (value === null || typeof value !== "object") return { value, truncated: 0, omitted: 0 };
+  const slots = [];
+  const cloned = cloneAndCollect(value, slots);
+  let budget = maxChars;
+  let truncated = 0;
+  let omitted = 0;
+  for (let i = slots.length - 1; i >= 0; i--) {
+    const slot = slots[i];
+    if (slot.text.length <= budget) {
+      budget -= slot.text.length;
+      continue;
+    }
+    if (budget >= MIN_KEEP_CHARS) {
+      slot.holder[slot.key] = truncateText(slot.text, budget);
+      truncated += 1;
+    } else {
+      slot.holder[slot.key] = OMITTED_TEXT;
+      omitted += 1;
+    }
+    budget = 0;
+  }
+  return { value: cloned, truncated, omitted };
+}
+
 // src/otel-reporter.ts
 var tracerProvider = null;
 var meterProvider = null;
@@ -44630,6 +44734,22 @@ var EXPORT_MAX_ATTEMPTS = 3;
 var EXPORT_RETRY_BACKOFF_MS = [2e3, 8e3];
 var EXPORT_RETRY_BACKOFF_TOTAL_MS = EXPORT_RETRY_BACKOFF_MS.reduce((sum, ms) => sum + ms, 0);
 var EXPORT_TOTAL_DEADLINE_MS = EXPORT_TIMEOUT_MS * EXPORT_MAX_ATTEMPTS + EXPORT_RETRY_BACKOFF_TOTAL_MS + 1e3;
+var DSH_HOST_SHUTDOWN_TIMEOUT_MS = 5e3;
+var HOST_SHUTDOWN_FLUSH_MS = 3e3;
+var HOST_SHUTDOWN_MAX_ATTEMPTS = 2;
+var HOST_SHUTDOWN_RETRY_BACKOFF_MS = [500];
+var hostShutdown = false;
+function markHostShutdown() {
+  if (hostShutdown) return;
+  hostShutdown = true;
+  log("[agentarts-dsh] host shutdown signal received; the final flush will use the reduced host shutdown budget");
+}
+function resolveShutdownBudgetMs() {
+  return hostShutdown ? HOST_SHUTDOWN_FLUSH_MS : SHUTDOWN_TIMEOUT_MS;
+}
+function resetHostShutdown() {
+  hostShutdown = false;
+}
 var DEFAULT_MAX_EXPORT_BATCH_SIZE = 64;
 function resolveExportBatchSize(raw = process.env.OTEL_BSP_MAX_EXPORT_BATCH_SIZE) {
   if (raw === void 0 || raw.trim() === "") return DEFAULT_MAX_EXPORT_BATCH_SIZE;
@@ -44641,11 +44761,13 @@ function resolveExportBatchSize(raw = process.env.OTEL_BSP_MAX_EXPORT_BATCH_SIZE
   return Math.floor(parsed);
 }
 function exportWithRetry(rawExport, payload, callback, label, describe, onSuccess, channel, backoffMs = EXPORT_RETRY_BACKOFF_MS) {
+  const maxAttempts = hostShutdown ? Math.min(HOST_SHUTDOWN_MAX_ATTEMPTS, EXPORT_MAX_ATTEMPTS) : EXPORT_MAX_ATTEMPTS;
+  const delays = hostShutdown && backoffMs === EXPORT_RETRY_BACKOFF_MS ? HOST_SHUTDOWN_RETRY_BACKOFF_MS : backoffMs;
   let attempt = 0;
   const run = () => {
     attempt += 1;
     if (attempt === 1) log(`[agentarts-dsh] ${label} exporting`, describe());
-    rawExport(payload, (result) => {
+    const handleResult = (result) => {
       if (result.code === import_core6.ExportResultCode.SUCCESS) {
         log(`[agentarts-dsh] ${label} export SUCCESS`, { ...describe(), attempt });
         onSuccess?.();
@@ -44655,12 +44777,12 @@ function exportWithRetry(rawExport, payload, callback, label, describe, onSucces
       const detail = {
         ...describe(),
         attempt,
-        maxAttempts: EXPORT_MAX_ATTEMPTS,
+        maxAttempts,
         code: result.code,
         error: result.error?.message || "unknown"
       };
-      if (attempt < EXPORT_MAX_ATTEMPTS) {
-        const delay = backoffMs[Math.min(attempt - 1, backoffMs.length - 1)];
+      if (attempt < maxAttempts) {
+        const delay = delays[Math.min(attempt - 1, delays.length - 1)];
         log(`[agentarts-dsh] ${label} export failed, retrying in ${delay}ms`, detail);
         if (channel) recordExportRetry(channel, result.error);
         const timer = setTimeout(run, delay);
@@ -44669,7 +44791,15 @@ function exportWithRetry(rawExport, payload, callback, label, describe, onSucces
       }
       logError(`[agentarts-dsh] ${label} export FAILED`, detail);
       callback(result);
-    });
+    };
+    try {
+      rawExport(payload, handleResult);
+    } catch (error) {
+      handleResult({
+        code: import_core6.ExportResultCode.FAILED,
+        error: error instanceof Error ? error : new Error(String(error))
+      });
+    }
   };
   run();
 }
@@ -44730,6 +44860,18 @@ function createBufferedTraceExport(rawExport, maxExportBytes, resend, hooks, ret
   return (spans, callback) => {
     setInFlight(inFlight + spans.length);
     const chunks = splitSpansBySize(spans, maxExportBytes);
+    for (const chunk of chunks) {
+      if (chunk.length === 1) {
+        const bytes = estimateSpanBytes(chunk[0]);
+        if (bytes > maxExportBytes) {
+          recordOversizeSpan();
+          logErrorLimited(
+            "oversize-span",
+            `[agentarts-dsh] APM (Traces) a single span is estimated at ${bytes} bytes, above the ${maxExportBytes} byte export budget; it is sent alone and may be rejected by the server (see features.maxContentChars)`
+          );
+        }
+      }
+    }
     const finish = (exportedCount, result, unsent = []) => {
       setInFlight(inFlight - spans.length);
       if (unsent.length > 0) {
@@ -44944,6 +45086,7 @@ function initOtel(config, options = {}) {
   lastHealthWriteTs = 0;
   resetHealth(PROBE_VERSION);
   syncedDroppedWindows = 0;
+  resetHostShutdown();
   traceInFlightSpans = 0;
   const apmEnabled = config.agentarts_agentops_otel_agent_apm_enable === true;
   const aomEnabled = config.agentarts_agentops_otel_agent_aom_enable === true;
@@ -45518,10 +45661,10 @@ function processTurn(turnId, events, handle) {
         const inputMessages = otherEvent && otherEvent["gen_ai.input.messages"] || firstRequest && messagesWithRole(firstRequest, "gen_ai.input.messages", "user") || lastResponse && messagesWithRole(lastResponse, "gen_ai.input.messages", "user");
         const outputMessages = otherEvent && otherEvent["gen_ai.output.messages"] || lastResponse && messagesWithRole(lastResponse, "gen_ai.output.messages", "assistant") || firstRequest && messagesWithRole(firstRequest, "gen_ai.output.messages", "assistant");
         if (inputMessages) {
-          setAttr(rootSpan, "gen_ai.input.messages", toJsonAttr(inputMessages));
+          setAttr(rootSpan, "gen_ai.input.messages", contentAttribute(inputMessages));
         }
         if (outputMessages) {
-          setAttr(rootSpan, "gen_ai.output.messages", toJsonAttr(outputMessages));
+          setAttr(rootSpan, "gen_ai.output.messages", contentAttribute(outputMessages));
         }
       }
       logDebug("[agentarts-dsh] OTel root agent span created:", turnId);
@@ -45813,7 +45956,7 @@ function processLlmSpan(events) {
         setAttr(span, "gen_ai.request.is_stream", requestEvent["gen_ai.request.is_stream"]);
         if (captureContent()) {
           if (requestEvent["gen_ai.input.messages"]) {
-            setAttr(span, "gen_ai.input.messages", JSON.stringify(requestEvent["gen_ai.input.messages"]));
+            setAttr(span, "gen_ai.input.messages", contentAttribute(requestEvent["gen_ai.input.messages"]));
           }
         }
       }
@@ -45844,10 +45987,10 @@ function processLlmSpan(events) {
         setAttr(span, "cost_usd", responseEvent["cost_usd"]);
         if (captureContent()) {
           if (responseEvent["gen_ai.input.messages"]) {
-            setAttr(span, "gen_ai.input.messages", JSON.stringify(responseEvent["gen_ai.input.messages"]));
+            setAttr(span, "gen_ai.input.messages", contentAttribute(responseEvent["gen_ai.input.messages"]));
           }
           if (responseEvent["gen_ai.output.messages"]) {
-            setAttr(span, "gen_ai.output.messages", JSON.stringify(responseEvent["gen_ai.output.messages"]));
+            setAttr(span, "gen_ai.output.messages", contentAttribute(responseEvent["gen_ai.output.messages"]));
           }
         }
         if (responseEvent["error.type"]) {
@@ -45946,14 +46089,14 @@ function processToolSpan(events, skipSkillMetrics = false) {
         setAttr(span, "gen_ai.tool.name", callEvent["gen_ai.tool.name"]);
         setAttr(span, "gen_ai.tool.call.id", callEvent["gen_ai.tool.call.id"]);
         if (captureContent()) {
-          setAttr(span, "gen_ai.tool.call.arguments", callEvent["gen_ai.tool.call.arguments"]);
+          setAttr(span, "gen_ai.tool.call.arguments", contentAttribute(callEvent["gen_ai.tool.call.arguments"]));
         }
       }
       if (resultEvent) {
         setAttr(span, "gen_ai.tool.name", resultEvent["gen_ai.tool.name"]);
         setAttr(span, "gen_ai.tool.call.id", resultEvent["gen_ai.tool.call.id"]);
         if (captureContent()) {
-          setAttr(span, "gen_ai.tool.call.result", resultEvent["gen_ai.tool.call.result"]);
+          setAttr(span, "gen_ai.tool.call.result", contentAttribute(resultEvent["gen_ai.tool.call.result"]));
         }
       }
       const toolCallStatus = resultEvent ? resultEvent["gen_ai.call.status"] !== false && resultEvent["gen_ai.call.status"] !== "false" : true;
@@ -46165,8 +46308,15 @@ function buildSkillMetricAttrs(event, skillName) {
 function sortByTime(events) {
   return [...events].sort((a, b) => Number(a.time_unix_nano || 0) - Number(b.time_unix_nano || 0));
 }
-function toJsonAttr(value) {
-  return typeof value === "string" ? value : JSON.stringify(value);
+var contentCharsLimit = DEFAULT_MAX_CONTENT_CHARS;
+function setContentCharsLimit(maxChars) {
+  contentCharsLimit = Number.isFinite(maxChars) && maxChars >= 0 ? Math.floor(maxChars) : DEFAULT_MAX_CONTENT_CHARS;
+}
+function contentAttribute(value) {
+  if (value === void 0 || value === null) return void 0;
+  const limited = limitContent(value, contentCharsLimit);
+  if (limited.truncated > 0 || limited.omitted > 0) recordContentLimited(limited.truncated, limited.omitted);
+  return typeof limited.value === "string" ? limited.value : JSON.stringify(limited.value);
 }
 function messagesWithRole(event, key, role) {
   const messages = event?.[key];
@@ -46281,6 +46431,9 @@ async function shutdownOtel(token) {
   }
   pipelineToken = null;
   const startedAt = Date.now();
+  const budgetMs = resolveShutdownBudgetMs();
+  const deadline = startedAt + budgetMs;
+  const remaining = () => Math.max(0, deadline - Date.now());
   const provider = tracerProvider;
   const meter = meterProvider;
   const producer = metricProducer;
@@ -46295,35 +46448,47 @@ async function shutdownOtel(token) {
   batchSpanProcessor = null;
   traceResend = null;
   activeSessionsSupplier = null;
-  const promises3 = [];
-  if (provider) {
-    log("[agentarts-dsh] OTel shutting down APM (Traces)...");
-    promises3.push(
-      shutdownWithTimeout(() => provider.shutdown(), SHUTDOWN_TIMEOUT_MS, "APM (Traces)").then(() => {
-        log("[agentarts-dsh] OTel APM shutdown complete");
-      }).catch((error) => {
-        logError("[agentarts-dsh] OTel APM shutdown failed:", error);
-      })
+  if (hostShutdown) {
+    log(
+      `[agentarts-dsh] host shutdown in progress: final flush budget ${budgetMs}ms (DSH force-exits the process about ${DSH_HOST_SHUTDOWN_TIMEOUT_MS / 1e3}s after the shutdown signal)`
     );
   }
+  const promises3 = [];
   if (meter) {
     log("[agentarts-dsh] OTel shutting down AOM (Metrics)...");
     promises3.push(
-      shutdownWithTimeout(
-        () => meter.shutdown({ timeoutMillis: SHUTDOWN_TIMEOUT_MS }),
-        SHUTDOWN_TIMEOUT_MS,
-        "AOM (Metrics)"
-      ).then(() => {
+      shutdownWithTimeout(() => meter.shutdown({ timeoutMillis: budgetMs }), budgetMs, "AOM (Metrics)").then(() => {
         log("[agentarts-dsh] OTel AOM shutdown complete");
       }).catch((error) => {
         logError("[agentarts-dsh] OTel AOM shutdown failed:", error);
       })
     );
   }
-  await Promise.allSettled(promises3);
-  if (resend && resend.stats.spans > 0) {
-    await resend.flush(Math.max(0, SHUTDOWN_TIMEOUT_MS - (Date.now() - startedAt)));
+  if (provider) {
+    log("[agentarts-dsh] OTel shutting down APM (Traces)...");
+    promises3.push(
+      (async () => {
+        if (remaining() > 0) {
+          await shutdownWithTimeout(() => provider.forceFlush(), remaining(), "APM (Traces) final flush");
+        } else {
+          logError("[agentarts-dsh] OTel APM final flush skipped: shutdown budget already exhausted");
+        }
+        if (resend && resend.stats.spans > 0 && remaining() > 0) {
+          const left = await resend.flush(remaining());
+          if (left > 0) logError(`[agentarts-dsh] OTel APM resend buffer still holds ${left} span(s) after the final flush`);
+        }
+        if (remaining() > 0) {
+          await shutdownWithTimeout(() => provider.shutdown(), remaining(), "APM (Traces) shutdown");
+        } else {
+          logError("[agentarts-dsh] OTel APM shutdown skipped: shutdown budget already exhausted");
+        }
+        log("[agentarts-dsh] OTel APM shutdown complete");
+      })().catch((error) => {
+        logError("[agentarts-dsh] OTel APM shutdown failed:", error);
+      })
+    );
   }
+  await Promise.allSettled(promises3);
   const lostSpans = resend?.close("shutdown before a successful re-send") ?? 0;
   if (lostSpans > 0) {
     logError(
@@ -46336,7 +46501,7 @@ async function shutdownOtel(token) {
   }
   if (pipelineToken !== null) return;
   syncMetricGauges(metrics2, producer);
-  log("[agentarts-dsh] OTel shutdown complete;", healthSummaryLine());
+  log(`[agentarts-dsh] OTel shutdown complete in ${Date.now() - startedAt}ms;`, healthSummaryLine());
   scheduleHealthWrite(true);
 }
 function recordCallMetric(event) {
@@ -46417,6 +46582,20 @@ var DshMetricsPlugin = class {
       }
     }
   }
+  /** 监听宿主关闭信号，返回取消监听的清理函数 */
+  watchHostShutdownSignals() {
+    const onSignal = () => markHostShutdown();
+    const cleanups = [];
+    for (const signal of ["SIGINT", "SIGTERM"]) {
+      try {
+        process.once(signal, onSignal);
+        cleanups.push(() => process.removeListener(signal, onSignal));
+      } catch (error) {
+        logError(`[agentarts-dsh] cannot watch ${signal}; the final flush will use the normal shutdown budget:`, error);
+      }
+    }
+    return cleanups;
+  }
   /** 初始化日志、上报管线、协调器与事件订阅（可能抛错，由构造函数兜底） */
   start(dsh, config, apmEnabled, aomEnabled) {
     const outputDir = resolveOutputDir(config);
@@ -46424,6 +46603,7 @@ var DshMetricsPlugin = class {
     initLogger(logsDir2, config.features?.logRetentionDays ?? 14);
     setDebugEnabled(config.features.debug);
     setCaptureContentEnabled(config.features.captureMessageContent);
+    setContentCharsLimit(config.features.maxContentChars);
     setAgentName(config.agent_name);
     log("[agentarts-dsh] plugin starting, version:", PROBE_VERSION);
     log("[agentarts-dsh] config loaded:", {
@@ -46502,9 +46682,11 @@ var DshMetricsPlugin = class {
           config.features.captureMessageContent = next.features.captureMessageContent;
           config.features.linkSubagentTrace = next.features.linkSubagentTrace;
           config.features.logRetentionDays = next.features.logRetentionDays;
+          config.features.maxContentChars = next.features.maxContentChars;
           config.agent_name = next.agent_name;
           setDebugEnabled(next.features.debug);
           setCaptureContentEnabled(next.features.captureMessageContent);
+          setContentCharsLimit(next.features.maxContentChars);
           setAgentName(next.agent_name);
           setLogRetentionDays(next.features.logRetentionDays);
           reportIssues(next);
@@ -46530,6 +46712,7 @@ var DshMetricsPlugin = class {
     const disposers = this.disposers;
     disposers.push(
       stopConfigWatch,
+      ...this.watchHostShutdownSignals(),
       dsh.on("session/created", (session) => {
         try {
           this.coordinator.adoptSession(session);

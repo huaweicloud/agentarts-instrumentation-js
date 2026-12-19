@@ -11,11 +11,13 @@ import { DshTraceCoordinator } from "./coordinator.js"
 import {
   beginRootSpan,
   initOtel,
+  markHostShutdown,
   recordCallMetric,
   reportEvents,
   setActiveSessionsSupplier,
   setAgentName,
   setCaptureContentEnabled,
+  setContentCharsLimit,
   shutdownOtel
 } from "./otel-reporter.js"
 import { PROBE_VERSION } from "./probe-version.generated.js"
@@ -106,6 +108,22 @@ export default class DshMetricsPlugin {
     }
   }
 
+  /** 监听宿主关闭信号，返回取消监听的清理函数 */
+  private watchHostShutdownSignals(): (() => void)[] {
+    const onSignal = () => markHostShutdown()
+    const cleanups: (() => void)[] = []
+    for (const signal of ["SIGINT", "SIGTERM"] as const) {
+      try {
+        process.once(signal, onSignal)
+        cleanups.push(() => process.removeListener(signal, onSignal))
+      } catch (error) {
+        // 个别运行时不允许监听该信号：忽略，关闭流程仍按普通预算进行
+        logError(`[agentarts-dsh] cannot watch ${signal}; the final flush will use the normal shutdown budget:`, error)
+      }
+    }
+    return cleanups
+  }
+
   /** 初始化日志、上报管线、协调器与事件订阅（可能抛错，由构造函数兜底） */
   private start(dsh: any, config: any, apmEnabled: boolean, aomEnabled: boolean) {
     const outputDir = resolveOutputDir(config)
@@ -113,6 +131,7 @@ export default class DshMetricsPlugin {
     initLogger(logsDir, config.features?.logRetentionDays ?? 14)
     setDebugEnabled(config.features.debug)
     setCaptureContentEnabled(config.features.captureMessageContent)
+    setContentCharsLimit(config.features.maxContentChars)
     setAgentName(config.agent_name)
     log("[agentarts-dsh] plugin starting, version:", PROBE_VERSION)
     log("[agentarts-dsh] config loaded:", {
@@ -201,9 +220,11 @@ export default class DshMetricsPlugin {
           config.features.captureMessageContent = next.features.captureMessageContent
           config.features.linkSubagentTrace = next.features.linkSubagentTrace
           config.features.logRetentionDays = next.features.logRetentionDays
+          config.features.maxContentChars = next.features.maxContentChars
           config.agent_name = next.agent_name
           setDebugEnabled(next.features.debug)
           setCaptureContentEnabled(next.features.captureMessageContent)
+          setContentCharsLimit(next.features.maxContentChars)
           setAgentName(next.agent_name)
           setLogRetentionDays(next.features.logRetentionDays)
           reportIssues(next)
@@ -229,6 +250,9 @@ export default class DshMetricsPlugin {
     const disposers = this.disposers
     disposers.push(
       stopConfigWatch,
+      // DSH 宿主在收到 SIGINT / SIGTERM 后只给插件树 5 秒时间卸载，随后强制退出进程：
+      // 收到信号时通知上报层缩短最终导出预算。这里只做标记，不改变进程的信号处理（退出仍由 DSH 负责）。
+      ...this.watchHostShutdownSignals(),
       dsh.on("session/created", (session: any) => {
         try {
           this.coordinator!.adoptSession(session)

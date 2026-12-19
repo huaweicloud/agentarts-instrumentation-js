@@ -25,6 +25,8 @@ DSH（DeepSeek Harness）可观测插件：采集 DSH 运行时的 **trace**（�
 │   ├── dsh-agentarts-plugin.ps1   # Windows
 │   └── dsh-agentarts-plugin.sh     # Linux / macOS / WSL
 ├── scripts/pack.mjs            # npm pack 后归一化 tgz 文件名
+├── scripts/e2e-smoke.mjs       # 端到端冒烟：本地 OTLP gRPC 接收端 + 隔离子进程（npm run e2e）
+├── scripts/e2e-harness.mjs     # 冒烟子进程：加载 dist/plugin.mjs，用仿 DSH 上下文模拟一轮对话
 ├── build.mjs                   # 版本注入 + esbuild 打包
 ├── cordis.patch.yml            # DSH bundle 补丁：插入插件行
 ├── locale/{en,zh}.json         # 插件管理器显示元数据（meta.title / meta.description）
@@ -97,12 +99,13 @@ DSH 运行时 ── session/created|event|disposed、llm/stream ──▶ coord
 - `features.captureMessageContent`：是否采集消息内容（关闭后不上报 `gen_ai.input/output.messages`、工具参数/结果文本等）。配置脚本可直接切换：`-NoMessageContent` / `--no-message-content`（关闭）、`-CaptureMessageContent $true` / `--capture-message-content true`（开启）。关闭时 `skill` 工具仍会上报**仅含技能名**的参数，用于技能维度识别。
 - `features.debug`：开启后写 DEBUG 明细日志。
 - `features.logRetentionDays`：按天保留 `data/logs` 日志，超期自动删除（默认 14，`0` 关闭清理）。
+- `features.maxContentChars`：每个内容属性（输入 / 输出消息、工具参数与结果）的字符预算，默认 200000，`0` 不限制，热生效。超出时优先保留最新的内容，较早的内容被截断（末尾带标记）或省略，避免超大上下文或工具结果让单个 span 超过服务端接收上限；截断与省略的次数见 `health.json` 的 `content` 字段。
 
 **启动校验**：插件加载时对 config.json 做字段校验，问题以 `[agentarts-dsh] config warning [字段]: ...` 形式输出到 DSH 主日志与文件日志：未知键给出最近键拼写建议（如 `agent_nam` → `agent_name`）、APM 开启但必填项缺失、已废弃的 `resource_version`（资源版本统一取 DSH 版本，配置里写了会被忽略）、`features` 字段类型错误等。均为告警级，不阻止运行。
 
 **热重载**：运行期修改 config.json 后（300ms 防抖），`features.*`（debug / captureMessageContent / linkSubagentTrace / logRetentionDays）与 `agent_name` 即时生效，无需重启；`otel`、`metrics`、`enabled`、`outputDir`、`user.id` 的变更只提示「需重启 DSH 生效」（OTel 管线、指标设置与 userId 在构造期绑定）。解析失败时保持当前配置并告警。
 
-**故障隔离**：探针的任何异常都不会影响 DSH 会话——事件处理、span 构建、指标记录各自捕获异常；初始化失败时插件保持惰性并在 DSH 主日志给出原因；同一进程内若出现第二个探针实例，新实例会先让旧实例停止上报，避免双倍数据。
+**故障隔离**：探针的任何异常都不会影响 DSH 会话——事件处理、span 构建、指标记录各自捕获异常；初始化失败时插件保持惰性并在 DSH 主日志给出原因；同一进程内若出现第二个探针实例，新实例会先让旧实例停止上报，避免双倍数据。关闭 DSH 时宿主只给插件 5 秒时间卸载，探针据此把最终导出的预算限制在 3 秒内，不会拖住退出。
 
 **自监控**：运行期间把健康快照写到 `<outputDir>/health.json`（每次导出后更新），内容包括两条通道各自「入队 / 已导出 / 导出成功与失败次数 / 重试次数 / 丢弃数 / 队列深度 / 最近一次成功与失败时间及原因」，以及探针自身的异常计数和指标基数折叠次数；字段说明见 [docs/接入指导.md](docs/接入指导.md) 的「健康自检」。导出失败不会立即丢失：指标窗口会保留并合并到下一个周期重发（至少一次语义），连续失败超过 50 个窗口才丢弃；调用链重试耗尽的批次进入内存缓冲（默认最多 4096 条 / 32 MiB，缓存 30 分钟），网络恢复后按先进先出补报。两者都只有 `dropped` 增长才表示有数据丢失。
 
@@ -113,6 +116,21 @@ DSH 运行时 ── session/created|event|disposed、llm/stream ──▶ coord
 **凭据处理**：脚本写入 `config.json` 后会自动收紧文件权限（Windows 下移除继承，仅保留当前用户、SYSTEM、Administrators；Linux/macOS 下 `chmod 600`），历史备份同样处理，并只保留最近 5 份备份——备份同样含明文凭据。凭据也可以通过环境变量 `DSH_AGENTARTS_APM_TOKEN` 提供，避免出现在命令行（会被 shell 历史与进程列表记录）。
 
 安全审查的范围、已修复问题与残余风险见 [SECURITY-NOTES.md](SECURITY-NOTES.md)。
+
+## 开发与验证
+
+```sh
+npm install        # 安装开发依赖（运行时依赖全部内联进 dist/plugin.mjs）
+npm run build      # tsc + esbuild：编译测试并重新生成 dist/plugin.mjs（入库的分发产物，改了 src 必须重新构建）
+npm test           # 单元测试（node --test）
+npm run e2e        # 端到端冒烟：本地 OTLP gRPC 接收端 + 隔离 HOME 的子进程，验证真实产物的双通道导出
+```
+
+`npm run e2e` 不需要任何凭据，也不访问真实网络：它启动一个本地 OTLP gRPC 接收端，在临时目录作为 HOME 的
+全新子进程里加载 `dist/plugin.mjs`，用环境变量把 APM / AOM 两路指向本地接收端，模拟一轮对话
+（LLM 流式调用 + 工具调用）后卸载插件，然后断言调用链层级（`invoke_agent → react step → chat / execute_tool`）、
+span 属性、指标名与取值、鉴权 metadata、`health.json` 的计数，以及日志里没有凭据。它验证的是「数据按 OTLP
+协议发出且结构正确」；对真实 AgentArts 平台的入库仍按接入指导手工验证一次。
 
 ## 隐私与数据外发（重要）
 

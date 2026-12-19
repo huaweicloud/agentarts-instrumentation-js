@@ -26,7 +26,11 @@
     // 串联子 agent trace 到父 trace（默认开启；false 时子 agent trace 独立上报）
     "linkSubagentTrace": true,
     // 日志保留天数：自动删除更早的 plugin-YYYY-MM-DD.log（0 关闭清理）
-    "logRetentionDays": 14
+    "logRetentionDays": 14,
+    // 每个内容属性（输入 / 输出消息、工具参数与结果）的字符预算：超出时优先保留最新的内容，
+    // 较早的内容被截断（末尾带标记）或省略，避免超大上下文 / 工具结果让单个 span 超过服务端接收上限。
+    // 0 表示不限制。热生效。
+    "maxContentChars": 200000
   },
   // OpenTelemetry 上报配置（APM 调用链 / AOM 指标；默认不配置则不上报）
   "otel": {

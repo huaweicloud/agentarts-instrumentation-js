@@ -63,6 +63,15 @@ export interface ProbeHealth {
     /** 已合并到后续窗口重发的窗口数 */
     resentWindows: number
   }
+  /** span 内容属性（消息、提示词、工具参数与结果）的长度控制 */
+  content: {
+    /** 因超过 maxContentChars 被截断的字符串个数 */
+    truncated: number
+    /** 因预算耗尽被整体省略的字符串个数 */
+    omitted: number
+    /** 估算字节数超过单批导出预算、只能单独成批的 span 数 */
+    oversizeSpans: number
+  }
 }
 
 const ERROR_TEXT_LIMIT = 300
@@ -91,7 +100,8 @@ const state: ProbeHealth = {
   uptimeSeconds: 0,
   channels: { trace: newChannelHealth(), metrics: newChannelHealth() },
   observer: { errors: 0, lastError: null, suppressedLogs: 0 },
-  metrics: { foldedOther: 0, seriesCapFolded: 0, labelsTruncated: 0, pendingWindows: 0, resentWindows: 0 }
+  metrics: { foldedOther: 0, seriesCapFolded: 0, labelsTruncated: 0, pendingWindows: 0, resentWindows: 0 },
+  content: { truncated: 0, omitted: 0, oversizeSpans: 0 }
 }
 
 /** 重置全部计数（每次初始化上报管线时调用） */
@@ -102,6 +112,7 @@ export function resetHealth(version: string, now: number = Date.now()) {
   state.channels.metrics = newChannelHealth()
   state.observer = { errors: 0, lastError: null, suppressedLogs: 0 }
   state.metrics = { foldedOther: 0, seriesCapFolded: 0, labelsTruncated: 0, pendingWindows: 0, resentWindows: 0 }
+  state.content = { truncated: 0, omitted: 0, oversizeSpans: 0 }
 }
 
 function errorText(error: unknown): string {
@@ -178,6 +189,17 @@ export function setSuppressedLogs(count: number) {
   state.observer.suppressedLogs = Math.max(0, Math.trunc(count))
 }
 
+/** 内容属性因超过 maxContentChars 被截断 / 被省略的字符串个数 */
+export function recordContentLimited(truncated: number, omitted: number) {
+  state.content.truncated += Math.max(0, Math.trunc(truncated))
+  state.content.omitted += Math.max(0, Math.trunc(omitted))
+}
+
+/** 一个 span 的估算字节数超过单批导出预算：只能单独成批，且可能被服务端拒绝 */
+export function recordOversizeSpan() {
+  state.content.oversizeSpans += 1
+}
+
 /**
  * 生成健康快照（深拷贝，可安全地序列化）。
  *
@@ -198,7 +220,8 @@ export function healthSnapshot(now: number = Date.now()): ProbeHealth {
       metrics: cloneChannel(state.channels.metrics)
     },
     observer: { ...state.observer },
-    metrics: { ...state.metrics }
+    metrics: { ...state.metrics },
+    content: { ...state.content }
   }
 }
 
@@ -211,6 +234,7 @@ export function healthSummaryLine(now: number = Date.now()): string {
   return (
     `health: trace[${brief(trace)} queue=${trace.queueDepth} buffered=${trace.buffered} resent=${trace.resent}] ` +
     `metrics[${brief(metrics)} pending=${snapshot.metrics.pendingWindows}] ` +
-    `observer[errors=${snapshot.observer.errors}]`
+    `observer[errors=${snapshot.observer.errors}] ` +
+    `content[truncated=${snapshot.content.truncated} omitted=${snapshot.content.omitted} oversizeSpans=${snapshot.content.oversizeSpans}]`
   )
 }

@@ -27,15 +27,18 @@ import { StateMetricsSampler } from "./metrics/state.js"
 import type { CallMetricEvent } from "./metrics/types.js"
 import { ExportResendBuffer } from "./export-resend.js"
 import type { ResendBufferOptions } from "./export-resend.js"
+import { DEFAULT_MAX_CONTENT_CHARS, limitContent } from "./content-limit.js"
 import {
   addDropped,
   healthSnapshot,
   healthSummaryLine,
   noteObserverError,
+  recordContentLimited,
   recordExportEnqueued,
   recordExportPartial,
   recordExportRetry,
   recordExportSuccess,
+  recordOversizeSpan,
   resetHealth,
   setMetricGauges,
   setQueueDepth,
@@ -168,6 +171,45 @@ const EXPORT_RETRY_BACKOFF_TOTAL_MS = EXPORT_RETRY_BACKOFF_MS.reduce((sum, ms) =
 export const EXPORT_TOTAL_DEADLINE_MS = EXPORT_TIMEOUT_MS * EXPORT_MAX_ATTEMPTS + EXPORT_RETRY_BACKOFF_TOTAL_MS + 1_000
 
 /**
+ * DSH 宿主关闭进程时留给插件树的总预算，以及探针在宿主关闭路径上的最终导出预算。
+ *
+ * DSH 在收到 SIGINT / SIGTERM（或主动关闭）后开始卸载整棵插件树，并在 5 秒后无条件
+ * `process.exit`（`@deepseek-ai/dsh` 的 profile-boot：`PROCESS_SHUTDOWN_TIMEOUT_MS = 5000`）。
+ * 因此插件卸载函数里的最终导出最多只有这 5 秒：普通卸载（热重载、插件停用）使用的
+ * SHUTDOWN_TIMEOUT_MS（35s）在这条路径上无法兑现，而且超时的部分来不及输出丢失摘要。
+ * 插件在收到信号时调用 markHostShutdown()，关闭流程改用下面这个较小的预算，
+ * 给其他插件的卸载与收尾日志留出余量。
+ */
+export const DSH_HOST_SHUTDOWN_TIMEOUT_MS = 5_000
+export const HOST_SHUTDOWN_FLUSH_MS = 3_000
+/** 宿主关闭路径上的重试策略：最多 2 次尝试、退避 500ms（普通路径为 3 次、2s / 8s） */
+const HOST_SHUTDOWN_MAX_ATTEMPTS = 2
+const HOST_SHUTDOWN_RETRY_BACKOFF_MS = [500]
+
+let hostShutdown = false
+
+/** 宿主开始关闭进程（收到 SIGINT / SIGTERM）时由插件调用：之后的最终导出按宿主预算进行 */
+export function markHostShutdown() {
+  if (hostShutdown) return
+  hostShutdown = true
+  log("[agentarts-dsh] host shutdown signal received; the final flush will use the reduced host shutdown budget")
+}
+
+export function isHostShutdown() {
+  return hostShutdown
+}
+
+/** 关闭流程的预算：宿主关闭路径取 HOST_SHUTDOWN_FLUSH_MS，普通卸载取 SHUTDOWN_TIMEOUT_MS */
+export function resolveShutdownBudgetMs(): number {
+  return hostShutdown ? HOST_SHUTDOWN_FLUSH_MS : SHUTDOWN_TIMEOUT_MS
+}
+
+/** 重新初始化上报管线时清除宿主关闭标记（测试与插件重载用） */
+function resetHostShutdown() {
+  hostShutdown = false
+}
+
+/**
  * 每批导出的 span 数量。
  *
  * OTel 默认 512，但实战中一批 429 个 span 就会超出服务端接收上限而整批失败；
@@ -196,11 +238,14 @@ function exportWithRetry<T>(
   channel?: ChannelName,
   backoffMs: readonly number[] = EXPORT_RETRY_BACKOFF_MS
 ) {
+  // 宿主关闭路径上用更短的重试策略：预算只有几秒，2s / 8s 的退避会耗光它
+  const maxAttempts = hostShutdown ? Math.min(HOST_SHUTDOWN_MAX_ATTEMPTS, EXPORT_MAX_ATTEMPTS) : EXPORT_MAX_ATTEMPTS
+  const delays = hostShutdown && backoffMs === EXPORT_RETRY_BACKOFF_MS ? HOST_SHUTDOWN_RETRY_BACKOFF_MS : backoffMs
   let attempt = 0
   const run = () => {
     attempt += 1
     if (attempt === 1) log(`[agentarts-dsh] ${label} exporting`, describe())
-    rawExport(payload, (result) => {
+    const handleResult = (result: ExportResult) => {
       if (result.code === ExportResultCode.SUCCESS) {
         log(`[agentarts-dsh] ${label} export SUCCESS`, { ...describe(), attempt })
         onSuccess?.()
@@ -210,12 +255,12 @@ function exportWithRetry<T>(
       const detail = {
         ...describe(),
         attempt,
-        maxAttempts: EXPORT_MAX_ATTEMPTS,
+        maxAttempts,
         code: result.code,
         error: result.error?.message || "unknown"
       }
-      if (attempt < EXPORT_MAX_ATTEMPTS) {
-        const delay = backoffMs[Math.min(attempt - 1, backoffMs.length - 1)]
+      if (attempt < maxAttempts) {
+        const delay = delays[Math.min(attempt - 1, delays.length - 1)]
         log(`[agentarts-dsh] ${label} export failed, retrying in ${delay}ms`, detail)
         if (channel) recordExportRetry(channel, result.error)
         // unref：重试定时器不能拖住 DSH 进程退出
@@ -225,7 +270,17 @@ function exportWithRetry<T>(
       }
       logError(`[agentarts-dsh] ${label} export FAILED`, detail)
       callback(result)
-    })
+    }
+    try {
+      rawExport(payload, handleResult)
+    } catch (error) {
+      // 导出器同步抛错（如地址非法、通道已关闭）同样按一次失败处理：走重试与健康计数，
+      // 不能让异常穿回 SDK 的导出回调（那会绕过重试，也不会计入失败数）
+      handleResult({
+        code: ExportResultCode.FAILED,
+        error: error instanceof Error ? error : new Error(String(error))
+      })
+    }
   }
   run()
 }
@@ -322,6 +377,19 @@ export function createBufferedTraceExport(
   return (spans, callback) => {
     setInFlight(inFlight + spans.length)
     const chunks = splitSpansBySize(spans, maxExportBytes)
+    // 单个 span 就超过单批字节预算：只能单独成批，且可能被服务端拒绝。限频告警并计数，提示用 maxContentChars 控制
+    for (const chunk of chunks) {
+      if (chunk.length === 1) {
+        const bytes = estimateSpanBytes(chunk[0])
+        if (bytes > maxExportBytes) {
+          recordOversizeSpan()
+          logErrorLimited(
+            "oversize-span",
+            `[agentarts-dsh] APM (Traces) a single span is estimated at ${bytes} bytes, above the ${maxExportBytes} byte export budget; it is sent alone and may be rejected by the server (see features.maxContentChars)`
+          )
+        }
+      }
+    }
     const finish = (exportedCount: number, result: ExportResult, unsent: readonly ReadableSpan[][] = []) => {
       setInFlight(inFlight - spans.length)
       if (unsent.length > 0) {
@@ -629,6 +697,7 @@ function initOtel(config: AgentArtsOtelConfig, options: InitOtelOptions = {}): s
   lastHealthWriteTs = 0
   resetHealth(PROBE_VERSION)
   syncedDroppedWindows = 0
+  resetHostShutdown()
   traceInFlightSpans = 0
   const apmEnabled = config.agentarts_agentops_otel_agent_apm_enable === true
   const aomEnabled = config.agentarts_agentops_otel_agent_aom_enable === true
@@ -1277,10 +1346,10 @@ function processTurn(turnId: string, events: TurnEventRecord[], handle: RootSpan
           (lastResponse && messagesWithRole(lastResponse, "gen_ai.output.messages", "assistant")) ||
           (firstRequest && messagesWithRole(firstRequest, "gen_ai.output.messages", "assistant"))
         if (inputMessages) {
-          setAttr(rootSpan, "gen_ai.input.messages", toJsonAttr(inputMessages))
+          setAttr(rootSpan, "gen_ai.input.messages", contentAttribute(inputMessages))
         }
         if (outputMessages) {
-          setAttr(rootSpan, "gen_ai.output.messages", toJsonAttr(outputMessages))
+          setAttr(rootSpan, "gen_ai.output.messages", contentAttribute(outputMessages))
         }
       }
       logDebug("[agentarts-dsh] OTel root agent span created:", turnId)
@@ -1602,7 +1671,7 @@ function processLlmSpan(events: TurnEventRecord[]) {
         setAttr(span, "gen_ai.request.is_stream", requestEvent["gen_ai.request.is_stream"])
         if (captureContent()) {
           if (requestEvent["gen_ai.input.messages"]) {
-            setAttr(span, "gen_ai.input.messages", JSON.stringify(requestEvent["gen_ai.input.messages"]))
+            setAttr(span, "gen_ai.input.messages", contentAttribute(requestEvent["gen_ai.input.messages"]))
           }
         }
       }
@@ -1633,10 +1702,10 @@ function processLlmSpan(events: TurnEventRecord[]) {
         setAttr(span, "cost_usd", responseEvent["cost_usd"])
         if (captureContent()) {
           if (responseEvent["gen_ai.input.messages"]) {
-            setAttr(span, "gen_ai.input.messages", JSON.stringify(responseEvent["gen_ai.input.messages"]))
+            setAttr(span, "gen_ai.input.messages", contentAttribute(responseEvent["gen_ai.input.messages"]))
           }
           if (responseEvent["gen_ai.output.messages"]) {
-            setAttr(span, "gen_ai.output.messages", JSON.stringify(responseEvent["gen_ai.output.messages"]))
+            setAttr(span, "gen_ai.output.messages", contentAttribute(responseEvent["gen_ai.output.messages"]))
           }
         }
         if (responseEvent["error.type"]) {
@@ -1738,14 +1807,14 @@ function processToolSpan(events: TurnEventRecord[], skipSkillMetrics = false) {
         setAttr(span, "gen_ai.tool.name", callEvent["gen_ai.tool.name"])
         setAttr(span, "gen_ai.tool.call.id", callEvent["gen_ai.tool.call.id"])
         if (captureContent()) {
-          setAttr(span, "gen_ai.tool.call.arguments", callEvent["gen_ai.tool.call.arguments"])
+          setAttr(span, "gen_ai.tool.call.arguments", contentAttribute(callEvent["gen_ai.tool.call.arguments"]))
         }
       }
       if (resultEvent) {
         setAttr(span, "gen_ai.tool.name", resultEvent["gen_ai.tool.name"])
         setAttr(span, "gen_ai.tool.call.id", resultEvent["gen_ai.tool.call.id"])
         if (captureContent()) {
-          setAttr(span, "gen_ai.tool.call.result", resultEvent["gen_ai.tool.call.result"])
+          setAttr(span, "gen_ai.tool.call.result", contentAttribute(resultEvent["gen_ai.tool.call.result"]))
         }
       }
       const toolCallStatus = resultEvent
@@ -1979,8 +2048,26 @@ function sortByTime(events: TurnEventRecord[]) {
   return [...events].sort((a, b) => Number(a.time_unix_nano || 0) - Number(b.time_unix_nano || 0))
 }
 
-function toJsonAttr(value: unknown) {
-  return typeof value === "string" ? value : JSON.stringify(value)
+let contentCharsLimit = DEFAULT_MAX_CONTENT_CHARS
+
+/** 设置每个内容属性的字符预算（features.maxContentChars；0 表示不限制）。支持热更新 */
+export function setContentCharsLimit(maxChars: number) {
+  contentCharsLimit = Number.isFinite(maxChars) && maxChars >= 0 ? Math.floor(maxChars) : DEFAULT_MAX_CONTENT_CHARS
+}
+
+export function maxContentChars() {
+  return contentCharsLimit
+}
+
+/**
+ * 内容属性（输入 / 输出消息、工具参数与结果）写入 span 之前按字符预算截断，返回可直接作为属性值的字符串。
+ * 截断与省略的个数计入健康快照（content.truncated / content.omitted）。
+ */
+function contentAttribute(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined
+  const limited = limitContent(value, contentCharsLimit)
+  if (limited.truncated > 0 || limited.omitted > 0) recordContentLimited(limited.truncated, limited.omitted)
+  return typeof limited.value === "string" ? limited.value : JSON.stringify(limited.value)
 }
 
 function messagesWithRole(event: TurnEventRecord | undefined, key: string, role: string) {
@@ -2144,13 +2231,16 @@ function shutdownWithTimeout(shutdown: () => Promise<void>, timeoutMillis: numbe
 }
 
 /**
- * 关闭上报管线：两条通道各自 flush + shutdown（都带超时、互不阻塞），
- * 结束时输出健康摘要并把最终快照写入 health.json。
+ * 关闭上报管线：在关闭预算内完成最终导出，结束时输出健康摘要并把最终快照写入 health.json。
  *
  * - token：initOtel 返回的归属令牌。传入时只有仍持有令牌的调用才会执行关闭——
  *   被替换的旧插件实例不能关闭新实例刚建好的管线；不传则无条件关闭（测试与重新初始化用）。
- * - 先清空模块级引用再异步关闭：关闭过程中的回调不会再碰模块状态，
- *   因此紧接着的重新初始化是安全的；重复调用是空操作。
+ * - 预算：普通卸载为 SHUTDOWN_TIMEOUT_MS；宿主进程关闭（SIGINT / SIGTERM）时 DSH 只给插件树
+ *   5 秒，改用 HOST_SHUTDOWN_FLUSH_MS。每一步只使用剩余预算，超时的步骤明确记录可能丢失的数据。
+ * - 顺序：指标通道与调用链通道并行；调用链先 flush 导出队列、再补报内存缓冲、最后才关闭 provider
+ *   （关闭 provider 会关闭 exporter 的 gRPC 通道，之后缓冲里的 span 就发不出去了）。
+ * - 先清空模块级引用再异步关闭：关闭过程中的回调不会再碰模块状态，因此紧接着的重新初始化是安全的；
+ *   重复调用是空操作。
  */
 async function shutdownOtel(token?: symbol) {
   if (token !== undefined && token !== pipelineToken) {
@@ -2159,6 +2249,9 @@ async function shutdownOtel(token?: symbol) {
   }
   pipelineToken = null
   const startedAt = Date.now()
+  const budgetMs = resolveShutdownBudgetMs()
+  const deadline = startedAt + budgetMs
+  const remaining = () => Math.max(0, deadline - Date.now())
   const provider = tracerProvider
   const meter = meterProvider
   // 关闭过程是异步的：await 之后只能使用这里捕获的引用。重新初始化或新实例接管时，
@@ -2176,27 +2269,16 @@ async function shutdownOtel(token?: symbol) {
   batchSpanProcessor = null
   traceResend = null
   activeSessionsSupplier = null
-  const promises: Promise<void>[] = []
-  if (provider) {
-    log("[agentarts-dsh] OTel shutting down APM (Traces)...")
-    promises.push(
-      shutdownWithTimeout(() => provider.shutdown(), SHUTDOWN_TIMEOUT_MS, "APM (Traces)")
-        .then(() => {
-          log("[agentarts-dsh] OTel APM shutdown complete")
-        })
-        .catch((error: unknown) => {
-          logError("[agentarts-dsh] OTel APM shutdown failed:", error)
-        })
+  if (hostShutdown) {
+    log(
+      `[agentarts-dsh] host shutdown in progress: final flush budget ${budgetMs}ms (DSH force-exits the process about ${DSH_HOST_SHUTDOWN_TIMEOUT_MS / 1000}s after the shutdown signal)`
     )
   }
+  const promises: Promise<void>[] = []
   if (meter) {
     log("[agentarts-dsh] OTel shutting down AOM (Metrics)...")
     promises.push(
-      shutdownWithTimeout(
-        () => meter.shutdown({ timeoutMillis: SHUTDOWN_TIMEOUT_MS }),
-        SHUTDOWN_TIMEOUT_MS,
-        "AOM (Metrics)"
-      )
+      shutdownWithTimeout(() => meter.shutdown({ timeoutMillis: budgetMs }), budgetMs, "AOM (Metrics)")
         .then(() => {
           log("[agentarts-dsh] OTel AOM shutdown complete")
         })
@@ -2205,11 +2287,35 @@ async function shutdownOtel(token?: symbol) {
         })
     )
   }
-  await Promise.allSettled(promises)
-  // 调用链：在关闭预算内尽力补报内存缓冲里的 span；仍未能发出的明确记为丢弃
-  if (resend && resend.stats.spans > 0) {
-    await resend.flush(Math.max(0, SHUTDOWN_TIMEOUT_MS - (Date.now() - startedAt)))
+  if (provider) {
+    log("[agentarts-dsh] OTel shutting down APM (Traces)...")
+    promises.push(
+      (async () => {
+        // 1) 先把导出队列里的 span 发出去（不关闭 exporter）
+        if (remaining() > 0) {
+          await shutdownWithTimeout(() => provider.forceFlush(), remaining(), "APM (Traces) final flush")
+        } else {
+          logError("[agentarts-dsh] OTel APM final flush skipped: shutdown budget already exhausted")
+        }
+        // 2) 再补报内存缓冲里的 span：必须在 exporter 关闭之前
+        if (resend && resend.stats.spans > 0 && remaining() > 0) {
+          const left = await resend.flush(remaining())
+          if (left > 0) logError(`[agentarts-dsh] OTel APM resend buffer still holds ${left} span(s) after the final flush`)
+        }
+        // 3) 最后关闭 provider（会关闭 exporter 的 gRPC 通道）
+        if (remaining() > 0) {
+          await shutdownWithTimeout(() => provider.shutdown(), remaining(), "APM (Traces) shutdown")
+        } else {
+          logError("[agentarts-dsh] OTel APM shutdown skipped: shutdown budget already exhausted")
+        }
+        log("[agentarts-dsh] OTel APM shutdown complete")
+      })().catch((error: unknown) => {
+        logError("[agentarts-dsh] OTel APM shutdown failed:", error)
+      })
+    )
   }
+  await Promise.allSettled(promises)
+  // 调用链：关闭后仍未能发出的缓冲 span 明确记为丢失
   const lostSpans = resend?.close("shutdown before a successful re-send") ?? 0
   if (lostSpans > 0) {
     logError(
@@ -2224,7 +2330,7 @@ async function shutdownOtel(token?: symbol) {
   // 期间已有新管线接管：健康快照与 health.json 属于新管线，不再用旧管线的计数覆盖
   if (pipelineToken !== null) return
   syncMetricGauges(metrics, producer)
-  log("[agentarts-dsh] OTel shutdown complete;", healthSummaryLine())
+  log(`[agentarts-dsh] OTel shutdown complete in ${Date.now() - startedAt}ms;`, healthSummaryLine())
   scheduleHealthWrite(true)
 }
 
@@ -2259,5 +2365,6 @@ export {
   recordCallMetric,
   setActiveSessionsSupplier,
   exportWithRetry,
-  toGrpcUrl
+  toGrpcUrl,
+  shutdownWithTimeout
 }

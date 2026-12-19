@@ -25,7 +25,8 @@ const DEFAULT_CONFIG = {
     debug: false, // debug 日志开关（默认关闭）
     captureMessageContent: true, // 采集 trace 输入/输出消息内容（默认开启；false 时不上报内容属性）
     linkSubagentTrace: true, // 串联子 agent trace 到父 trace（默认开启；false 时子独立上报）
-    logRetentionDays: 14 // 日志保留天数：自动删除更早的 plugin-YYYY-MM-DD.log（0 关闭清理）
+    logRetentionDays: 14, // 日志保留天数：自动删除更早的 plugin-YYYY-MM-DD.log（0 关闭清理）
+    maxContentChars: 200_000 // 每个内容属性（消息、工具参数与结果）的字符预算，超出的部分截断或省略（0 表示不限制）
   },
   // OpenTelemetry 上报配置（默认不启用，需要用户配置）
   otel: undefined,
@@ -57,7 +58,8 @@ export const KNOWN_FEATURES_KEYS = [
   "debug",
   "captureMessageContent",
   "linkSubagentTrace",
-  "logRetentionDays"
+  "logRetentionDays",
+  "maxContentChars"
 ] as const
 
 export const KNOWN_METRICS_KEYS = [
@@ -286,6 +288,11 @@ export const DIRECT_ENV_OTEL_KEYS = KNOWN_OTEL_KEYS.filter(
 /** 支持用同名环境变量覆盖的 features 布尔项（含输入输出采集开关） */
 export const DIRECT_ENV_FEATURE_KEYS = ["debug", "captureMessageContent", "linkSubagentTrace"] as const
 
+/** 支持用同名环境变量覆盖的 features 整数项及其取值范围 */
+export const DIRECT_ENV_FEATURE_INTEGER_KEYS: Readonly<Record<string, { min: number; max: number }>> = {
+  maxContentChars: { min: 0, max: 10_000_000 }
+}
+
 /** 支持用配置键名直接覆盖的 metrics 段环境变量 */
 export const DIRECT_ENV_METRICS_KEYS: readonly string[] = KNOWN_METRICS_KEYS
 
@@ -344,6 +351,20 @@ export function applyDirectEnvOverrides(config: Record<string, any>): Record<str
     const parsed = parseEnvBoolean(raw)
     if (parsed === undefined) {
       console.warn(`[agentarts-dsh] env ${key} expects true/false, got "${raw}"; ignored`)
+      continue
+    }
+    features[key] = parsed
+    featuresChanged = true
+  }
+
+  for (const [key, range] of Object.entries(DIRECT_ENV_FEATURE_INTEGER_KEYS)) {
+    const raw = process.env[key]
+    if (raw === undefined || raw === "") continue
+    const parsed = Number(raw)
+    if (!Number.isInteger(parsed) || parsed < range.min || parsed > range.max) {
+      console.warn(
+        `[agentarts-dsh] env ${key} expects an integer in [${range.min}, ${range.max}], got "${raw}"; ignored`
+      )
       continue
     }
     features[key] = parsed
@@ -671,6 +692,16 @@ export function validateConfig(config: Record<string, any>): ConfigIssue[] {
         issues.push({
           field: "features.logRetentionDays",
           message: `expected a non-negative integer, got ${JSON.stringify(retention)}`
+        })
+      }
+      const maxContentChars = config.features.maxContentChars
+      if (
+        maxContentChars !== undefined &&
+        (typeof maxContentChars !== "number" || !Number.isInteger(maxContentChars) || maxContentChars < 0)
+      ) {
+        issues.push({
+          field: "features.maxContentChars",
+          message: `expected a non-negative integer (0 disables the limit), got ${JSON.stringify(maxContentChars)}`
         })
       }
     }
