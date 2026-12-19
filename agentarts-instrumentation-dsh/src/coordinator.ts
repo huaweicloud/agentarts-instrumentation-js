@@ -13,9 +13,11 @@ import {
   extractToolResultText,
   llmRequestAttributes
 } from "./mapping.js"
-import { logDebug, logError } from "./logger.js"
+import { logDebug, logError, takeLogSlot } from "./logger.js"
 import { DEFAULT_RESOURCE_TYPE, detectDshVersion } from "./config.js"
 import type { Span } from "@opentelemetry/api"
+import { classifyErrorType } from "./metrics/error-type.js"
+import type { CallMetricEvent } from "./metrics/types.js"
 
 export interface RootSpanContext {
   traceId: string
@@ -99,6 +101,14 @@ interface StepState {
   nextAttempt: number
   lastEndTimeMs: number
   lastFinishReason?: string
+  /** 本步骤内第一个失败子调用的失败码（用于步骤级 error_type） */
+  firstFailure?: FailureRecord
+}
+
+/** 一次失败调用的记录：调用类型 + DSH 失败码 */
+interface FailureRecord {
+  spanKind: "LLM" | "TOOL"
+  code: string
 }
 
 interface TurnState {
@@ -114,6 +124,10 @@ interface TurnState {
   traceId: string
   ended: boolean
   rootSpanHandle?: RootSpanHandle
+  /** turn 内第一个可见 token 的时刻（AGENT TTFT 起点） */
+  firstTokenMs: number | null
+  /** turn 内第一个失败 LLM 调用的失败码（用于 AGENT 级 error_type） */
+  firstFailure?: FailureRecord
 }
 
 interface SessionState {
@@ -128,6 +142,7 @@ export interface CoordinatorConfig {
   otel?: {
     agent_resource_id?: string
     resource_type?: string
+    agentarts_project_id?: string
   }
 }
 
@@ -141,6 +156,20 @@ function msToNanos(ms: number) {
 
 function errorMessage(error: unknown) {
   return error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+}
+
+/** 取出 DSH HarnessError / LlmFailure 的稳定失败码（没有则返回 undefined） */
+function failureCode(error: unknown): string | undefined {
+  if (typeof error === "object" && error !== null) {
+    const code = (error as { code?: unknown }).code
+    if (typeof code === "string" && code !== "") return code
+  }
+  return undefined
+}
+
+/** 构造带稳定失败码的合成错误（harness 自身中断流/步骤时使用） */
+function syntheticError(code: string, message: string): Error & { code: string } {
+  return Object.assign(new Error(message), { code })
 }
 
 function finishFailure(reason: TurnEndReason): { message: string; code: string } | undefined {
@@ -234,6 +263,15 @@ export class DshTraceCoordinator {
   //（父 session 的 catalog 事件写入；子 startTurn 查名用于 root span 名）
   subagentNames = new Map<string, string>()
 
+  /** 当前有 turn 正在进行（turn 已开始且尚未结束）的会话数 */
+  activeTurnCount(): number {
+    let count = 0
+    for (const state of this.sessions.values()) {
+      if (state.turn !== undefined) count += 1
+    }
+    return count
+  }
+
   adoptSession(session: DshSession) {
     const id = String(session.id)
     const previous = this.sessions.get(id)
@@ -318,7 +356,10 @@ export class DshTraceCoordinator {
         }
       }
     } catch (error) {
-      this.warn(`failed to observe ${event.type} for session ${String(session.id)}: ${errorMessage(error)}`)
+      this.warn(
+        `observe:${event.type}`,
+        `failed to observe ${event.type} for session ${String(session.id)}: ${errorMessage(error)}`
+      )
     }
   }
 
@@ -328,7 +369,7 @@ export class DshTraceCoordinator {
     try {
       llm = this.startLlm(options)
     } catch (error) {
-      this.warn(`failed to start LLM telemetry for session ${options.sessionId}: ${errorMessage(error)}`)
+      this.warn("llm-start", `failed to start LLM telemetry for session ${options.sessionId}: ${errorMessage(error)}`)
     }
     let stream: AsyncIterable<any>
     try {
@@ -391,7 +432,8 @@ export class DshTraceCoordinator {
       events: [],
       traceId,
       ended: false,
-      rootSpanHandle
+      rootSpanHandle,
+      firstTokenMs: null
     }
     if (rootSpanHandle) {
       this.rootSpanRegistry.set(sessionId, rootSpanHandle.context)
@@ -420,25 +462,51 @@ export class DshTraceCoordinator {
     this.debug(`started step ${turn}:${step}`)
   }
 
-  private closeStep(turn: TurnState, endTime: number, forcedReason?: string) {
+  /**
+   * 收尾步骤，并把仍在进行的子调用强制结束。
+   *
+   * 被强制结束的子调用按 turn 级原因合成失败码：用户取消（aborted）时用 ABORTED——
+   * 这些调用仍然计数并计入耗时，但不计入错误；其余情况（会话被替代、步骤被新步骤顶替）用 INTERRUPTED。
+   */
+  private closeStep(turn: TurnState, endTime: number, forcedReason?: string, turnReason?: TurnEndReason) {
     const step = turn.step
     if (step === undefined) return
+    const forcedCode = turnReason?.kind === "aborted" ? "ABORTED" : "INTERRUPTED"
     for (const llm of step.llms) {
-      if (!llm.ended) this.failLlm(llm, new Error("DSH step ended before the LLM stream"), endTime)
+      if (!llm.ended) {
+        this.failLlm(llm, syntheticError(forcedCode, "DSH step ended before the LLM stream"), endTime)
+      }
     }
     for (const tool of step.tools.values()) {
-      if (!tool.ended) this.failTool(turn, step, tool, new Error("DSH step ended before the tool result"), endTime)
+      if (!tool.ended) {
+        this.failTool(
+          turn,
+          step,
+          tool,
+          syntheticError(forcedCode, "DSH step ended before the tool result"),
+          endTime
+        )
+      }
     }
     step.lastFinishReason = forcedReason ?? step.lastFinishReason ?? "completed"
     step.lastEndTimeMs = endTime
     turn.step = undefined
+    // 步骤结束即产出指标事件：与 step span 同口径——任一子调用失败则步骤失败
+    const failure = step.firstFailure
+    this.emitMetric({
+      spanKind: "STEP",
+      conversationId: String(turn.session.id),
+      userId: this.userId,
+      durationSeconds: Math.max(0, endTime - step.startTimeMs) / 1e3,
+      errorType: failure ? classifyErrorType(failure.spanKind, failure.code) : undefined
+    })
   }
 
   private closeTurn(state: SessionState, reason: TurnEndReason, endTime: number) {
     const turn = state.turn
     if (turn === undefined || turn.ended) return
     turn.ended = true
-    if (turn.step !== undefined) this.closeStep(turn, endTime, "interrupted")
+    if (turn.step !== undefined) this.closeStep(turn, endTime, "interrupted", reason)
     turn.events[0]["dsh.turn.end_reason"] = reason.kind
     const failure = finishFailure(reason)
     if (failure !== undefined) {
@@ -483,6 +551,7 @@ export class DshTraceCoordinator {
     if (turn.usage.cacheWriteTokens > 0) {
       rootEvent["gen_ai.usage.cache_write.input_tokens"] = turn.usage.cacheWriteTokens
     }
+    this.emitTurnMetric(turn, reason, endTime)
     const sessionId = String(state.session.id)
     this.debug(`closed turn ${sessionId}:${turn.turn} with reason ${reason.kind}, events: ${turn.events.length}`)
     state.turn = undefined
@@ -496,8 +565,52 @@ export class DshTraceCoordinator {
     try {
       return this.onTurnComplete(events, handle)
     } catch (error) {
-      logError("[agentarts-dsh] onTurnComplete callback failed:", error)
+      this.warn("turn-report", `onTurnComplete callback failed: ${errorMessage(error)}`)
       return undefined
+    }
+  }
+
+  /** turn 结束即产出 AGENT 指标事件（含 AGENT TTFT：turn 开始 → 首个可见 token） */
+  private emitTurnMetric(turn: TurnState, reason: TurnEndReason, endTime: number) {
+    const event: CallMetricEvent = {
+      spanKind: "AGENT",
+      conversationId: String(turn.session.id),
+      userId: this.userId,
+      durationSeconds: Math.max(0, endTime - turn.startTimeMs) / 1e3,
+      errorType: this.turnErrorType(turn, reason)
+    }
+    if (turn.firstTokenMs !== null) {
+      event.ttftSeconds = Math.max(0, turn.firstTokenMs - turn.startTimeMs) / 1e3
+    }
+    this.emitMetric(event)
+  }
+
+  /**
+   * AGENT 的失败分类：turn 级失败（reason.kind = error）优先，其次取 turn 内第一个失败的子调用。
+   * 用户取消（aborted）时被强制结束的子调用按 ABORTED 收尾、不计入失败，因此纯粹的取消不会让 AGENT 记为错误；
+   * 只有取消前已真实失败的子调用才会。会话被替代 / 插件卸载导致的收尾（interrupted）则按失败子调用计入。
+   */
+  private turnErrorType(turn: TurnState, reason: TurnEndReason) {
+    if (reason.kind === "error") {
+      return classifyErrorType("AGENT", reason.error?.code ?? "ERROR")
+    }
+    const first = turn.firstFailure
+    return first ? classifyErrorType(first.spanKind, first.code) : undefined
+  }
+
+  /** 记录子调用失败（步骤级 / AGENT 级 error_type 取第一个失败子调用的分类） */
+  private noteFailure(turn: TurnState, step: StepState | undefined, record: FailureRecord) {
+    if (step && step.firstFailure === undefined) step.firstFailure = record
+    if (turn.firstFailure === undefined) turn.firstFailure = record
+  }
+
+  /** 产出指标事件；任何异常只记日志，不影响 trace 上报 */
+  private emitMetric(event: CallMetricEvent) {
+    if (!this.onMetricEvent) return
+    try {
+      this.onMetricEvent(event)
+    } catch (error) {
+      this.warn("metric-event", `onMetricEvent callback failed: ${errorMessage(error)}`)
     }
   }
 
@@ -519,6 +632,8 @@ export class DshTraceCoordinator {
     requestEvent["dsh.step"] = step.step
     requestEvent["dsh.llm.attempt"] = attempt
     Object.assign(requestEvent, llmRequestAttributes(options))
+    // gen_ai.model.id 与请求 / 响应模型同源；指标 model_name 取同一值
+    requestEvent["gen_ai.model.id"] = options.model
     if (this.config.features.captureMessageContent) {
       requestEvent["gen_ai.input.messages"] = inputMessages
       requestEvent["gen_ai.system_instructions"] = mapSystemInstruction(options.system)
@@ -559,24 +674,19 @@ export class DshTraceCoordinator {
         try {
           this.observeLlmChunk(state, chunk)
         } catch (error) {
-          this.warn(`failed to process an LLM chunk: ${errorMessage(error)}`)
+          this.warn("llm-chunk", `failed to process an LLM chunk: ${errorMessage(error)}`)
         }
         yield chunk
       }
       if (!state.ended) {
-        this.failLlm(state, new Error("LLM stream ended without a finish chunk"), Date.now())
+        this.failLlm(state, syntheticError("STREAM_CLOSED", "LLM stream ended without a finish chunk"), Date.now())
       }
     } catch (error) {
       if (!state.ended) this.failLlm(state, error, Date.now())
       throw error
     } finally {
       if (!state.ended) {
-        const aborted = state.options.signal?.aborted === true
-        this.failLlm(
-          state,
-          new Error(aborted ? "LLM stream was aborted" : "LLM stream consumer stopped early"),
-          Date.now()
-        )
+        this.failLlm(state, syntheticError("INTERRUPTED", "LLM stream consumer stopped early"), Date.now())
       }
     }
   }
@@ -589,6 +699,9 @@ export class DshTraceCoordinator {
         state.firstTokenMs = Date.now()
         state.lastTokenMs = state.firstTokenMs
         state.tokenCount = 1
+        // AGENT TTFT：turn 开始后首个可见 token（任意一次 LLM 调用产生）
+        const turn = this.sessions.get(String(state.options.sessionId))?.turn
+        if (turn && turn.firstTokenMs === null) turn.firstTokenMs = state.firstTokenMs
       } else {
         state.lastTokenMs = Date.now()
         state.tokenCount++
@@ -622,7 +735,8 @@ export class DshTraceCoordinator {
     const finishReason = aborted ? "cancelled" : "error"
     const failure = {
       message: error instanceof Error ? error.message : String(error),
-      code: aborted ? "ABORTED" : "ERROR"
+      // 优先保留 DSH 的稳定失败码（HarnessError.code），指标据此映射 error_type
+      code: aborted ? "ABORTED" : (failureCode(error) ?? "ERROR")
     }
     this.completeLlm(state, finishReason, { kind: finishReason, failure }, endTime)
   }
@@ -640,11 +754,17 @@ export class DshTraceCoordinator {
     responseEvent["gen_ai.provider.name"] = state.options.provider
     responseEvent["gen_ai.request.model"] = state.options.model
     responseEvent["gen_ai.response.model"] = state.options.model
+    responseEvent["gen_ai.model.id"] = state.options.model
     responseEvent["gen_ai.response.finish_reasons"] = [finishReason]
     responseEvent["dsh.llm.attempt"] = state.attempt
     const usage = state.usage ?? { inputTokens: 0, outputTokens: 0 }
     applyUsageToRecord(responseEvent, usage)
     addUsage(turn.usage, usage)
+    // 失败信息：DSH 给出的 LlmFailure（含稳定失败码），没有时按 reason 合成
+    const failure =
+      reason.kind === "error" || reason.kind === "aborted"
+        ? (reason.failure ?? { message: `LLM ${reason.kind}`, code: reason.kind.toUpperCase() })
+        : undefined
     if (state.firstTokenMs !== null) {
       const ttftSec = (state.firstTokenMs - state.startTimeMs) / 1e3
       responseEvent["gen_ai.response.ttft"] = ttftSec
@@ -671,8 +791,7 @@ export class DshTraceCoordinator {
         responseEvent["gen_ai.input.messages"] = state.inputMessages
       }
     }
-    if (reason.kind === "error" || reason.kind === "aborted") {
-      const failure = reason.failure ?? { message: `LLM ${reason.kind}`, code: reason.kind.toUpperCase() }
+    if (failure) {
       responseEvent["error.type"] = failure.code
       responseEvent["error.message"] = failure.message
       responseEvent["gen_ai.call.status"] = false
@@ -680,6 +799,23 @@ export class DshTraceCoordinator {
     turn.events.push(responseEvent)
     step.lastFinishReason = finishReason
     step.lastEndTimeMs = endTime
+    if (failure) this.noteFailure(turn, step, { spanKind: "LLM", code: failure.code })
+    // LLM 调用结束即产出指标事件（每次重试 attempt 各计一次，与 span 一致）
+    const event: CallMetricEvent = {
+      spanKind: "LLM",
+      modelName: String(state.options.model ?? ""),
+      conversationId: String(state.options.sessionId),
+      userId: this.userId,
+      durationSeconds: Math.max(0, endTime - state.startTimeMs) / 1e3,
+      errorType: failure ? classifyErrorType("LLM", failure.code) : undefined,
+      // 与 span 的 gen_ai.usage.* 同口径：input 含缓存读写 token
+      inputTokens: Number(responseEvent["gen_ai.usage.input_tokens"]) || 0,
+      outputTokens: Number(responseEvent["gen_ai.usage.output_tokens"]) || 0
+    }
+    if (state.firstTokenMs !== null) {
+      event.ttftSeconds = Math.max(0, state.firstTokenMs - state.startTimeMs) / 1e3
+    }
+    this.emitMetric(event)
     this.debug(`finished LLM for session ${String(state.options.sessionId)}: ${finishReason}`)
   }
 
@@ -723,15 +859,17 @@ export class DshTraceCoordinator {
     const turn = state.turn
     const step = turn?.step
     if (turn === undefined || turn.turn !== data.turn || step === undefined || step.step !== data.step) return
-    if (this.config.features.captureMessageContent) turn.contextMessages.push(data.message)
-    const callId = typeof data.message.source.callId === "string" ? data.message.source.callId : undefined
+    const message = data.message
+    if (this.config.features.captureMessageContent && message !== undefined) turn.contextMessages.push(message)
+    // tool/result 的负载可能不带 source（非工具来源的消息）；此时没有 callId 可对应，跳过
+    const callId = typeof message?.source?.callId === "string" ? message.source.callId : undefined
     if (callId === undefined) return
     const tool = step.tools.get(callId)
     if (tool === undefined || tool.ended) return
     tool.ended = true
     const durationMs = endTime - tool.startTimeMs
     const isError = data.error !== undefined
-    const resultText = extractToolResultText(data.message)
+    const resultText = extractToolResultText(message)
     const resultEvent = this.createBaseEvent(state.session, data.turn, "tool.result")
     resultEvent.time_unix_nano = msToNanos(endTime)
     Object.assign(resultEvent, scalarAttributes(state.session, data.turn, this.config.agent_name))
@@ -741,7 +879,7 @@ export class DshTraceCoordinator {
     resultEvent["gen_ai.tool.call.id"] = callId
     resultEvent["gen_ai.tool.call.duration"] = durationMs
     resultEvent["gen_ai.call.status"] = !isError
-    if (this.config.features.captureMessageContent) {
+    if (this.config.features.captureMessageContent && resultText !== "") {
       resultEvent["gen_ai.tool.call.result"] = resultText
     }
     if (isError) {
@@ -749,6 +887,18 @@ export class DshTraceCoordinator {
       resultEvent["error.message"] = data.error?.name ?? "Tool execution failed"
     }
     turn.events.push(resultEvent)
+    const failure: FailureRecord | undefined = isError
+      ? { spanKind: "TOOL", code: data.error?.code ?? "TOOL_ERROR" }
+      : undefined
+    if (failure) this.noteFailure(turn, step, failure)
+    // 工具结束即产出指标事件
+    this.emitMetric({
+      spanKind: "TOOL",
+      conversationId: String(state.session.id),
+      userId: this.userId,
+      durationSeconds: Math.max(0, durationMs) / 1e3,
+      errorType: failure ? classifyErrorType("TOOL", failure.code) : undefined
+    })
     this.debug(`ended tool ${tool.name} (${callId}): ${isError ? "error" : "success"}`)
   }
 
@@ -769,9 +919,18 @@ export class DshTraceCoordinator {
     if (this.config.features.captureMessageContent) {
       resultEvent["gen_ai.tool.call.result"] = `[TOOL_ERROR] ${message}`
     }
-    resultEvent["error.type"] = "TOOL_ERROR"
+    const code = failureCode(error) ?? "TOOL_ERROR"
+    resultEvent["error.type"] = code
     resultEvent["error.message"] = message
     turn.events.push(resultEvent)
+    this.noteFailure(turn, step, { spanKind: "TOOL", code })
+    this.emitMetric({
+      spanKind: "TOOL",
+      conversationId: String(session.id),
+      userId: this.userId,
+      durationSeconds: Math.max(0, endTime - tool.startTimeMs) / 1e3,
+      errorType: classifyErrorType("TOOL", code)
+    })
     this.debug(`failed tool ${tool.name} (${tool.callId}): ended without result`)
   }
 
@@ -811,6 +970,8 @@ export class DshTraceCoordinator {
       // 资源类型可配置（otel.resource_type），未配置时用默认值；
       // 资源版本统一取运行中的 DSH 版本
       "gen_ai.resource.type": otel?.resource_type || DEFAULT_RESOURCE_TYPE,
+      // 智能体项目 ID：指标公共 Label agentarts_project_id 的 span 侧来源
+      "gen_ai.project.id": otel?.agentarts_project_id ?? "",
       "resource_version": detectDshVersion(),
       "gen_ai.call.status": true,
       "event.name": eventName
@@ -824,14 +985,32 @@ export class DshTraceCoordinator {
   onTurnStart: ((startTime: number, parentContext: RootSpanContext | undefined, subagentName: string | undefined, isSubagent: boolean) => RootSpanHandle | undefined) | null = null
   /** turn 完成回调：由 plugin.ts 注入 otel-reporter 的 reportEvents（带提前创建的 handle，返回 root context） */
   onTurnComplete: ((events: TurnEventRecord[], handle: RootSpanHandle | undefined) => any) | null = null
+  /**
+   * 调用指标事件回调：由 plugin.ts 注入 otel-reporter 的 recordCallMetric。
+   * 在 LLM / 工具 / 步骤 / turn 四个结束点即时触发，数据与对应的 span 同源。
+   */
+  onMetricEvent: ((event: CallMetricEvent) => void) | null = null
+  /**
+   * 观测面异常回调：事件处理、上报回调、指标回调抛错时触发（每次异常都计一次，
+   * 不受日志限频影响），由 plugin.ts 注入健康计数。
+   */
+  onObserverError: ((message: string) => void) | null = null
 
   private debug(message: string) {
     if (this.config.features.debug) this.logger.debug?.(`[agentarts-dsh] ${message}`)
     logDebug("[agentarts-dsh]", message)
   }
 
-  private warn(message: string) {
-    this.logger.warn(`[agentarts-dsh] ${message}`)
-    logError("[agentarts-dsh]", message)
+  /**
+   * 限频告警：同一类 key 在一个窗口内只输出第一条，其余累计到窗口结束后的第一条里。
+   * DSH 主日志（logger.warn）与插件文件日志同步限频，避免持续性故障逐事件刷屏。
+   */
+  private warn(key: string, message: string) {
+    this.onObserverError?.(message)
+    const { allowed, suppressedSinceLast } = takeLogSlot(`coordinator:${key}`)
+    if (!allowed) return
+    const suffix = suppressedSinceLast > 0 ? ` (${suppressedSinceLast} similar warning(s) suppressed in the last 60s)` : ""
+    this.logger.warn(`[agentarts-dsh] ${message}${suffix}`)
+    logError("[agentarts-dsh]", `${message}${suffix}`)
   }
 }

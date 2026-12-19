@@ -1,23 +1,53 @@
 // OTel 上报层：初始化 APM（trace，OTLP gRPC + authentication 头）与
 // AOM（metric，OTLP gRPC + Bearer/projectid/promid 头），把 coordinator 聚合的
-// EventRecord 转成 AgentArts 规范的 span 层级与 metric。
+// EventRecord 转成 AgentArts 规范的 span 层级；指标经自定义 MetricProducer 以
+// 周期增量 Gauge（genai_* / agent_*）上报。
 import { context, trace, diag, DiagLogLevel, SpanStatusCode, TraceFlags } from "@opentelemetry/api"
-import type { AttributeValue, Counter, Gauge, Histogram, Span, SpanContext, Tracer } from "@opentelemetry/api"
+import type { AttributeValue, Counter, Gauge, Histogram, Meter, Span, SpanContext, Tracer } from "@opentelemetry/api"
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks"
 import { BasicTracerProvider, BatchSpanProcessor } from "@opentelemetry/sdk-trace-base"
-import type { ReadableSpan } from "@opentelemetry/sdk-trace-base"
+import type { ReadableSpan, SpanProcessor } from "@opentelemetry/sdk-trace-base"
 import { MeterProvider, PeriodicExportingMetricReader } from "@opentelemetry/sdk-metrics"
-import type { ResourceMetrics } from "@opentelemetry/sdk-metrics"
+import type { MetricData, ResourceMetrics, ScopeMetrics } from "@opentelemetry/sdk-metrics"
 import type { ExportResult } from "@opentelemetry/core"
 import { ExportResultCode } from "@opentelemetry/core"
 import { resourceFromAttributes } from "@opentelemetry/resources"
 import { Metadata } from "@grpc/grpc-js"
 import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-grpc"
 import { OTLPMetricExporter } from "@opentelemetry/exporter-metrics-otlp-grpc"
-import { log, logError, logDebug, isDebugEnabled } from "./logger.js"
+import * as fs from "node:fs"
+import { log, logError, logDebug, isDebugEnabled, logErrorLimited, redactEndpoint, suppressedLogCount } from "./logger.js"
 import { PROBE_VERSION } from "./probe-version.generated.js"
-import { DEFAULT_RESOURCE_TYPE, detectDshVersion } from "./config.js"
+import { DEFAULT_RESOURCE_TYPE, detectDshVersion, resolveMetricsSettings, sanitizeHeaderValue } from "./config.js"
+import type { MetricsSettings } from "./config.js"
 import type { RootSpanContext, RootSpanHandle, TurnEventRecord } from "./coordinator.js"
+import { CallMetricsAggregator } from "./metrics/aggregator.js"
+import type { WindowSnapshot } from "./metrics/aggregator.js"
+import { GenaiMetricProducer } from "./metrics/producer.js"
+import { StateMetricsSampler } from "./metrics/state.js"
+import type { CallMetricEvent } from "./metrics/types.js"
+import { ExportResendBuffer } from "./export-resend.js"
+import type { ResendBufferOptions } from "./export-resend.js"
+import { DEFAULT_MAX_CONTENT_CHARS, limitContent } from "./content-limit.js"
+import {
+  addDropped,
+  healthSnapshot,
+  healthSummaryLine,
+  noteObserverError,
+  recordContentLimited,
+  recordExportEnqueued,
+  recordExportFailure,
+  recordExportPartial,
+  recordExportRetry,
+  recordExportSuccess,
+  recordOversizeSpan,
+  resetHealth,
+  setMetricGauges,
+  setQueueDepth,
+  setTracePending,
+  setSuppressedLogs
+} from "./health.js"
+import type { ChannelName, ProbeHealth } from "./health.js"
 
 /** AgentArts APM/AOM 上报配置（config.json 的 otel 节点） */
 export interface AgentArtsOtelConfig {
@@ -31,9 +61,17 @@ export interface AgentArtsOtelConfig {
   agentarts_agentops_aom_access_code?: string
   agentarts_agentops_aom_exporter_endpoint?: string
   agentarts_agentops_aom_prometheus_id?: string
+  /** 指标上报设置（缺省时使用 config.ts 的默认值） */
+  metrics?: Partial<MetricsSettings> | undefined
 }
 
-interface MetricInstruments {
+/**
+ * 旧的累计型指标（过渡期双发用）。
+ *
+ * 新规范要求周期增量 Gauge + genai_* 命名，默认不再上报这些旧指标；
+ * 只有 metrics.legacyMetrics=true 时才创建并双发，便于旧看板平滑迁移。
+ */
+interface LegacyMetricInstruments {
   // LLM metrics
   inputTokens: Counter
   outputTokens: Counter
@@ -82,7 +120,24 @@ interface StepUnit {
 let tracerProvider: BasicTracerProvider | null = null
 let meterProvider: MeterProvider | null = null
 let tracer: Tracer | null = null
-let metricInstruments: MetricInstruments | null = null
+let legacyInstruments: LegacyMetricInstruments | null = null
+/** 调用类指标累加器（AOM 开启时创建） */
+let callMetrics: CallMetricsAggregator | null = null
+/** 状态类指标的活跃会话数来源（由 plugin.ts 注入 coordinator） */
+let activeSessionsSupplier: (() => number) | null = null
+/** 带 BSP 队列引用的 span 处理器（读取队列深度用） */
+let batchSpanProcessor: (SpanProcessor & { _finishedSpans?: unknown[]; _maxQueueSize?: number }) | null = null
+/** 指标 producer（导出失败窗口保留、健康计数用） */
+let metricProducer: GenaiMetricProducer | null = null
+/** 调用链导出失败的内存缓冲（APM 开启时创建；随所属管线一起关闭） */
+let traceResend: ExportResendBuffer | null = null
+/** 已交给导出器、尚未得到最终结果的 span 数（当前管线的导出包装器写入，用于健康快照） */
+let traceInFlightSpans = 0
+/** health.json 的输出路径；未配置时不写文件 */
+let healthFilePath: string | null = null
+let lastHealthWriteTs = 0
+/** 当前上报管线的归属令牌：只有持有它的插件实例才能关闭这条管线 */
+let pipelineToken: symbol | null = null
 let captureContentEnabled = true
 
 function setCaptureContentEnabled(enabled: boolean) {
@@ -107,6 +162,54 @@ const EXPORT_MAX_ATTEMPTS = 3
 // 退避需要盖过 grpc-js 通道自身的重连退避：通道进入 TRANSIENT_FAILURE 后，过短的重试
 // 会复用同一个坏通道并立即失败（实测 1s/3s 的第二次、第三次尝试都是瞬时失败）。
 const EXPORT_RETRY_BACKOFF_MS = [2000, 8000]
+/** 重试退避的总时长 */
+const EXPORT_RETRY_BACKOFF_TOTAL_MS = EXPORT_RETRY_BACKOFF_MS.reduce((sum, ms) => sum + ms, 0)
+/**
+ * 一次导出调用（含全部重试）的最大时长：单次超时 × 最大尝试次数 + 退避总和 + 余量。
+ *
+ * BatchSpanProcessor 与指标 reader 各有自己的导出超时，SDK 默认 30s，小于探针的重试总时长；
+ * 若不调大，SDK 会在探针还在重试时先判定导出超时（产生假的 Timeout 日志）。
+ */
+export const EXPORT_TOTAL_DEADLINE_MS = EXPORT_TIMEOUT_MS * EXPORT_MAX_ATTEMPTS + EXPORT_RETRY_BACKOFF_TOTAL_MS + 1_000
+
+/**
+ * DSH 宿主关闭进程时留给插件树的总预算，以及探针在宿主关闭路径上的最终导出预算。
+ *
+ * DSH 在收到 SIGINT / SIGTERM（或主动关闭）后开始卸载整棵插件树，并在 5 秒后无条件
+ * `process.exit`（`@deepseek-ai/dsh` 的 profile-boot：`PROCESS_SHUTDOWN_TIMEOUT_MS = 5000`）。
+ * 因此插件卸载函数里的最终导出最多只有这 5 秒：普通卸载（热重载、插件停用）使用的
+ * SHUTDOWN_TIMEOUT_MS（35s）在这条路径上无法兑现，而且超时的部分来不及输出丢失摘要。
+ * 插件在收到信号时调用 markHostShutdown()，关闭流程改用下面这个较小的预算，
+ * 给其他插件的卸载与收尾日志留出余量。
+ */
+export const DSH_HOST_SHUTDOWN_TIMEOUT_MS = 5_000
+export const HOST_SHUTDOWN_FLUSH_MS = 3_000
+/** 宿主关闭路径上的重试策略：最多 2 次尝试、退避 500ms（普通路径为 3 次、2s / 8s） */
+const HOST_SHUTDOWN_MAX_ATTEMPTS = 2
+const HOST_SHUTDOWN_RETRY_BACKOFF_MS = [500]
+
+let hostShutdown = false
+
+/** 宿主开始关闭进程（收到 SIGINT / SIGTERM）时由插件调用：之后的最终导出按宿主预算进行 */
+export function markHostShutdown() {
+  if (hostShutdown) return
+  hostShutdown = true
+  log("[agentarts-dsh] host shutdown signal received; the final flush will use the reduced host shutdown budget")
+}
+
+export function isHostShutdown() {
+  return hostShutdown
+}
+
+/** 关闭流程的预算：宿主关闭路径取 HOST_SHUTDOWN_FLUSH_MS，普通卸载取 SHUTDOWN_TIMEOUT_MS */
+export function resolveShutdownBudgetMs(): number {
+  return hostShutdown ? HOST_SHUTDOWN_FLUSH_MS : SHUTDOWN_TIMEOUT_MS
+}
+
+/** 重新初始化上报管线时清除宿主关闭标记（测试与插件重载用） */
+function resetHostShutdown() {
+  hostShutdown = false
+}
 
 /**
  * 每批导出的 span 数量。
@@ -133,13 +236,18 @@ function exportWithRetry<T>(
   callback: (result: ExportResult) => void,
   label: string,
   describe: () => Record<string, unknown>,
-  onSuccess?: () => void
+  onSuccess?: () => void,
+  channel?: ChannelName,
+  backoffMs: readonly number[] = EXPORT_RETRY_BACKOFF_MS
 ) {
+  // 宿主关闭路径上用更短的重试策略：预算只有几秒，2s / 8s 的退避会耗光它
+  const maxAttempts = hostShutdown ? Math.min(HOST_SHUTDOWN_MAX_ATTEMPTS, EXPORT_MAX_ATTEMPTS) : EXPORT_MAX_ATTEMPTS
+  const delays = hostShutdown && backoffMs === EXPORT_RETRY_BACKOFF_MS ? HOST_SHUTDOWN_RETRY_BACKOFF_MS : backoffMs
   let attempt = 0
   const run = () => {
     attempt += 1
     if (attempt === 1) log(`[agentarts-dsh] ${label} exporting`, describe())
-    rawExport(payload, (result) => {
+    const handleResult = (result: ExportResult) => {
       if (result.code === ExportResultCode.SUCCESS) {
         log(`[agentarts-dsh] ${label} export SUCCESS`, { ...describe(), attempt })
         onSuccess?.()
@@ -149,21 +257,358 @@ function exportWithRetry<T>(
       const detail = {
         ...describe(),
         attempt,
-        maxAttempts: EXPORT_MAX_ATTEMPTS,
+        maxAttempts,
         code: result.code,
         error: result.error?.message || "unknown"
       }
-      if (attempt < EXPORT_MAX_ATTEMPTS) {
-        const delay = EXPORT_RETRY_BACKOFF_MS[Math.min(attempt - 1, EXPORT_RETRY_BACKOFF_MS.length - 1)]
+      if (attempt < maxAttempts) {
+        const delay = delays[Math.min(attempt - 1, delays.length - 1)]
         log(`[agentarts-dsh] ${label} export failed, retrying in ${delay}ms`, detail)
-        setTimeout(run, delay)
+        if (channel) recordExportRetry(channel, result.error)
+        // unref：重试定时器不能拖住 DSH 进程退出
+        const timer = setTimeout(run, delay)
+        timer.unref?.()
         return
       }
       logError(`[agentarts-dsh] ${label} export FAILED`, detail)
       callback(result)
-    })
+    }
+    try {
+      rawExport(payload, handleResult)
+    } catch (error) {
+      // 导出器同步抛错（如地址非法、通道已关闭）同样按一次失败处理：走重试与健康计数，
+      // 不能让异常穿回 SDK 的导出回调（那会绕过重试，也不会计入失败数）
+      handleResult({
+        code: ExportResultCode.FAILED,
+        error: error instanceof Error ? error : new Error(String(error))
+      })
+    }
   }
   run()
+}
+
+/**
+ * 带计数的 span 处理器：包住 BatchSpanProcessor，记录交给导出队列的 span 数。
+ * SDK 的队列满时直接丢弃新 span，探针据此与「已导出数」「当前队列深度」做差得到丢弃量。
+ */
+class CountingSpanProcessor implements SpanProcessor {
+  constructor(private readonly inner: SpanProcessor) {}
+
+  onStart(span: Parameters<SpanProcessor["onStart"]>[0], parentContext: Parameters<SpanProcessor["onStart"]>[1]) {
+    this.inner.onStart(span, parentContext)
+  }
+
+  onEnd(span: ReadableSpan) {
+    recordExportEnqueued("trace", 1)
+    this.inner.onEnd(span)
+  }
+
+  forceFlush() {
+    return this.inner.forceFlush()
+  }
+
+  shutdown() {
+    return this.inner.shutdown()
+  }
+}
+
+/** 调用链内存缓冲的默认上限：条数、估算字节、最长缓存时间 */
+export const DEFAULT_RESEND_MAX_SPANS = 4096
+export const DEFAULT_RESEND_MAX_BYTES = 32 * 1024 * 1024
+export const DEFAULT_RESEND_MAX_AGE_MS = 30 * 60_000
+/** 补报的退避：首次等待与上限 */
+export const RESEND_RETRY_MIN_MS = 5_000
+export const RESEND_RETRY_MAX_MS = 60_000
+
+/** 读取调用链内存缓冲的上限（环境变量可覆盖；取非负整数，非法值回退默认） */
+export function resolveResendOptions(env: NodeJS.ProcessEnv = process.env): ResendBufferOptions {
+  const read = (name: string, fallback: number) => {
+    const raw = env[name]
+    if (raw === undefined || raw.trim() === "") return fallback
+    const parsed = Number(raw)
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      logError(`[agentarts-dsh] invalid ${name} "${raw}", using ${fallback}`)
+      return fallback
+    }
+    return Math.floor(parsed)
+  }
+  return {
+    maxSpans: read("AGENTARTS_TRACE_RESEND_MAX_SPANS", DEFAULT_RESEND_MAX_SPANS),
+    maxBytes: Math.max(1024, read("AGENTARTS_TRACE_RESEND_MAX_BYTES", DEFAULT_RESEND_MAX_BYTES)),
+    maxAgeMs: read("AGENTARTS_TRACE_RESEND_MAX_AGE_SECONDS", DEFAULT_RESEND_MAX_AGE_MS / 1000) * 1000,
+    retryMinMs: RESEND_RETRY_MIN_MS,
+    retryMaxMs: RESEND_RETRY_MAX_MS
+  }
+}
+
+/** 多个 span 的估算字节之和 */
+function estimateSpansBytes(spans: readonly ReadableSpan[]): number {
+  let total = 0
+  for (const span of spans) total += estimateSpanBytes(span)
+  return total
+}
+
+/** 指标导出包装需要从 producer 使用的补发控制接口 */
+export interface MetricResendController {
+  peekIssued(): WindowSnapshot | null
+  settleUnsent(snapshot: WindowSnapshot | null, unsent: readonly ResourceMetrics[]): void
+  takeResendChunks(): ResourceMetrics[]
+  requeueUnsent(chunks: readonly ResourceMetrics[]): void
+}
+
+/** 指标导出包装的回调：initOtel 把它们接到日志与健康计数上；测试只关心 onSettled / onResendSettled */
+export interface MetricExportHooks {
+  /** 日志附加字段 */
+  describe: (info: { totalDataPoints: number; metricNames: string; chunk?: string }) => Record<string, unknown>
+  /** 本次数据的明细日志（仅 debug） */
+  describeDetails?: (metrics: ResourceMetrics) => void
+  /** 本次采集数据的导出结束（可能部分成功）：exportedPoints 为其中已成功导出的数据点数 */
+  onSettled: (result: ExportResult, exportedPoints: number, totalDataPoints: number) => void
+  /** 一块此前失败的数据补发结束 */
+  onResendSettled: (result: ExportResult, dataPoints: number) => void
+}
+
+/**
+ * 构造指标导出函数：
+ * 1. 先补发此前导出失败的数据块——每块一个独立的导出请求，保留原始时间范围，不会被挪到后来的周期。
+ *    每块只尝试一次，失败即停止（网络仍不通时不必逐块等待超时），剩余的块放回待补发队列；
+ * 2. 再发送本次采集的数据（按数据点预算分块、每块有界重试）。某一块失败时，它及其后尚未发送的块
+ *    交回 producer 等待补发，已经成功导出的块不会被重复发送。
+ */
+export function createResendingMetricExport(
+  rawExport: (metrics: ResourceMetrics, callback: (result: ExportResult) => void) => void,
+  maxExportDataPoints: number,
+  producer: () => MetricResendController | null,
+  hooks: MetricExportHooks,
+  retryBackoffMs: readonly number[] = EXPORT_RETRY_BACKOFF_MS
+): (metrics: ResourceMetrics, callback: (result: ExportResult) => void) => void {
+  const label = "AOM (Metrics)"
+  const namesOf = (metrics: ResourceMetrics) => {
+    const names: string[] = []
+    for (const scopeMetrics of metrics?.scopeMetrics ?? []) {
+      for (const metric of scopeMetrics.metrics ?? []) names.push(metric.descriptor?.name || "unknown")
+    }
+    return names.join(", ")
+  }
+  return (metrics, callback) => {
+    const controller = producer()
+    const issued = controller?.peekIssued() ?? null
+    const totalDataPoints = countDataPoints(metrics)
+    const metricNames = namesOf(metrics)
+    const describe = (chunk?: string) => hooks.describe({ totalDataPoints, metricNames, chunk })
+    const describeDetails = () => hooks.describeDetails?.(metrics)
+    let exportedPoints = 0
+    const settleMetricExport = (result: ExportResult, unsent: readonly ResourceMetrics[]) => {
+      controller?.settleUnsent(issued, unsent)
+      // 成功时全部数据点都已导出；失败时只计已成功导出的分块
+      const exported = result.code === ExportResultCode.SUCCESS ? totalDataPoints : exportedPoints
+      hooks.onSettled(result, exported, totalDataPoints)
+    }
+    // 按数据点预算切分，避免单条 gRPC 消息超过服务端接收上限
+    const chunks = splitResourceMetricsByDataPoints(metrics, maxExportDataPoints)
+    /** 发送本次采集的数据：单块直接导出，多块顺序导出；某一块失败时，它及其后未发送的块都交回 producer */
+    const sendCurrent = () => {
+      if (chunks.length <= 1) {
+        exportWithRetry(
+          rawExport,
+          metrics,
+          (result) => {
+            settleMetricExport(result, result.code === ExportResultCode.SUCCESS ? [] : [metrics])
+            callback(result)
+          },
+          label,
+          describe,
+          describeDetails,
+          "metrics",
+          retryBackoffMs
+        )
+        return
+      }
+      log(`[agentarts-dsh] ${label} splitting export by data points`, {
+        totalDataPoints,
+        chunks: chunks.length,
+        maxExportDataPoints
+      })
+      let index = 0
+      const sendNext = () => {
+        if (index >= chunks.length) {
+          const result = { code: ExportResultCode.SUCCESS }
+          settleMetricExport(result, [])
+          callback(result)
+          return
+        }
+        const chunk = chunks[index]
+        index += 1
+        exportWithRetry(
+          rawExport,
+          chunk,
+          (result) => {
+            if (result.code !== ExportResultCode.SUCCESS) {
+              // 失败的这一块（index - 1）及其后尚未发送的分块都需要补发
+              settleMetricExport(result, chunks.slice(index - 1))
+              callback(result)
+              return
+            }
+            exportedPoints += countDataPoints(chunk)
+            sendNext()
+          },
+          label,
+          () => describe(`${index}/${chunks.length}`),
+          index === 1 ? describeDetails : undefined,
+          "metrics",
+          retryBackoffMs
+        )
+      }
+      sendNext()
+    }
+    const resends = controller?.takeResendChunks() ?? []
+    const sendResends = (index: number) => {
+      if (index >= resends.length) {
+        sendCurrent()
+        return
+      }
+      const chunk = resends[index]
+      const position = `${index + 1}/${resends.length}`
+      log(`[agentarts-dsh] ${label} re-sending data left over from a failed export`, {
+        dataPoints: countDataPoints(chunk),
+        metricNames: namesOf(chunk),
+        ...hooks.describe({ totalDataPoints: countDataPoints(chunk), metricNames: namesOf(chunk), chunk: position })
+      })
+      let settled = false
+      const settleResend = (result: ExportResult) => {
+        if (settled) return
+        settled = true
+        hooks.onResendSettled(result, countDataPoints(chunk))
+        if (result.code === ExportResultCode.SUCCESS) {
+          sendResends(index + 1)
+          return
+        }
+        controller?.requeueUnsent(resends.slice(index))
+        sendCurrent()
+      }
+      try {
+        rawExport(chunk, settleResend)
+      } catch (error) {
+        settleResend({
+          code: ExportResultCode.FAILED,
+          error: error instanceof Error ? error : new Error(String(error))
+        })
+      }
+    }
+    sendResends(0)
+  }
+}
+
+/** 调用链导出包装的回调：initOtel 把它们接到日志与健康计数上；测试只关心 onSettled / onBuffered */
+export interface TraceExportHooks {
+  describe: (count: number, chunk?: string) => Record<string, unknown>
+  /** 一次导出调用（可能含多个分块）结束：exportedCount 为其中已成功导出的 span 数 */
+  onSettled: (exportedCount: number, result: ExportResult) => void
+  /** 有 span 进入内存缓冲：buffered 为进入缓冲的数量，dropped 为因缓冲容量不足而丢弃的数量 */
+  onBuffered?: (buffered: number, dropped: number) => void
+  /** 导出中的 span 数变化 */
+  onInFlight?: (count: number) => void
+}
+
+/**
+ * 构造调用链的导出函数：按字节预算分块，每块有界重试；
+ * 重试耗尽后不再丢弃——未成功导出的分块（失败的那一块及其后尚未发送的块）进入内存缓冲，
+ * 等待网络恢复后按先进先出补报。
+ */
+export function createBufferedTraceExport(
+  rawExport: (spans: ReadableSpan[], callback: (result: ExportResult) => void) => void,
+  maxExportBytes: number,
+  resend: ExportResendBuffer,
+  hooks: TraceExportHooks,
+  retryBackoffMs: readonly number[] = EXPORT_RETRY_BACKOFF_MS
+): (spans: ReadableSpan[], callback: (result: ExportResult) => void) => void {
+  let inFlight = 0
+  const setInFlight = (next: number) => {
+    inFlight = next
+    hooks.onInFlight?.(inFlight)
+  }
+  return (spans, callback) => {
+    setInFlight(inFlight + spans.length)
+    const chunks = splitSpansBySize(spans, maxExportBytes)
+    // 单个 span 就超过单批字节预算：只能单独成批，且可能被服务端拒绝。限频告警并计数，提示用 maxContentChars 控制
+    for (const chunk of chunks) {
+      if (chunk.length === 1) {
+        const bytes = estimateSpanBytes(chunk[0])
+        if (bytes > maxExportBytes) {
+          recordOversizeSpan()
+          logErrorLimited(
+            "oversize-span",
+            `[agentarts-dsh] APM (Traces) a single span is estimated at ${bytes} bytes, above the ${maxExportBytes} byte export budget; it is sent alone and may be rejected by the server (see features.maxContentChars)`
+          )
+        }
+      }
+    }
+    const finish = (exportedCount: number, result: ExportResult, unsent: readonly ReadableSpan[][] = []) => {
+      setInFlight(inFlight - spans.length)
+      if (unsent.length > 0) {
+        let count = 0
+        let dropped = 0
+        for (const chunk of unsent) {
+          count += chunk.length
+          dropped += resend.push(chunk)
+        }
+        hooks.onBuffered?.(count - dropped, dropped)
+      }
+      hooks.onSettled(exportedCount, result)
+      callback(result)
+    }
+    if (chunks.length <= 1) {
+      exportWithRetry(
+        rawExport,
+        spans,
+        (result) => {
+          if (result.code === ExportResultCode.SUCCESS) finish(spans.length, result)
+          else finish(0, result, [spans])
+        },
+        "APM (Traces)",
+        () => hooks.describe(spans.length),
+        undefined,
+        "trace",
+        retryBackoffMs
+      )
+      return
+    }
+    log("[agentarts-dsh] APM (Traces) splitting export by size", {
+      spanCount: spans.length,
+      chunks: chunks.length,
+      maxExportBytes
+    })
+    let index = 0
+    /** 已成功导出的 span 数（分块部分失败时用于精确计数） */
+    let exportedSpans = 0
+    const sendNext = () => {
+      if (index >= chunks.length) {
+        finish(spans.length, { code: ExportResultCode.SUCCESS })
+        return
+      }
+      const chunk = chunks[index]
+      index += 1
+      exportWithRetry(
+        rawExport,
+        chunk,
+        (result) => {
+          if (result.code !== ExportResultCode.SUCCESS) {
+            // 失败的这一块（index - 1）及其后尚未发送的分块都进入缓冲
+            finish(exportedSpans, result, chunks.slice(index - 1))
+            return
+          }
+          exportedSpans += chunk.length
+          sendNext()
+        },
+        "APM (Traces)",
+        () => hooks.describe(chunk.length, `${index}/${chunks.length}`),
+        undefined,
+        "trace",
+        retryBackoffMs
+      )
+    }
+    sendNext()
+  }
 }
 
 /**
@@ -185,6 +630,88 @@ export function resolveExportMaxBytes(raw: string | undefined = process.env.AGEN
     return DEFAULT_MAX_EXPORT_BYTES
   }
   return Math.floor(parsed)
+}
+
+/**
+ * 单次指标导出的数据点预算。
+ *
+ * 指标 payload 通常远小于 span，但 conversation_id 等高基数 Label 在极端情况下
+ * 仍可能让单条 gRPC 消息逼近服务端接收上限；按数据点数切分，避免整窗指标因超限被拒。
+ */
+export const DEFAULT_MAX_EXPORT_DATA_POINTS = 5000
+
+export function resolveExportMaxDataPoints(
+  raw: string | undefined = process.env.AGENTARTS_EXPORT_MAX_DATA_POINTS
+): number {
+  if (raw === undefined || raw.trim() === "") return DEFAULT_MAX_EXPORT_DATA_POINTS
+  const parsed = Number(raw)
+  if (!Number.isFinite(parsed) || parsed < 100) {
+    logError(
+      `[agentarts-dsh] invalid AGENTARTS_EXPORT_MAX_DATA_POINTS "${raw}", using ${DEFAULT_MAX_EXPORT_DATA_POINTS}`
+    )
+    return DEFAULT_MAX_EXPORT_DATA_POINTS
+  }
+  return Math.floor(parsed)
+}
+
+/** 统计一次导出包含的数据点总数 */
+export function countDataPoints(metrics: ResourceMetrics): number {
+  let total = 0
+  for (const scopeMetrics of metrics.scopeMetrics ?? []) {
+    for (const metric of scopeMetrics.metrics ?? []) total += metric.dataPoints?.length ?? 0
+  }
+  return total
+}
+
+/**
+ * 按数据点预算把一次导出切成多批（顺序贪心装箱）。
+ *
+ * - 单个指标的数据点可以跨批切分（同一指标名出现在多批中，后端按 Label 集合合并）
+ * - 没有数据点的指标原样放入当前批
+ * - maxPoints <= 0 表示不切分
+ */
+export function splitResourceMetricsByDataPoints(metrics: ResourceMetrics, maxPoints: number): ResourceMetrics[] {
+  if (!(maxPoints > 0) || countDataPoints(metrics) <= maxPoints) return [metrics]
+  const chunks: ResourceMetrics[] = []
+  let currentScopes: ScopeMetrics[] = []
+  let currentCount = 0
+  const flush = () => {
+    const filled = currentScopes.filter((scope) => scope.metrics.length > 0)
+    if (filled.length > 0) chunks.push({ resource: metrics.resource, scopeMetrics: filled })
+    currentScopes = []
+    currentCount = 0
+  }
+  for (const scopeMetrics of metrics.scopeMetrics ?? []) {
+    let bucket: MetricData[] | undefined
+    const ensureBucket = (): MetricData[] => {
+      if (!bucket) {
+        bucket = []
+        currentScopes.push({ scope: scopeMetrics.scope, metrics: bucket })
+      }
+      return bucket
+    }
+    for (const metric of scopeMetrics.metrics ?? []) {
+      const total = metric.dataPoints?.length ?? 0
+      if (total === 0) {
+        ensureBucket().push(metric)
+        continue
+      }
+      let offset = 0
+      while (offset < total) {
+        if (currentCount >= maxPoints) {
+          flush()
+          bucket = undefined
+        }
+        const take = Math.min(maxPoints - currentCount, total - offset)
+        const dataPoints = metric.dataPoints.slice(offset, offset + take)
+        ensureBucket().push(take === total ? metric : ({ ...metric, dataPoints } as MetricData))
+        currentCount += take
+        offset += take
+      }
+    }
+  }
+  flush()
+  return chunks
 }
 
 /**
@@ -298,14 +825,41 @@ export function buildServiceName(resourceId?: string | null): string {
   return `${SERVICE_NAME_PREFIX}.${id === "" ? "default" : id}.default`
 }
 
-function initOtel(config: AgentArtsOtelConfig) {
-  ensureContextManager()
+/** initOtel 的附加选项 */
+export interface InitOtelOptions {
+  /** 进程级用户标识：用于指标的空闲心跳序列与状态类指标 */
+  userId?: string
+  /** 健康快照文件（health.json）的输出路径；不传则只经日志输出摘要 */
+  healthFilePath?: string
+}
+
+/**
+ * 初始化上报管线，返回本次管线的归属令牌。
+ *
+ * 同一模块实例内重复调用是安全的：旧管线先被分离并异步关闭，不会重复挂 exporter，
+ * 也不会让旧实例的关闭回调误伤新管线（shutdownOtel 只接受持有令牌的调用）。
+ */
+function initOtel(config: AgentArtsOtelConfig, options: InitOtelOptions = {}): symbol {
+  const token = Symbol("agentarts-dsh-pipeline")
+  if (tracerProvider || meterProvider) {
+    log("[agentarts-dsh] OTel already initialized in this module; shutting down the previous pipeline before re-initializing")
+    void shutdownOtel()
+  }
+  pipelineToken = token
+  healthFilePath = options.healthFilePath ?? null
+  lastHealthWriteTs = 0
+  resetHealth(PROBE_VERSION)
+  syncedDroppedWindows = 0
+  resetHostShutdown()
+  traceInFlightSpans = 0
   const apmEnabled = config.agentarts_agentops_otel_agent_apm_enable === true
   const aomEnabled = config.agentarts_agentops_otel_agent_aom_enable === true
   if (!apmEnabled && !aomEnabled) {
     log("[agentarts-dsh] OTel disabled (both APM and AOM are off)")
-    return
+    return token
   }
+  ensureContextManager()
+  const settings = resolveMetricsSettings({ metrics: config.metrics })
   diag.setLogger(
     {
       debug: (msg, ...args) => log("[agentarts-dsh] [OTel]", msg, ...args),
@@ -316,14 +870,32 @@ function initOtel(config: AgentArtsOtelConfig) {
     },
     DiagLogLevel.INFO
   )
+  // 启动摘要：通道开关、端点（脱敏）、协议、导出参数。凭据不进入摘要。
   log("[agentarts-dsh] OTel init config:", {
     apmEnabled,
     aomEnabled,
-    apmEndpoint: config.agentarts_agentops_apm_exporter_endpoint,
-    aomEndpoint: config.agentarts_agentops_aom_exporter_endpoint,
+    protocol: "gRPC",
+    apmEndpoint: redactEndpoint(config.agentarts_agentops_apm_exporter_endpoint),
+    aomEndpoint: redactEndpoint(config.agentarts_agentops_aom_exporter_endpoint),
     resourceId: config.agent_resource_id,
     resourceType: config.resource_type || DEFAULT_RESOURCE_TYPE,
-    promId: config.agentarts_agentops_aom_prometheus_id
+    promId: config.agentarts_agentops_aom_prometheus_id,
+    projectId: config.agentarts_project_id,
+    export: {
+      timeoutMs: EXPORT_TIMEOUT_MS,
+      maxAttempts: EXPORT_MAX_ATTEMPTS,
+      retryBackoffMs: EXPORT_RETRY_BACKOFF_MS,
+      totalDeadlineMs: EXPORT_TOTAL_DEADLINE_MS
+    },
+    metrics: {
+      exportIntervalSeconds: settings.exportIntervalSeconds,
+      legacyMetrics: settings.legacyMetrics,
+      stateMetrics: settings.stateMetrics,
+      stateScope: settings.stateScope,
+      maxConversationCardinality: settings.maxConversationCardinality,
+      maxUserCardinality: settings.maxUserCardinality,
+      maxSeriesPerWindow: settings.maxSeriesPerWindow
+    }
   })
   const serviceName = buildServiceName(config.agent_resource_id)
   const resource = resourceFromAttributes({
@@ -335,7 +907,8 @@ function initOtel(config: AgentArtsOtelConfig) {
   if (apmEnabled) {
     try {
       const traceMetadata = new Metadata()
-      traceMetadata.set("authentication", config.agentarts_agentops_apm_token ?? "")
+      // metadata 键全部小写（gRPC 要求）；值去掉控制字符，防止 CR/LF 破坏 header 边界
+      traceMetadata.set("authentication", sanitizeHeaderValue(config.agentarts_agentops_apm_token))
       const traceExporter = new OTLPTraceExporter({
         url: toGrpcUrl(config.agentarts_agentops_apm_exporter_endpoint),
         metadata: traceMetadata,
@@ -344,60 +917,94 @@ function initOtel(config: AgentArtsOtelConfig) {
       const apmEndpoint = config.agentarts_agentops_apm_exporter_endpoint
       const origTraceExport = traceExporter.export.bind(traceExporter)
       const maxExportBytes = resolveExportMaxBytes()
-      // 按字节预算切分：单条 gRPC 消息不会超过服务端接收上限
-      traceExporter.export = (spans: ReadableSpan[], callback: (result: ExportResult) => void) => {
-        const chunks = splitSpansBySize(spans, maxExportBytes)
-        if (chunks.length <= 1) {
-          exportWithRetry(origTraceExport, spans, callback, "APM (Traces)", () => ({
-            spanCount: spans.length,
-            endpoint: apmEndpoint
-          }))
-          return
-        }
-        log("[agentarts-dsh] APM (Traces) splitting export by size", {
-          spanCount: spans.length,
-          chunks: chunks.length,
-          maxExportBytes
-        })
-        let index = 0
-        const sendNext = () => {
-          if (index >= chunks.length) {
-            callback({ code: ExportResultCode.SUCCESS })
-            return
-          }
-          const chunk = chunks[index]
-          index += 1
-          exportWithRetry(
-            origTraceExport,
-            chunk,
-            (result) => {
-              if (result.code !== ExportResultCode.SUCCESS) {
-                callback(result)
-                return
-              }
-              sendNext()
-            },
-            "APM (Traces)",
-            () => ({
-              spanCount: chunk.length,
-              chunk: `${index}/${chunks.length}`,
-              endpoint: apmEndpoint
-            })
+      // 导出重试耗尽后进入内存缓冲，网络恢复后补报；补报的结果同样进入健康计数
+      const resendOptions = resolveResendOptions()
+      const resend = new ExportResendBuffer(
+        (spans, done) => {
+          origTraceExport(spans, (result) => {
+            const ok = result.code === ExportResultCode.SUCCESS
+            if (ok) recordExportSuccess("trace", spans.length)
+            else recordExportFailure("trace", result.error)
+            done(result)
+            if (ok && resend.stats.spans === 0) {
+              log(`[agentarts-dsh] APM (Traces) resend buffer drained; ${resend.stats.resentSpans} span(s) re-sent in total`, {
+                endpoint: redactEndpoint(apmEndpoint)
+              })
+            }
+            syncTraceGauges()
+            scheduleHealthWrite()
+          })
+        },
+        estimateSpansBytes,
+        resendOptions,
+        (count, reason) =>
+          logErrorLimited(
+            "trace-resend-drop",
+            `[agentarts-dsh] APM (Traces) ${count} span(s) dropped from the resend buffer: ${reason}`
           )
-        }
-        sendNext()
+      )
+      traceResend = resend
+      traceInFlightSpans = 0
+      // 一次导出调用（可能含多个分块）的最终结果 → 健康计数；exportedCount 为本次已成功导出的 span 数
+      const settleTraceExport = (exportedCount: number, result: ExportResult) => {
+        if (result.code === ExportResultCode.SUCCESS) recordExportSuccess("trace", exportedCount)
+        else recordExportPartial("trace", exportedCount, result.error)
+        syncTraceGauges()
+        scheduleHealthWrite()
       }
+      // 按字节预算切分：单条 gRPC 消息不会超过服务端接收上限
+      traceExporter.export = createBufferedTraceExport(
+        origTraceExport,
+        maxExportBytes,
+        resend,
+        {
+          describe: (count, chunk) => ({ spanCount: count, chunk, endpoint: redactEndpoint(apmEndpoint) }),
+          onSettled: settleTraceExport,
+          onBuffered: (buffered, dropped) => {
+            log(`[agentarts-dsh] APM (Traces) ${buffered} span(s) buffered for re-send after export retries were exhausted`, {
+              dropped,
+              buffered: resend.stats.spans
+            })
+            syncTraceGauges()
+          },
+          onInFlight: (count) => {
+            // 只接受当前管线的计数：被替换的旧管线的迟到回调不能覆盖新管线的状态
+            if (traceResend === resend) traceInFlightSpans = count
+          }
+        },
+        EXPORT_RETRY_BACKOFF_MS
+      )
       const maxExportBatchSize = resolveExportBatchSize()
+      const batchProcessor = new BatchSpanProcessor(traceExporter, {
+        maxExportBatchSize,
+        // 与探针自己的重试总时长对齐：SDK 不能在重试尚未结束时先判定导出超时
+        exportTimeoutMillis: EXPORT_TOTAL_DEADLINE_MS
+      })
+      batchSpanProcessor = batchProcessor as unknown as SpanProcessor & {
+        _finishedSpans?: unknown[]
+        _maxQueueSize?: number
+      }
       tracerProvider = new BasicTracerProvider({
         resource,
-        spanProcessors: [new BatchSpanProcessor(traceExporter, { maxExportBatchSize })]
+        spanProcessors: [new CountingSpanProcessor(batchProcessor)]
       })
       tracer = tracerProvider.getTracer(SCOPE_NAME, PROBE_VERSION)
       log("[agentarts-dsh] APM (Traces) initialized", {
-        endpoint: config.agentarts_agentops_apm_exporter_endpoint,
+        endpoint: redactEndpoint(apmEndpoint),
+        protocol: "gRPC",
         serviceName,
         maxExportBatchSize,
-        maxExportBytes
+        maxQueueSize: batchSpanProcessor._maxQueueSize,
+        maxExportBytes,
+        exportTimeoutMs: EXPORT_TIMEOUT_MS,
+        maxAttempts: EXPORT_MAX_ATTEMPTS,
+        retryBackoffMs: EXPORT_RETRY_BACKOFF_MS,
+        // 重试耗尽后的内存缓冲：条数 / 估算字节 / 最长缓存时间；maxSpans 为 0 表示关闭
+        resendBuffer: {
+          maxSpans: resendOptions.maxSpans,
+          maxBytes: resendOptions.maxBytes,
+          maxAgeMs: resendOptions.maxAgeMs
+        }
       })
     } catch (error) {
       logError("[agentarts-dsh] APM init failed:", error)
@@ -407,193 +1014,293 @@ function initOtel(config: AgentArtsOtelConfig) {
     try {
       const aomEndpoint = config.agentarts_agentops_aom_exporter_endpoint
       const metricMetadata = new Metadata()
-      metricMetadata.set("authorization", `Bearer ${config.agentarts_agentops_aom_access_code}`)
-      metricMetadata.set("projectid", config.agentarts_project_id ?? "")
-      metricMetadata.set("promid", config.agentarts_agentops_aom_prometheus_id ?? "")
+      // metadata 键全部小写（gRPC 要求）；值去掉控制字符
+      metricMetadata.set("authorization", `Bearer ${sanitizeHeaderValue(config.agentarts_agentops_aom_access_code)}`)
+      metricMetadata.set("projectid", sanitizeHeaderValue(config.agentarts_project_id))
+      metricMetadata.set("promid", sanitizeHeaderValue(config.agentarts_agentops_aom_prometheus_id))
       const metricExporter = new OTLPMetricExporter({
         url: toGrpcUrl(aomEndpoint),
         metadata: metricMetadata,
         timeoutMillis: EXPORT_TIMEOUT_MS
       })
       const origMetricExport = metricExporter.export.bind(metricExporter)
-      metricExporter.export = (metrics: ResourceMetrics, callback: (result: ExportResult) => void) => {
-        let totalDataPoints = 0
-        const metricNames: string[] = []
-        // 仅在 debug 日志开启时收集全量 datapoint 明细：
-        // 每次导出（60s）对所有 dataPoints 做对象展开开销不小，非 debug 时只保留计数与指标名。
-        const collectDetails = isDebugEnabled()
-        const skillMetricDetails: unknown[] = []
-        const allMetricDetails: unknown[] = []
-        const tokenCounterDetails: unknown[] = []
-        if (metrics?.scopeMetrics) {
-          for (const sm of metrics.scopeMetrics) {
-            for (const m of sm.metrics || []) {
-              const name = m.descriptor?.name || "unknown"
-              metricNames.push(name)
-              const dpCount = m.dataPoints?.length || 0
-              totalDataPoints += dpCount
-              if (!collectDetails) continue
-              const dataPoints = m.dataPoints || []
-              dataPoints.forEach((dp, idx) => {
-                allMetricDetails.push({
-                  metricName: name,
-                  index: idx,
-                  value: dp.value,
-                  startTime: dp.startTime,
-                  endTime: dp.endTime,
-                  attributes: dp.attributes
-                })
-              })
-              if (name.includes("skill")) {
-                dataPoints.forEach((dp, idx) => {
-                  skillMetricDetails.push({
-                    metricName: name,
-                    index: idx,
-                    value: dp.value,
-                    startTime: dp.startTime,
-                    endTime: dp.endTime,
-                    attributes: dp.attributes
-                  })
-                })
-              }
-              if (name.includes("tokens") || name === "gen_ai.total.requests") {
-                dataPoints.forEach((dp, idx) => {
-                  tokenCounterDetails.push({
-                    metric: name,
-                    cumulativeValue: dp.value,
-                    attributes: dp.attributes
-                  })
+      const maxExportDataPoints = resolveExportMaxDataPoints()
+      metricExporter.export = createResendingMetricExport(
+        origMetricExport,
+        maxExportDataPoints,
+        () => metricProducer,
+        {
+          describe: ({ chunk }) => ({ chunk, endpoint: redactEndpoint(aomEndpoint), health: healthSummaryLine() }),
+          // 仅在 debug 日志开启时收集全量 datapoint 明细：
+          // 每次导出对所有 dataPoints 做对象展开开销不小，非 debug 时只保留计数与指标名。
+          describeDetails: (metrics) => {
+            if (!isDebugEnabled()) return
+            const details: unknown[] = []
+            for (const sm of metrics?.scopeMetrics ?? []) {
+              for (const m of sm.metrics ?? []) {
+                const name = m.descriptor?.name || "unknown"
+                ;(m.dataPoints ?? []).forEach((dp, idx) => {
+                  details.push({ metricName: name, index: idx, value: dp.value, attributes: dp.attributes })
                 })
               }
             }
+            if (details.length > 0) logDebug("[agentarts-dsh] AOM Metric Details:", { count: details.length, details })
+          },
+          // 一次导出调用（可能含多个分块）的最终结果 → 健康计数
+          onSettled: (result, exportedPoints, totalDataPoints) => {
+            if (result.code === ExportResultCode.SUCCESS) recordExportSuccess("metrics", totalDataPoints)
+            else recordExportPartial("metrics", exportedPoints, result.error)
+            syncMetricGauges()
+            scheduleHealthWrite(true)
+          },
+          // 补发的一块此前失败的数据有了结果 → 健康计数
+          onResendSettled: (result, dataPoints) => {
+            if (result.code === ExportResultCode.SUCCESS) recordExportSuccess("metrics", dataPoints)
+            else recordExportFailure("metrics", result.error)
+            syncMetricGauges()
           }
+        },
+        EXPORT_RETRY_BACKOFF_MS
+      )
+      callMetrics = new CallMetricsAggregator({
+        maxConversationCardinality: settings.maxConversationCardinality,
+        maxUserCardinality: settings.maxUserCardinality,
+        maxSeriesPerWindow: settings.maxSeriesPerWindow
+      })
+      // 采样器同时提供进程级实例标识：状态类指标与探针自监控指标共用同一个，两者的 instance 一致
+      const sampler = new StateMetricsSampler(settings.stateScope)
+      const producer = new GenaiMetricProducer({
+        commonLabels: {
+          resource_id: config.agent_resource_id ?? "",
+          resource_type: config.resource_type || DEFAULT_RESOURCE_TYPE,
+          agentarts_project_id: config.agentarts_project_id ?? "",
+          probe_version: PROBE_VERSION
+        },
+        userId: options.userId ?? "",
+        aggregator: callMetrics,
+        scope: { name: SCOPE_NAME, version: PROBE_VERSION },
+        state: settings.stateMetrics
+          ? {
+              sampler,
+              activeSessions: () => activeSessionsSupplier?.() ?? 0
+            }
+          : undefined,
+        onStateError: (error) => {
+          noteObserverError(error)
+          logErrorLimited("state-metrics", "[agentarts-dsh] state metrics sampling failed (call metrics unaffected):", error)
+        },
+        // 探针自监控指标：本周期各通道的导出次数与导出失败次数（周期增量），经 AOM 通道上报；
+        // 只上报计数，成功率与缓冲水位不作为指标上报
+        probeExport: {
+          channels: apmEnabled ? ["trace", "metrics"] : ["metrics"],
+          counters: () => {
+            const { trace, metrics } = healthSnapshot().channels
+            return {
+              trace: { ok: trace.exportOk, fail: trace.exportFail },
+              metrics: { ok: metrics.exportOk, fail: metrics.exportFail }
+            }
+          },
+          instanceId: sampler.instanceId
         }
-        exportWithRetry(
-          origMetricExport,
-          metrics,
-          callback,
-          "AOM (Metrics)",
-          () => ({ totalDataPoints, endpoint: aomEndpoint, metricNames: metricNames.join(", ") }),
-          () => {
-            if (tokenCounterDetails.length > 0) {
-              logDebug("[agentarts-dsh] AOM Token/Request Counter values:", tokenCounterDetails)
-            }
-            if (allMetricDetails.length > 0) {
-              logDebug("[agentarts-dsh] AOM All Metric Details:", {
-                count: allMetricDetails.length,
-                details: allMetricDetails
-              })
-            }
-            if (skillMetricDetails.length > 0) {
-              logDebug("[agentarts-dsh] AOM Skill Metric Details:", {
-                count: skillMetricDetails.length,
-                details: skillMetricDetails
-              })
-            }
-          }
-        )
-      }
+      })
+      metricProducer = producer
+      const exportIntervalMillis = settings.exportIntervalSeconds * 1000
       const metricReader = new PeriodicExportingMetricReader({
         exporter: metricExporter,
-        exportIntervalMillis: 6e4
+        exportIntervalMillis,
+        // 与探针自己的重试总时长对齐；SDK 要求超时不大于导出周期，否则会按周期截断
+        exportTimeoutMillis: Math.min(EXPORT_TOTAL_DEADLINE_MS, exportIntervalMillis),
+        // 指标全部由自定义 producer 产出：周期增量 Gauge，直接构造数据点，
+        // 不受 SDK 仪表的基数上限与「曾观测序列持续重发」限制
+        metricProducers: [producer]
       })
       meterProvider = new MeterProvider({
         resource,
         readers: [metricReader]
       })
-      const meter = meterProvider.getMeter(SCOPE_NAME, PROBE_VERSION)
-      metricInstruments = {
-        // LLM metrics
-        inputTokens: meter.createCounter("gen_ai.usage.input_tokens", { description: "Number of input tokens" }),
-        outputTokens: meter.createCounter("gen_ai.usage.output_tokens", { description: "Number of output tokens" }),
-        totalRequests: meter.createCounter("gen_ai.total.requests", { description: "Number of requests to GenAI" }),
-        llmDuration: meter.createHistogram("gen_ai.client.operation.duration", {
-          description: "Time to successful call LLM",
-          unit: "s",
-          advice: { explicitBucketBoundaries: DURATION_HISTOGRAM_BUCKETS }
-        }),
-        // 诊断别名：直接上报 agent-ops 查询名 gen_ai_client_operation_duration_seconds
-        //（若模型平均耗时 Top5 由此别名生效 → 证明 AOM 对 operation.duration 未自动加 seconds 后缀）
-        llmDurationSeconds: meter.createHistogram("gen_ai_client_operation_duration_seconds", {
-          description: "Time to successful call LLM (underscore alias)",
-          unit: "s",
-          advice: { explicitBucketBoundaries: DURATION_HISTOGRAM_BUCKETS }
-        }),
-        ttft: meter.createHistogram("gen_ai.server.time_to_first_token", { description: "Time to first token", unit: "s" }),
-        // 下划线别名：AOM 对带点 Histogram 不自动加 _seconds 后缀（opencode 2026-10-12 验证），
-        // 平台查询名 gen_ai_server_time_to_first_token_seconds 依赖此别名（对齐 llama metrics.py L35-40）
-        ttftSeconds: meter.createHistogram("gen_ai_server_time_to_first_token_seconds", {
-          description: "Time to first token (underscore alias)",
-          unit: "s"
-        }),
-        tbt: meter.createHistogram("gen_ai.server.time_per_output_token", { description: "Time per output token", unit: "s" }),
-        // Agent/workflow metrics
-        totalAgentRequests: meter.createCounter("total.requests", { description: "Number of requests count processed" }),
-        agentDuration: meter.createHistogram("client.operation.duration", {
-          description: "Time to successful responses",
-          unit: "s"
-        }),
-        // 下划线别名：平台查询名 client_operation_duration_seconds（对齐 llama metrics.py L54-59）
-        agentDurationSeconds: meter.createHistogram("client_operation_duration_seconds", {
-          description: "Time to successful responses (underscore alias)",
-          unit: "s",
-          advice: { explicitBucketBoundaries: DURATION_HISTOGRAM_BUCKETS }
-        }),
-        // Synchronous Gauges (matching Python reference's meter.create_gauge)
-        usageStatusGauge: meter.createGauge("gen_ai.usage.status", {
-          description: "Status of processed",
-          unit: "1"
-        }),
-        sessionCountGauge: meter.createGauge("gen_ai.session.count", {
-          description: "Number of session count processed",
-          unit: "1"
-        }),
-        // Tool metrics
-        toolCallTotal: meter.createCounter("gen_ai.client.tool_call.total", { description: "Number of tool call requests" }),
-        toolCallDuration: meter.createHistogram("gen_ai.client.tool_call.duration", {
-          description: "Duration of tool call requests",
-          unit: "s",
-          advice: { explicitBucketBoundaries: DURATION_HISTOGRAM_BUCKETS }
-        }),
-        // 下划线别名：平台查询名 gen_ai_client_tool_call_duration_seconds（对齐 llama metrics.py L83-88）
-        toolCallDurationSeconds: meter.createHistogram("gen_ai_client_tool_call_duration_seconds", {
-          description: "Duration of tool call requests (underscore alias)",
-          unit: "s",
-          advice: { explicitBucketBoundaries: DURATION_HISTOGRAM_BUCKETS }
-        }),
-        toolCallInputTokens: meter.createCounter("gen_ai.client.tool_call.input_tokens", {
-          description: "Number of input tokens in tool call requests"
-        }),
-        toolCallOutputTokens: meter.createCounter("gen_ai.client.tool_call.output_tokens", {
-          description: "Number of output tokens in tool call requests"
-        }),
-        // Skill metrics
-        skillCallCount: meter.createCounter("gen_ai.skill.call.count", { description: "Number of tool call skills", unit: "1" }),
-        skillDuration: meter.createHistogram("gen_ai.skill.duration", {
-          description: "Duration of tool call skills",
-          unit: "s",
-          advice: { explicitBucketBoundaries: DURATION_HISTOGRAM_BUCKETS }
-        }),
-        // 下划线别名：平台查询名 gen_ai_skill_duration_seconds（对齐 llama metrics.py L96-101）
-        skillDurationSeconds: meter.createHistogram("gen_ai_skill_duration_seconds", {
-          description: "Duration of tool call skills (underscore alias)",
-          unit: "s",
-          advice: { explicitBucketBoundaries: DURATION_HISTOGRAM_BUCKETS }
-        }),
-        skillErrorCount: meter.createCounter("gen_ai.skill.error.count", { description: "Number of failed skill calls", unit: "1" }),
-        // 下划线命名副本：值与 gen_ai.skill.call.count 完全一致，用于验证 AOM 指标名转换规则
-        skillCallCountTotal: meter.createCounter("gen_ai_skill_call_count_total", {
-          description: "Number of tool call skills (underscore alias)",
-          unit: "1"
-        })
+      if (settings.legacyMetrics) {
+        legacyInstruments = createLegacyInstruments(meterProvider.getMeter(SCOPE_NAME, PROBE_VERSION))
       }
       log("[agentarts-dsh] AOM (Metrics) initialized", {
-        endpoint: aomEndpoint,
-        protocol: "gRPC"
+        endpoint: redactEndpoint(aomEndpoint),
+        protocol: "gRPC",
+        exportIntervalSeconds: settings.exportIntervalSeconds,
+        exportTimeoutMs: Math.min(EXPORT_TOTAL_DEADLINE_MS, exportIntervalMillis),
+        maxAttempts: EXPORT_MAX_ATTEMPTS,
+        retryBackoffMs: EXPORT_RETRY_BACKOFF_MS,
+        legacyMetrics: settings.legacyMetrics,
+        stateMetrics: settings.stateMetrics,
+        stateScope: settings.stateScope,
+        maxConversationCardinality: settings.maxConversationCardinality,
+        maxUserCardinality: settings.maxUserCardinality,
+        maxSeriesPerWindow: settings.maxSeriesPerWindow,
+        maxExportDataPoints,
+        failedWindowResend: "at-least-once"
       })
     } catch (error) {
       logError("[agentarts-dsh] AOM init failed:", error)
     }
+  }
+  return token
+}
+
+/** 当前 trace 导出队列的深度（直接读取 BatchSpanProcessor 的队列；结构变化时返回 0） */
+function traceQueueDepth(): number {
+  const queue = batchSpanProcessor?._finishedSpans
+  return Array.isArray(queue) ? queue.length : 0
+}
+
+/** 已同步到健康计数的「指标窗口丢弃数」，用于按增量累加 */
+let syncedDroppedWindows = 0
+
+/**
+ * 把指标管道的内部计数同步到健康快照。
+ * 默认取当前管线；关闭流程传入关闭开始时捕获的引用——await 之后模块级变量可能已经指向新管线。
+ */
+function syncMetricGauges(
+  metrics: CallMetricsAggregator | null = callMetrics,
+  producer: GenaiMetricProducer | null = metricProducer
+) {
+  setMetricGauges({
+    ...(metrics ? metrics.stats : {}),
+    pendingWindows: producer?.pendingWindowCount ?? 0,
+    resentWindows: producer?.resentWindowCount ?? 0
+  })
+  // 指标通道的「队列深度」即等待重发的窗口数；丢弃数按 producer 的增量累加
+  setQueueDepth("metrics", producer?.pendingWindowCount ?? 0)
+  const dropped = producer?.droppedWindowCount ?? 0
+  if (dropped > syncedDroppedWindows) addDropped("metrics", dropped - syncedDroppedWindows)
+  syncedDroppedWindows = Math.max(syncedDroppedWindows, dropped)
+  setSuppressedLogs(suppressedLogCount())
+}
+
+/** 把 trace 通道的队列深度、导出中数量与内存缓冲（等待补报 / 已补报）状态同步到健康快照 */
+function syncTraceGauges() {
+  setQueueDepth("trace", traceQueueDepth())
+  const stats = traceResend?.stats
+  setTracePending(traceInFlightSpans, stats?.spans ?? 0, stats?.resentSpans ?? 0)
+}
+
+/** 健康快照的落盘节流间隔 */
+const HEALTH_WRITE_MIN_INTERVAL_MS = 5_000
+
+/**
+ * 把健康快照写入 health.json（异步、失败静默）。
+ * 每次导出结束后调用；force 为真时不节流（关闭前必须留下最终状态）。
+ */
+function scheduleHealthWrite(force = false) {
+  const target = healthFilePath
+  if (!target) return
+  const now = Date.now()
+  if (!force && now - lastHealthWriteTs < HEALTH_WRITE_MIN_INTERVAL_MS) return
+  lastHealthWriteTs = now
+  try {
+    const text = JSON.stringify(getHealth(), null, 2)
+    fs.promises.writeFile(target, `${text}\n`).catch(() => {})
+  } catch {
+    // 健康文件只是诊断辅助，写失败不影响上报
+  }
+}
+
+/** 进程内健康快照（深拷贝）：通道是否在工作、发了多少、丢了多少、最近一次成功 / 失败 */
+export function getHealth(): ProbeHealth {
+  syncMetricGauges()
+  syncTraceGauges()
+  return healthSnapshot()
+}
+
+/**
+ * 创建旧的累计型指标（Counter / Histogram，gen_ai.* 与下划线别名）。
+ *
+ * 仅当 metrics.legacyMetrics=true 时调用，用于过渡期与新的周期增量 Gauge 双发；
+ * 旧指标的 Label（gen_ai.call.status、tool_name、skill_name 等）不符合新规范，
+ * 新看板请改用 genai_* 指标。
+ */
+function createLegacyInstruments(meter: Meter): LegacyMetricInstruments {
+  return {
+    // LLM metrics
+    inputTokens: meter.createCounter("gen_ai.usage.input_tokens", { description: "Number of input tokens" }),
+    outputTokens: meter.createCounter("gen_ai.usage.output_tokens", { description: "Number of output tokens" }),
+    totalRequests: meter.createCounter("gen_ai.total.requests", { description: "Number of requests to GenAI" }),
+    llmDuration: meter.createHistogram("gen_ai.client.operation.duration", {
+      description: "Time to successful call LLM",
+      unit: "s",
+      advice: { explicitBucketBoundaries: DURATION_HISTOGRAM_BUCKETS }
+    }),
+    // 诊断别名：直接上报 agent-ops 查询名 gen_ai_client_operation_duration_seconds
+    //（若模型平均耗时 Top5 由此别名生效 → 证明 AOM 对 operation.duration 未自动加 seconds 后缀）
+    llmDurationSeconds: meter.createHistogram("gen_ai_client_operation_duration_seconds", {
+      description: "Time to successful call LLM (underscore alias)",
+      unit: "s",
+      advice: { explicitBucketBoundaries: DURATION_HISTOGRAM_BUCKETS }
+    }),
+    ttft: meter.createHistogram("gen_ai.server.time_to_first_token", { description: "Time to first token", unit: "s" }),
+    // 下划线别名：AOM 对带点 Histogram 不自动加 _seconds 后缀（opencode 2026-10-12 验证），
+    // 平台查询名 gen_ai_server_time_to_first_token_seconds 依赖此别名（对齐 llama metrics.py L35-40）
+    ttftSeconds: meter.createHistogram("gen_ai_server_time_to_first_token_seconds", {
+      description: "Time to first token (underscore alias)",
+      unit: "s"
+    }),
+    tbt: meter.createHistogram("gen_ai.server.time_per_output_token", { description: "Time per output token", unit: "s" }),
+    // Agent/workflow metrics
+    totalAgentRequests: meter.createCounter("total.requests", { description: "Number of requests count processed" }),
+    agentDuration: meter.createHistogram("client.operation.duration", {
+      description: "Time to successful responses",
+      unit: "s"
+    }),
+    // 下划线别名：平台查询名 client_operation_duration_seconds（对齐 llama metrics.py L54-59）
+    agentDurationSeconds: meter.createHistogram("client_operation_duration_seconds", {
+      description: "Time to successful responses (underscore alias)",
+      unit: "s",
+      advice: { explicitBucketBoundaries: DURATION_HISTOGRAM_BUCKETS }
+    }),
+    // Synchronous Gauges (matching Python reference's meter.create_gauge)
+    usageStatusGauge: meter.createGauge("gen_ai.usage.status", {
+      description: "Status of processed",
+      unit: "1"
+    }),
+    sessionCountGauge: meter.createGauge("gen_ai.session.count", {
+      description: "Number of session count processed",
+      unit: "1"
+    }),
+    // Tool metrics
+    toolCallTotal: meter.createCounter("gen_ai.client.tool_call.total", { description: "Number of tool call requests" }),
+    toolCallDuration: meter.createHistogram("gen_ai.client.tool_call.duration", {
+      description: "Duration of tool call requests",
+      unit: "s",
+      advice: { explicitBucketBoundaries: DURATION_HISTOGRAM_BUCKETS }
+    }),
+    // 下划线别名：平台查询名 gen_ai_client_tool_call_duration_seconds（对齐 llama metrics.py L83-88）
+    toolCallDurationSeconds: meter.createHistogram("gen_ai_client_tool_call_duration_seconds", {
+      description: "Duration of tool call requests (underscore alias)",
+      unit: "s",
+      advice: { explicitBucketBoundaries: DURATION_HISTOGRAM_BUCKETS }
+    }),
+    toolCallInputTokens: meter.createCounter("gen_ai.client.tool_call.input_tokens", {
+      description: "Number of input tokens in tool call requests"
+    }),
+    toolCallOutputTokens: meter.createCounter("gen_ai.client.tool_call.output_tokens", {
+      description: "Number of output tokens in tool call requests"
+    }),
+    // Skill metrics
+    skillCallCount: meter.createCounter("gen_ai.skill.call.count", { description: "Number of tool call skills", unit: "1" }),
+    skillDuration: meter.createHistogram("gen_ai.skill.duration", {
+      description: "Duration of tool call skills",
+      unit: "s",
+      advice: { explicitBucketBoundaries: DURATION_HISTOGRAM_BUCKETS }
+    }),
+    // 下划线别名：平台查询名 gen_ai_skill_duration_seconds（对齐 llama metrics.py L96-101）
+    skillDurationSeconds: meter.createHistogram("gen_ai_skill_duration_seconds", {
+      description: "Duration of tool call skills (underscore alias)",
+      unit: "s",
+      advice: { explicitBucketBoundaries: DURATION_HISTOGRAM_BUCKETS }
+    }),
+    skillErrorCount: meter.createCounter("gen_ai.skill.error.count", { description: "Number of failed skill calls", unit: "1" }),
+    // 下划线命名副本：值与 gen_ai.skill.call.count 完全一致，用于验证 AOM 指标名转换规则
+    skillCallCountTotal: meter.createCounter("gen_ai_skill_call_count_total", {
+      description: "Number of tool call skills (underscore alias)",
+      unit: "1"
+    })
   }
 }
 
@@ -636,7 +1343,7 @@ function beginRootSpan(
     span.setAttribute("gen_ai.span.kind", "AGENT")
     if (parentContext) span.setAttribute("dsh.subagent", true)
     const sc = span.spanContext()
-    log("[agentarts-dsh] OTel root span begun:", {
+    logDebug("[agentarts-dsh] OTel root span begun:", {
       name: spanName,
       traceId: sc.traceId,
       spanId: sc.spanId,
@@ -644,13 +1351,19 @@ function beginRootSpan(
     })
     return { span, context: { traceId: sc.traceId, spanId: sc.spanId } }
   } catch (error) {
-    logError("[agentarts-dsh] OTel beginRootSpan failed:", error)
+    reportObserverError("begin-root-span", "OTel beginRootSpan failed:", error)
     return undefined
   }
 }
 
+/** 观测面自身异常：计入健康计数，并以限频方式写错误日志（同类异常每个窗口最多一条） */
+function reportObserverError(key: string, message: string, error: unknown) {
+  noteObserverError(error)
+  logErrorLimited(`otel:${key}`, `[agentarts-dsh] ${message}`, error)
+}
+
 function reportEvents(events: TurnEventRecord[], handle: RootSpanHandle | undefined) {
-  if (!tracer && !metricInstruments) return undefined
+  if (!tracer && !legacyInstruments) return undefined
   if (events.length === 0) return undefined
   try {
     const typeCounts: Record<string, number> = {}
@@ -658,23 +1371,23 @@ function reportEvents(events: TurnEventRecord[], handle: RootSpanHandle | undefi
       const name = e["event.name"] || "unknown"
       typeCounts[name] = (typeCounts[name] || 0) + 1
     }
-    log("[agentarts-dsh] OTel reportEvents start:", { total: events.length, types: typeCounts })
+    logDebug("[agentarts-dsh] OTel reportEvents start:", { total: events.length, types: typeCounts })
     const turns = new Map<string, TurnEventRecord[]>()
     for (const event of events) {
       const turnId = event["gen_ai.turn.id"] || event.trace_id || "unknown"
       if (!turns.has(turnId)) turns.set(turnId, [])
       turns.get(turnId)!.push(event)
     }
-    log("[agentarts-dsh] OTel processing", turns.size, "turn(s)")
+    logDebug("[agentarts-dsh] OTel processing", turns.size, "turn(s)")
     let rootSpanContext
     for (const [turnId, turnEvents] of turns) {
       const ctx = processTurn(turnId, turnEvents, handle)
       if (ctx) rootSpanContext = ctx
     }
-    log("[agentarts-dsh] OTel reportEvents done")
+    logDebug("[agentarts-dsh] OTel reportEvents done")
     return rootSpanContext
   } catch (error) {
-    logError("[agentarts-dsh] OTel reportEvents failed:", error)
+    reportObserverError("report-events", "OTel reportEvents failed:", error)
     return undefined
   }
 }
@@ -707,7 +1420,7 @@ function processTurn(turnId: string, events: TurnEventRecord[], handle: RootSpan
       }
     }
   }
-  log("[agentarts-dsh] OTel turn", turnId, "- LLM steps:", steps.size, "tool calls:", toolGroups.size)
+  logDebug("[agentarts-dsh] OTel turn", turnId, "- LLM steps:", steps.size, "tool calls:", toolGroups.size)
   let rootSpan: Span | null = handle?.span ?? null
   let rootSpanCtx = handle?.context
   if (tracer && otherEvent) {
@@ -741,39 +1454,39 @@ function processTurn(turnId: string, events: TurnEventRecord[], handle: RootSpan
           (lastResponse && messagesWithRole(lastResponse, "gen_ai.output.messages", "assistant")) ||
           (firstRequest && messagesWithRole(firstRequest, "gen_ai.output.messages", "assistant"))
         if (inputMessages) {
-          setAttr(rootSpan, "gen_ai.input.messages", toJsonAttr(inputMessages))
+          setAttr(rootSpan, "gen_ai.input.messages", contentAttribute(inputMessages))
         }
         if (outputMessages) {
-          setAttr(rootSpan, "gen_ai.output.messages", toJsonAttr(outputMessages))
+          setAttr(rootSpan, "gen_ai.output.messages", contentAttribute(outputMessages))
         }
       }
-      log("[agentarts-dsh] OTel root agent span created:", turnId)
+      logDebug("[agentarts-dsh] OTel root agent span created:", turnId)
     } catch (error) {
-      logError("[agentarts-dsh] OTel root agent span creation failed:", { turnId, error })
+      reportObserverError("root-span", "OTel root agent span creation failed:", { turnId, error })
     }
   }
-  if (metricInstruments && otherEvent) {
+  if (legacyInstruments && otherEvent) {
     try {
       const userId = String(otherEvent["user.id"] || "")
       if (userId) {
         const statusAttrs = buildUsageStatusAttrs(otherEvent)
-        metricInstruments.usageStatusGauge.record(1, statusAttrs)
+        legacyInstruments.usageStatusGauge.record(1, statusAttrs)
         log("[agentarts-dsh] OTel usage status gauge recorded:", { userId, attrs: statusAttrs })
       }
       const genAttrs = buildGenerationAttrs(otherEvent)
-      metricInstruments.totalAgentRequests.add(1, genAttrs)
+      legacyInstruments.totalAgentRequests.add(1, genAttrs)
       const turnStartMs = nanoToMs(otherEvent.time_unix_nano)
       const turnEndMs = nanoToMs(events[events.length - 1].time_unix_nano)
       const turnDurationS = (turnEndMs - turnStartMs) / 1e3
       if (turnDurationS > 0) {
-        metricInstruments.agentDuration.record(turnDurationS, genAttrs)
-        if (metricInstruments.agentDurationSeconds) {
-          metricInstruments.agentDurationSeconds.record(turnDurationS, genAttrs)
+        legacyInstruments.agentDuration.record(turnDurationS, genAttrs)
+        if (legacyInstruments.agentDurationSeconds) {
+          legacyInstruments.agentDurationSeconds.record(turnDurationS, genAttrs)
         }
       }
       log("[agentarts-dsh] OTel agent metrics recorded:", { turnId, turnDurationS })
     } catch (error) {
-      logError("[agentarts-dsh] OTel agent metric recording failed:", { turnId, error })
+      reportObserverError("agent-metric", "OTel agent metric recording failed:", { turnId, error })
     }
   }
   let totalInputTokens = 0
@@ -901,7 +1614,7 @@ function processTurn(turnId: string, events: TurnEventRecord[], handle: RootSpan
           const stepEvents = [...unit.llmEvents, ...unit.toolEvents]
           applySpanStatus(stepSpan, !eventsHaveFailure(stepEvents), firstErrorMessage(stepEvents))
           stepSpan.end(nanoToMs(String(lastNano)))
-          log("[agentarts-dsh] OTel react step closed:", {
+          logDebug("[agentarts-dsh] OTel react step closed:", {
             stepId: unit.stepId,
             startNano: unit.startNano,
             lastNano,
@@ -910,7 +1623,7 @@ function processTurn(turnId: string, events: TurnEventRecord[], handle: RootSpan
             toolEvents: unit.toolEvents.length
           })
         } catch (error) {
-          logError("[agentarts-dsh] OTel react step end failed:", { error })
+          reportObserverError("step-end", "OTel react step end failed:", { error })
         }
       }
     }
@@ -920,17 +1633,17 @@ function processTurn(turnId: string, events: TurnEventRecord[], handle: RootSpan
   } else {
     processAll()
   }
-  if (metricInstruments && otherEvent && intentSkillName) {
+  if (legacyInstruments && otherEvent && intentSkillName) {
     try {
       const skillAttrs = buildSkillMetricAttrs(otherEvent, intentSkillName)
-      metricInstruments.skillCallCount.add(1, skillAttrs)
-      metricInstruments.skillCallCountTotal.add(1, skillAttrs)
+      legacyInstruments.skillCallCount.add(1, skillAttrs)
+      legacyInstruments.skillCallCountTotal.add(1, skillAttrs)
       const turnStartNs = Number(otherEvent.time_unix_nano || 0)
       const turnEndNs = events.length > 0 ? Number(events[events.length - 1].time_unix_nano || 0) : 0
       const turnDurationS = turnEndNs > turnStartNs ? (turnEndNs - turnStartNs) / 1e9 : 0
-      metricInstruments.skillDuration.record(turnDurationS, skillAttrs)
-      if (metricInstruments.skillDurationSeconds) {
-        metricInstruments.skillDurationSeconds.record(turnDurationS, skillAttrs)
+      legacyInstruments.skillDuration.record(turnDurationS, skillAttrs)
+      if (legacyInstruments.skillDurationSeconds) {
+        legacyInstruments.skillDurationSeconds.record(turnDurationS, skillAttrs)
       }
       log("[agentarts-dsh] OTel intent skill metrics recorded:", {
         turnId,
@@ -939,7 +1652,7 @@ function processTurn(turnId: string, events: TurnEventRecord[], handle: RootSpan
         attrs: skillAttrs
       })
     } catch (error) {
-      logError("[agentarts-dsh] OTel intent skill metric recording failed:", { turnId, intentSkillName, error })
+      reportObserverError("intent-skill-metric", "OTel intent skill metric recording failed:", { turnId, intentSkillName, error })
     }
   }
   if (rootSpan) {
@@ -959,7 +1672,7 @@ function processTurn(turnId: string, events: TurnEventRecord[], handle: RootSpan
         const errMsg = String(failedResponse["error.message"] || failedResponse["error.type"]).slice(0, 500)
         rootSpan.setAttribute("gen_ai.call.status", false)
         applySpanStatus(rootSpan, false, errMsg)
-        log("[agentarts-dsh] OTel root agent span marked ERROR:", { turnId, errorMessage: errMsg })
+        logDebug("[agentarts-dsh] OTel root agent span marked ERROR:", { turnId, errorMessage: errMsg })
       } else {
         // 成功路径显式置 OK（默认 UNSET 会让平台无法判定成功）
         applySpanStatus(rootSpan, true)
@@ -967,7 +1680,7 @@ function processTurn(turnId: string, events: TurnEventRecord[], handle: RootSpan
       rootSpan.end(nanoToMs(events[events.length - 1].time_unix_nano))
       const sc = rootSpan.spanContext()
       rootSpanCtx = { traceId: sc.traceId, spanId: sc.spanId }
-      log("[agentarts-dsh] OTel root agent span ended:", turnId, {
+      logDebug("[agentarts-dsh] OTel root agent span ended:", turnId, {
         totalInputTokens,
         totalOutputTokens,
         totalTokens,
@@ -975,7 +1688,7 @@ function processTurn(turnId: string, events: TurnEventRecord[], handle: RootSpan
         totalCacheWriteTokens
       })
     } catch (error) {
-      logError("[agentarts-dsh] OTel root agent span end failed:", { turnId, error })
+      reportObserverError("root-span-end", "OTel root agent span end failed:", { turnId, error })
     }
   }
   return rootSpanCtx
@@ -1033,7 +1746,7 @@ export function rootUsageAttributes(totals: {
 function processLlmSpan(events: TurnEventRecord[]) {
   const requestEvent = events.find((e) => e["event.name"] === "llm.request")
   const responseEvent = events.find((e) => e["event.name"] === "llm.response")
-  if (!tracer && !metricInstruments) return null
+  if (!tracer && !legacyInstruments) return null
   if (!requestEvent && !responseEvent) return null
   const startTime = requestEvent
     ? nanoToMs(requestEvent.time_unix_nano)
@@ -1066,7 +1779,7 @@ function processLlmSpan(events: TurnEventRecord[]) {
         setAttr(span, "gen_ai.request.is_stream", requestEvent["gen_ai.request.is_stream"])
         if (captureContent()) {
           if (requestEvent["gen_ai.input.messages"]) {
-            setAttr(span, "gen_ai.input.messages", JSON.stringify(requestEvent["gen_ai.input.messages"]))
+            setAttr(span, "gen_ai.input.messages", contentAttribute(requestEvent["gen_ai.input.messages"]))
           }
         }
       }
@@ -1097,10 +1810,10 @@ function processLlmSpan(events: TurnEventRecord[]) {
         setAttr(span, "cost_usd", responseEvent["cost_usd"])
         if (captureContent()) {
           if (responseEvent["gen_ai.input.messages"]) {
-            setAttr(span, "gen_ai.input.messages", JSON.stringify(responseEvent["gen_ai.input.messages"]))
+            setAttr(span, "gen_ai.input.messages", contentAttribute(responseEvent["gen_ai.input.messages"]))
           }
           if (responseEvent["gen_ai.output.messages"]) {
-            setAttr(span, "gen_ai.output.messages", JSON.stringify(responseEvent["gen_ai.output.messages"]))
+            setAttr(span, "gen_ai.output.messages", contentAttribute(responseEvent["gen_ai.output.messages"]))
           }
         }
         if (responseEvent["error.type"]) {
@@ -1114,56 +1827,56 @@ function processLlmSpan(events: TurnEventRecord[]) {
         }
       }
       span.end(spanEndTime)
-      log("[agentarts-dsh] OTel LLM span created:", stepId)
+      logDebug("[agentarts-dsh] OTel LLM span created:", stepId)
     } catch (error) {
-      logError("[agentarts-dsh] OTel LLM span creation failed:", { stepId, error })
+      reportObserverError("llm-span", "OTel LLM span creation failed:", { stepId, error })
     }
   }
-  if (metricInstruments && responseEvent) {
+  if (legacyInstruments && responseEvent) {
     try {
       const attrs = buildLLMMetricAttrs(responseEvent)
       const inputTokens = responseEvent["gen_ai.usage.input_tokens"]
       const outputTokens = responseEvent["gen_ai.usage.output_tokens"]
       if (typeof inputTokens === "number") {
-        metricInstruments.inputTokens.add(inputTokens, attrs)
+        legacyInstruments.inputTokens.add(inputTokens, attrs)
       }
       if (typeof outputTokens === "number") {
-        metricInstruments.outputTokens.add(outputTokens, attrs)
+        legacyInstruments.outputTokens.add(outputTokens, attrs)
       }
-      metricInstruments.totalRequests.add(1, attrs)
+      legacyInstruments.totalRequests.add(1, attrs)
       const llmDurationS = (endTime - startTime) / 1e3
       if (llmDurationS > 0) {
-        metricInstruments.llmDuration.record(llmDurationS, attrs)
-        if (metricInstruments.llmDurationSeconds) {
-          metricInstruments.llmDurationSeconds.record(llmDurationS, attrs)
+        legacyInstruments.llmDuration.record(llmDurationS, attrs)
+        if (legacyInstruments.llmDurationSeconds) {
+          legacyInstruments.llmDurationSeconds.record(llmDurationS, attrs)
         }
       }
       const ttft = responseEvent["gen_ai.response.ttft"]
       if (typeof ttft === "number" && ttft > 0) {
-        metricInstruments.ttft.record(ttft, buildTTOMetricAttrs(responseEvent))
-        if (metricInstruments.ttftSeconds) {
-          metricInstruments.ttftSeconds.record(ttft, buildTTOMetricAttrs(responseEvent))
+        legacyInstruments.ttft.record(ttft, buildTTOMetricAttrs(responseEvent))
+        if (legacyInstruments.ttftSeconds) {
+          legacyInstruments.ttftSeconds.record(ttft, buildTTOMetricAttrs(responseEvent))
         }
       }
       const tbt = responseEvent["gen_ai.response.tbt"]
       if (typeof tbt === "number" && tbt > 0) {
-        metricInstruments.tbt.record(tbt, buildTTOMetricAttrs(responseEvent))
+        legacyInstruments.tbt.record(tbt, buildTTOMetricAttrs(responseEvent))
       }
       log("[agentarts-dsh] OTel LLM metrics recorded:", { stepId, inputTokens, outputTokens, model, llmDurationS, ttft, tbt })
     } catch (error) {
-      logError("[agentarts-dsh] OTel LLM metric recording failed:", { stepId, error })
+      reportObserverError("llm-metric", "OTel LLM metric recording failed:", { stepId, error })
     }
   }
-  if (metricInstruments && requestEvent) {
+  if (legacyInstruments && requestEvent) {
     try {
       const sessionId = String(requestEvent["gen_ai.session.id"] || requestEvent["gen_ai.conversation.id"] || "")
       if (sessionId) {
         const countAttrs = buildSessionCountAttrs(requestEvent)
-        metricInstruments.sessionCountGauge.record(1, countAttrs)
+        legacyInstruments.sessionCountGauge.record(1, countAttrs)
         log("[agentarts-dsh] OTel session count gauge recorded:", { sessionId, attrs: countAttrs })
       }
     } catch (error) {
-      logError("[agentarts-dsh] OTel session count failed:", { stepId, error })
+      reportObserverError("session-count", "OTel session count failed:", { stepId, error })
     }
   }
   if (responseEvent) {
@@ -1175,7 +1888,7 @@ function processLlmSpan(events: TurnEventRecord[]) {
 function processToolSpan(events: TurnEventRecord[], skipSkillMetrics = false) {
   const callEvent = events.find((e) => e["event.name"] === "tool.call")
   const resultEvent = events.find((e) => e["event.name"] === "tool.result")
-  if (!tracer && !metricInstruments) return
+  if (!tracer && !legacyInstruments) return
   if (!callEvent && !resultEvent) return
   const startTime = callEvent ? nanoToMs(callEvent.time_unix_nano) : resultEvent ? nanoToMs(resultEvent.time_unix_nano) : Date.now()
   const endTime = resultEvent ? nanoToMs(resultEvent.time_unix_nano) : startTime
@@ -1202,14 +1915,14 @@ function processToolSpan(events: TurnEventRecord[], skipSkillMetrics = false) {
         setAttr(span, "gen_ai.tool.name", callEvent["gen_ai.tool.name"])
         setAttr(span, "gen_ai.tool.call.id", callEvent["gen_ai.tool.call.id"])
         if (captureContent()) {
-          setAttr(span, "gen_ai.tool.call.arguments", callEvent["gen_ai.tool.call.arguments"])
+          setAttr(span, "gen_ai.tool.call.arguments", contentAttribute(callEvent["gen_ai.tool.call.arguments"]))
         }
       }
       if (resultEvent) {
         setAttr(span, "gen_ai.tool.name", resultEvent["gen_ai.tool.name"])
         setAttr(span, "gen_ai.tool.call.id", resultEvent["gen_ai.tool.call.id"])
         if (captureContent()) {
-          setAttr(span, "gen_ai.tool.call.result", resultEvent["gen_ai.tool.call.result"])
+          setAttr(span, "gen_ai.tool.call.result", contentAttribute(resultEvent["gen_ai.tool.call.result"]))
         }
       }
       const toolCallStatus = resultEvent
@@ -1228,32 +1941,32 @@ function processToolSpan(events: TurnEventRecord[], skipSkillMetrics = false) {
       }
 
       span.end(endTime)
-      log("[agentarts-dsh] OTel tool span created:", toolName, callId)
+      logDebug("[agentarts-dsh] OTel tool span created:", toolName, callId)
     } catch (error) {
-      logError("[agentarts-dsh] OTel tool span creation failed:", { toolName, callId, error })
+      reportObserverError("tool-span", "OTel tool span creation failed:", { toolName, callId, error })
     }
   }
-  if (metricInstruments && callEvent) {
+  if (legacyInstruments && callEvent) {
     try {
       const metricEvent = resultEvent || callEvent
       const attrs = buildToolMetricAttrs(metricEvent)
-      metricInstruments.toolCallTotal.add(1, attrs)
+      legacyInstruments.toolCallTotal.add(1, attrs)
       const durationMs = resultEvent?.["gen_ai.tool.call.duration"]
       if (typeof durationMs === "number" && durationMs > 0) {
-        metricInstruments.toolCallDuration.record(durationMs / 1e3, attrs)
-        if (metricInstruments.toolCallDurationSeconds) {
-          metricInstruments.toolCallDurationSeconds.record(durationMs / 1e3, attrs)
+        legacyInstruments.toolCallDuration.record(durationMs / 1e3, attrs)
+        if (legacyInstruments.toolCallDurationSeconds) {
+          legacyInstruments.toolCallDurationSeconds.record(durationMs / 1e3, attrs)
         }
       }
       const argsStr = callEvent["gen_ai.tool.call.arguments"]
       if (argsStr) {
         const estimatedInput = Math.ceil(String(argsStr).length / 4)
-        metricInstruments.toolCallInputTokens.add(estimatedInput, attrs)
+        legacyInstruments.toolCallInputTokens.add(estimatedInput, attrs)
       }
       const resultStr = resultEvent?.["gen_ai.tool.call.result"]
       if (resultStr) {
         const estimatedOutput = Math.ceil(String(resultStr).length / 4)
-        metricInstruments.toolCallOutputTokens.add(estimatedOutput, attrs)
+        legacyInstruments.toolCallOutputTokens.add(estimatedOutput, attrs)
       }
       log("[agentarts-dsh] OTel tool metrics recorded:", toolName)
       if (skipSkillMetrics) {
@@ -1271,20 +1984,20 @@ function processToolSpan(events: TurnEventRecord[], skipSkillMetrics = false) {
             fullAttrs: skillAttrs
           })
           try {
-            metricInstruments.skillCallCount.add(1, skillAttrs)
+            legacyInstruments.skillCallCount.add(1, skillAttrs)
             log("[agentarts-dsh] OTel skillCallCount.add(1) succeeded for:", skillName2)
           } catch (error) {
             logError("[agentarts-dsh] OTel skillCallCount.add(1) failed:", { skillName: skillName2, error })
           }
           try {
-            metricInstruments.skillCallCountTotal.add(1, skillAttrs)
+            legacyInstruments.skillCallCountTotal.add(1, skillAttrs)
             log("[agentarts-dsh] OTel skillCallCountTotal.add(1) succeeded for:", skillName2)
           } catch (error) {
             logError("[agentarts-dsh] OTel skillCallCountTotal.add(1) failed:", { skillName: skillName2, error })
           }
           if (skillAttrs["gen_ai.call.status"] === false) {
             try {
-              metricInstruments.skillErrorCount.add(1, skillAttrs)
+              legacyInstruments.skillErrorCount.add(1, skillAttrs)
               log("[agentarts-dsh] OTel skillErrorCount.add(1) succeeded for failed skill:", skillName2)
             } catch (error) {
               logError("[agentarts-dsh] OTel skillErrorCount.add(1) failed:", { skillName: skillName2, error })
@@ -1293,9 +2006,9 @@ function processToolSpan(events: TurnEventRecord[], skipSkillMetrics = false) {
           if (typeof durationMs === "number" && durationMs > 0) {
             const durationSeconds = durationMs / 1e3
             try {
-              metricInstruments.skillDuration.record(durationSeconds, skillAttrs)
-              if (metricInstruments.skillDurationSeconds) {
-                metricInstruments.skillDurationSeconds.record(durationSeconds, skillAttrs)
+              legacyInstruments.skillDuration.record(durationSeconds, skillAttrs)
+              if (legacyInstruments.skillDurationSeconds) {
+                legacyInstruments.skillDurationSeconds.record(durationSeconds, skillAttrs)
               }
               log("[agentarts-dsh] OTel skillDuration.record() succeeded:", {
                 skillName: skillName2,
@@ -1323,7 +2036,7 @@ function processToolSpan(events: TurnEventRecord[], skipSkillMetrics = false) {
         }
       }
     } catch (error) {
-      logError("[agentarts-dsh] OTel tool metric recording failed:", { toolName, callId, error })
+      reportObserverError("tool-metric", "OTel tool metric recording failed:", { toolName, callId, error })
     }
   }
 }
@@ -1338,6 +2051,8 @@ export function buildCommonSpanAttrs(event: TurnEventRecord) {
   attrs["probe_version"] = PROBE_VERSION
   if (event["gen_ai.resource.id"]) attrs["gen_ai.resource.id"] = event["gen_ai.resource.id"]
   if (event["gen_ai.resource.type"]) attrs["gen_ai.resource.type"] = event["gen_ai.resource.type"]
+  // 智能体项目 ID：指标的公共 Label agentarts_project_id 与之同源
+  if (event["gen_ai.project.id"]) attrs["gen_ai.project.id"] = event["gen_ai.project.id"]
   if (event["gen_ai.call.status"]) attrs["gen_ai.call.status"] = event["gen_ai.call.status"]
   if (event["gen_ai.agent.type"]) attrs["gen_ai.agent.type"] = event["gen_ai.agent.type"]
   if (event["gen_ai.agent.name"]) attrs["gen_ai.agent.name"] = event["gen_ai.agent.name"]
@@ -1441,8 +2156,26 @@ function sortByTime(events: TurnEventRecord[]) {
   return [...events].sort((a, b) => Number(a.time_unix_nano || 0) - Number(b.time_unix_nano || 0))
 }
 
-function toJsonAttr(value: unknown) {
-  return typeof value === "string" ? value : JSON.stringify(value)
+let contentCharsLimit = DEFAULT_MAX_CONTENT_CHARS
+
+/** 设置每个内容属性的字符预算（features.maxContentChars；0 表示不限制）。支持热更新 */
+export function setContentCharsLimit(maxChars: number) {
+  contentCharsLimit = Number.isFinite(maxChars) && maxChars >= 0 ? Math.floor(maxChars) : DEFAULT_MAX_CONTENT_CHARS
+}
+
+export function maxContentChars() {
+  return contentCharsLimit
+}
+
+/**
+ * 内容属性（输入 / 输出消息、工具参数与结果）写入 span 之前按字符预算截断，返回可直接作为属性值的字符串。
+ * 截断与省略的个数计入健康快照（content.truncated / content.omitted）。
+ */
+function contentAttribute(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined
+  const limited = limitContent(value, contentCharsLimit)
+  if (limited.truncated > 0 || limited.omitted > 0) recordContentLimited(limited.truncated, limited.omitted)
+  return typeof limited.value === "string" ? limited.value : JSON.stringify(limited.value)
 }
 
 function messagesWithRole(event: TurnEventRecord | undefined, key: string, role: string) {
@@ -1583,44 +2316,151 @@ function toGrpcUrl(endpoint: string | undefined) {
   return `http://${ep}`
 }
 
-async function shutdownOtel() {
-  const promises: Promise<void>[] = []
-  if (tracerProvider) {
-    log("[agentarts-dsh] OTel shutting down APM (Traces)...")
-    promises.push(
-      tracerProvider
-        .shutdown()
-        .then(() => {
-          tracerProvider = null
-          tracer = null
-          log("[agentarts-dsh] OTel APM shutdown complete")
-        })
-        .catch((error: unknown) => {
-          logError("[agentarts-dsh] OTel APM shutdown failed:", error)
-          tracerProvider = null
-          tracer = null
-        })
+/**
+ * 退出时的 shutdown 超时。
+ *
+ * MeterProvider.shutdown 自带最后一次采集 + 导出，这里不再额外 forceFlush（会导出两次）；
+ * 超时取值盖过单次导出超时（30s）加一次退避，网络不可达时不会无限拖住 DSH 退出。
+ */
+export const SHUTDOWN_TIMEOUT_MS = 35_000
+
+/**
+ * BasicTracerProvider.shutdown() 不接受超时参数，这里用竞速实现有界等待：
+ * 超时后不再阻塞退出，后台导出若随后完成也不会有副作用。
+ */
+function shutdownWithTimeout(shutdown: () => Promise<void>, timeoutMillis: number, label: string) {
+  let timer: NodeJS.Timeout | undefined
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} shutdown timed out after ${timeoutMillis}ms`)), timeoutMillis)
+  })
+  return Promise.race([shutdown(), timeout]).finally(() => {
+    if (timer) clearTimeout(timer)
+  })
+}
+
+/**
+ * 关闭上报管线：在关闭预算内完成最终导出，结束时输出健康摘要并把最终快照写入 health.json。
+ *
+ * - token：initOtel 返回的归属令牌。传入时只有仍持有令牌的调用才会执行关闭——
+ *   被替换的旧插件实例不能关闭新实例刚建好的管线；不传则无条件关闭（测试与重新初始化用）。
+ * - 预算：普通卸载为 SHUTDOWN_TIMEOUT_MS；宿主进程关闭（SIGINT / SIGTERM）时 DSH 只给插件树
+ *   5 秒，改用 HOST_SHUTDOWN_FLUSH_MS。每一步只使用剩余预算，超时的步骤明确记录可能丢失的数据。
+ * - 顺序：指标通道与调用链通道并行；调用链先 flush 导出队列、再补报内存缓冲、最后才关闭 provider
+ *   （关闭 provider 会关闭 exporter 的 gRPC 通道，之后缓冲里的 span 就发不出去了）。
+ * - 先清空模块级引用再异步关闭：关闭过程中的回调不会再碰模块状态，因此紧接着的重新初始化是安全的；
+ *   重复调用是空操作。
+ */
+async function shutdownOtel(token?: symbol) {
+  if (token !== undefined && token !== pipelineToken) {
+    log("[agentarts-dsh] OTel pipeline is owned by a newer plugin instance; skipping shutdown")
+    return
+  }
+  pipelineToken = null
+  const startedAt = Date.now()
+  const budgetMs = resolveShutdownBudgetMs()
+  const deadline = startedAt + budgetMs
+  const remaining = () => Math.max(0, deadline - Date.now())
+  const provider = tracerProvider
+  const meter = meterProvider
+  // 关闭过程是异步的：await 之后只能使用这里捕获的引用。重新初始化或新实例接管时，
+  // 模块级变量可能已经指向新管线，旧管线的收尾不能再去读写它们（否则会清掉新管线的 producer，
+  // 使新管线的指标失败重发失效）。
+  const producer = metricProducer
+  const metrics = callMetrics
+  const resend = traceResend
+  tracerProvider = null
+  tracer = null
+  meterProvider = null
+  legacyInstruments = null
+  callMetrics = null
+  metricProducer = null
+  batchSpanProcessor = null
+  traceResend = null
+  activeSessionsSupplier = null
+  if (hostShutdown) {
+    log(
+      `[agentarts-dsh] host shutdown in progress: final flush budget ${budgetMs}ms (DSH force-exits the process about ${DSH_HOST_SHUTDOWN_TIMEOUT_MS / 1000}s after the shutdown signal)`
     )
   }
-  if (meterProvider) {
+  const promises: Promise<void>[] = []
+  if (meter) {
     log("[agentarts-dsh] OTel shutting down AOM (Metrics)...")
     promises.push(
-      meterProvider
-        .shutdown()
+      shutdownWithTimeout(() => meter.shutdown({ timeoutMillis: budgetMs }), budgetMs, "AOM (Metrics)")
         .then(() => {
-          meterProvider = null
-          metricInstruments = null
           log("[agentarts-dsh] OTel AOM shutdown complete")
         })
         .catch((error: unknown) => {
           logError("[agentarts-dsh] OTel AOM shutdown failed:", error)
-          meterProvider = null
-          metricInstruments = null
         })
     )
   }
+  if (provider) {
+    log("[agentarts-dsh] OTel shutting down APM (Traces)...")
+    promises.push(
+      (async () => {
+        // 1) 先把导出队列里的 span 发出去（不关闭 exporter）
+        if (remaining() > 0) {
+          await shutdownWithTimeout(() => provider.forceFlush(), remaining(), "APM (Traces) final flush")
+        } else {
+          logError("[agentarts-dsh] OTel APM final flush skipped: shutdown budget already exhausted")
+        }
+        // 2) 再补报内存缓冲里的 span：必须在 exporter 关闭之前
+        if (resend && resend.stats.spans > 0 && remaining() > 0) {
+          const left = await resend.flush(remaining())
+          if (left > 0) logError(`[agentarts-dsh] OTel APM resend buffer still holds ${left} span(s) after the final flush`)
+        }
+        // 3) 最后关闭 provider（会关闭 exporter 的 gRPC 通道）
+        if (remaining() > 0) {
+          await shutdownWithTimeout(() => provider.shutdown(), remaining(), "APM (Traces) shutdown")
+        } else {
+          logError("[agentarts-dsh] OTel APM shutdown skipped: shutdown budget already exhausted")
+        }
+        log("[agentarts-dsh] OTel APM shutdown complete")
+      })().catch((error: unknown) => {
+        logError("[agentarts-dsh] OTel APM shutdown failed:", error)
+      })
+    )
+  }
   await Promise.allSettled(promises)
-  log("[agentarts-dsh] OTel shutdown complete")
+  // 调用链：关闭后仍未能发出的缓冲 span 明确记为丢失
+  const lostSpans = resend?.close("shutdown before a successful re-send") ?? 0
+  if (lostSpans > 0) {
+    logError(
+      `[agentarts-dsh] ${lostSpans} span(s) failed to export and could not be re-sent before shutdown; their data is lost`
+    )
+  }
+  // 关闭时仍未能重发的指标窗口只能丢弃：明确写出丢弃量，不静默
+  const dropped = producer?.discardPending("shutdown before a successful re-export") ?? 0
+  if (dropped > 0) {
+    logError(`[agentarts-dsh] ${dropped} metric window(s) failed to export and could not be re-sent before shutdown; their data is lost`)
+  }
+  // 期间已有新管线接管：健康快照与 health.json 属于新管线，不再用旧管线的计数覆盖
+  if (pipelineToken !== null) return
+  syncMetricGauges(metrics, producer)
+  log(`[agentarts-dsh] OTel shutdown complete in ${Date.now() - startedAt}ms;`, healthSummaryLine())
+  scheduleHealthWrite(true)
+}
+
+/**
+ * 记录一次调用的指标事件（由 coordinator 在 LLM / 工具 / 步骤 / turn 结束时即时调用）。
+ *
+ * 即时产出而不是等 turn 结束后批量算：一个长 turn 内的多次 LLM / 工具调用
+ * 否则会全部堆到 turn 结束的那个周期。AOM 未开启时为空操作；
+ * 任何异常只记日志（限频），不影响 trace 上报。
+ */
+function recordCallMetric(event: CallMetricEvent) {
+  if (!callMetrics) return
+  try {
+    callMetrics.record(event)
+  } catch (error) {
+    reportObserverError("metric-record", "metric recording failed:", error)
+  }
+}
+
+/** 注入「当前有 turn 进行中的会话数」来源（状态类指标 agent_active_sessions） */
+function setActiveSessionsSupplier(supplier: (() => number) | null) {
+  activeSessionsSupplier = supplier
 }
 
 export {
@@ -1630,6 +2470,9 @@ export {
   shutdownOtel,
   setAgentName,
   setCaptureContentEnabled,
+  recordCallMetric,
+  setActiveSessionsSupplier,
   exportWithRetry,
-  toGrpcUrl
+  toGrpcUrl,
+  shutdownWithTimeout
 }

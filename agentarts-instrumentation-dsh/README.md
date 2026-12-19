@@ -1,6 +1,6 @@
 # agentarts-instrumentation-dsh
 
-DSH（DeepSeek Harness）可观测插件：采集 DSH 运行时的 **trace**（会话/turn/step、LLM 调用、工具调用、子 agent 串联），经 OTLP gRPC 上报华为云 **AgentArts** 平台的 **APM**。
+DSH（DeepSeek Harness）可观测插件：采集 DSH 运行时的 **trace**（会话/turn/step、LLM 调用、工具调用、子 agent 串联）与 **metric**（调用量、错误、耗时、TTFT、Token 等周期增量指标），经 OTLP gRPC 上报华为云 **AgentArts** 平台的 **APM** 与 **AOM**。
 
 > 面向最终用户的完整接入流程（获取参数 → 安装 → 配置 → 重启 → 验证 → 常见问题）见
 > [docs/接入指导.md](docs/接入指导.md)；其中「AI 辅助接入」章节内嵌了按操作系统区分的
@@ -12,16 +12,21 @@ DSH（DeepSeek Harness）可观测插件：采集 DSH 运行时的 **trace**（�
 ├── src/                        # TypeScript 源码（运行时代码全部内联打包，依赖仅 devDependencies）
 │   ├── plugin.ts               # 插件入口：服务类默认导出，订阅 session 事件 + 拦截 llm/stream
 │   ├── coordinator.ts          # 事件协调器：session/turn/step/LLM/tool 生命周期 → AgentArts EventRecord
-│   ├── otel-reporter.ts        # OTel 层：APM trace span 层级构建与上报
+│   ├── otel-reporter.ts        # OTel 层：APM trace span 层级构建与上报、导出重试与分批、失败批次缓冲补报、健康计数
+│   ├── metrics/                # 指标聚合：周期增量累加器、error_type 映射、自定义 MetricProducer、状态指标采样
+│   ├── health.ts               # 探针自监控：通道计数与健康快照（health.json / 日志摘要）
+│   ├── export-resend.ts        # 调用链导出失败的内存缓冲：有界队列、退避补报、关闭时尽力清空
 │   ├── mapping.ts              # DSH 消息结构 → AgentArts gen_ai 规范字段映射
 │   ├── config.ts               # 运行配置加载（~/.dsh/plugins/<插件包名>/config.json，支持 JSONC）
-│   ├── logger.ts               # 按日切分的文件日志（<outputDir>/logs/plugin-YYYY-MM-DD.log）
+│   ├── logger.ts               # 按日切分的文件日志（<outputDir>/logs/plugin-YYYY-MM-DD.log），凭据脱敏与告警限频
 │   ├── probe-version.generated.ts  # 探针版本号（build.mjs 从 package.json 注入，勿手改）
-│   └── test/mapping.test.ts    # 映射层单元测试（node --test）
+│   └── test/                   # 单元测试（node --test；含 DFX 相关的脱敏、限频、失败窗口保留、缓冲补报、投影回退用例）
 ├── configure/                  # 配置脚本（只写 config.json，不安装插件）
 │   ├── dsh-agentarts-plugin.ps1   # Windows
 │   └── dsh-agentarts-plugin.sh     # Linux / macOS / WSL
 ├── scripts/pack.mjs            # npm pack 后归一化 tgz 文件名
+├── scripts/e2e-smoke.mjs       # 端到端冒烟：本地 OTLP gRPC 接收端 + 隔离子进程（npm run e2e）
+├── scripts/e2e-harness.mjs     # 冒烟子进程：加载 dist/plugin.mjs，用仿 DSH 上下文模拟一轮对话
 ├── build.mjs                   # 版本注入 + esbuild 打包
 ├── cordis.patch.yml            # DSH bundle 补丁：插入插件行
 ├── locale/{en,zh}.json         # 插件管理器显示元数据（meta.title / meta.description）
@@ -42,13 +47,28 @@ DSH 运行时 ── session/created|event|disposed、llm/stream ──▶ coord
                                                     APM（trace，OTLP gRPC）
                                                     span：invoke_agent
                                                           └─ react step
-                                                               ├─ chat <model>
-                                                               └─ execute_tool <tool>
+                                                                ├─ chat <model>
+                                                                └─ execute_tool <tool>
+                                                               │  调用结束时即时累计指标事件
+                                                               ▼
+                                                     AOM（metric，OTLP gRPC）
+                                                     周期增量 Gauge：genai_call_count、genai_call_errors_count、
+                                                       genai_call_duration_seconds_*、genai_time_to_first_token_seconds_*、
+                                                       genai_token_usage_count、agent_*
 ```
 
 - **trace 结构**：每个 turn 一个 `invoke_agent` root span，其下按 step 组织 `react step`，包含 `chat <model>`（LLM 调用）与 `execute_tool <tool>`（工具调用）；`features.linkSubagentTrace` 开启时，子 agent 的 root span 以父 trace 为 parent。
 
-- **指标能力**：token 用量、耗时、TTFT/TBT、工具与技能统计等指标实现保留在代码中，**默认关闭**，不在本文档展开。
+- **指标**：LLM / 工具 / 步骤 / turn 每次结束都即时累计，每个上报周期（默认 60 秒）以**周期增量 Gauge** 导出
+  `genai_call_count`、`genai_call_errors_count`（`error_type`）、`genai_call_duration_seconds_{sum,bucket}`、
+  `genai_time_to_first_token_seconds_{sum,bucket}`、`genai_token_usage_count`（`usage_type`），以及状态类指标
+  `agent_active_sessions`、`agent_instances`、`agent_cpu_utilization_ratio`、`agent_memory_utilization_ratio`。
+  探针自身的导出次数与导出失败次数也作为周期增量指标上报（`agentarts_probe_export_count`、
+  `agentarts_probe_export_failure_count`，按 `channel` 区分），用于对导出失败告警。
+  公共 Label 为 Span 属性的去点号投影（`resource_id`、`resource_type`、`user_id`、`conversation_id`、
+  `agentarts_project_id`、`probe_version`），并用 `span_kind` 区分 `AGENT` / `LLM` / `TOOL` / `STEP`。
+  空闲周期对基础 Label 集合补 0，`conversation_id` / `user_id` 有基数上限。指标随 AOM 通道上报，
+  完整口径、`error_type` 映射与配置见 [docs/指标上报说明.md](docs/指标上报说明.md)。
 
 #### 子 agent trace 串联的边界
 
@@ -70,20 +90,47 @@ DSH 运行时 ── session/created|event|disposed、llm/stream ──▶ coord
 运行时读取 `~/.dsh/plugins/agentarts-instrumentation-dsh/config.json`（支持 `//` 注释），字段说明见 [config.example.json](config.example.json)。要点：
 
 - `enabled`：总开关（false 时不采集）。
-- `otel.*`：APM 端点、认证信息与 AgentArts 控制台参数；`agentarts_agentops_otel_agent_apm_enable` 控制 trace 上报。
+- `otel.*`：APM / AOM 端点、认证信息与 AgentArts 控制台参数；`agentarts_agentops_otel_agent_apm_enable` 控制 trace 上报，
+  `agentarts_agentops_otel_agent_aom_enable` 控制指标上报（AOM 还需要接入码、Prometheus 实例 ID 与 `agentarts_project_id`）。
+- `metrics.*`：指标上报周期、`conversation_id` / `user_id` 基数上限、状态类指标开关与 CPU / 内存口径、
+  旧指标过渡期双发开关（`legacyMetrics`，默认关闭）。修改后需重启 DSH。
+- **升级注意**：已开启 AOM（指标）的用户升级后需补配 `agentarts_project_id`（现为必填），旧的累计型指标默认不再上报；
+  详见 [docs/接入指导.md](docs/接入指导.md) 的「从旧版本升级」。
 - `features.captureMessageContent`：是否采集消息内容（关闭后不上报 `gen_ai.input/output.messages`、工具参数/结果文本等）。配置脚本可直接切换：`-NoMessageContent` / `--no-message-content`（关闭）、`-CaptureMessageContent $true` / `--capture-message-content true`（开启）。关闭时 `skill` 工具仍会上报**仅含技能名**的参数，用于技能维度识别。
 - `features.debug`：开启后写 DEBUG 明细日志。
 - `features.logRetentionDays`：按天保留 `data/logs` 日志，超期自动删除（默认 14，`0` 关闭清理）。
+- `features.maxContentChars`：每个内容属性（输入 / 输出消息、工具参数与结果）的字符预算，默认 200000，`0` 不限制，热生效。超出时优先保留最新的内容，较早的内容被截断（末尾带标记）或省略，避免超大上下文或工具结果让单个 span 超过服务端接收上限；截断与省略的次数见 `health.json` 的 `content` 字段。
 
 **启动校验**：插件加载时对 config.json 做字段校验，问题以 `[agentarts-dsh] config warning [字段]: ...` 形式输出到 DSH 主日志与文件日志：未知键给出最近键拼写建议（如 `agent_nam` → `agent_name`）、APM 开启但必填项缺失、已废弃的 `resource_version`（资源版本统一取 DSH 版本，配置里写了会被忽略）、`features` 字段类型错误等。均为告警级，不阻止运行。
 
-**热重载**：运行期修改 config.json 后（300ms 防抖），`features.*`（debug / captureMessageContent / linkSubagentTrace / logRetentionDays）与 `agent_name` 即时生效，无需重启；`otel`、`enabled`、`outputDir`、`user.id` 的变更只提示「需重启 DSH 生效」（OTel 管线与 userId 在构造期绑定）。解析失败时保持当前配置并告警。
+**热重载**：运行期修改 config.json 后（300ms 防抖），`features.*`（debug / captureMessageContent / linkSubagentTrace / logRetentionDays）与 `agent_name` 即时生效，无需重启；`otel`、`metrics`、`enabled`、`outputDir`、`user.id` 的变更只提示「需重启 DSH 生效」（OTel 管线、指标设置与 userId 在构造期绑定）。解析失败时保持当前配置并告警。
+
+**故障隔离**：探针的任何异常都不会影响 DSH 会话——事件处理、span 构建、指标记录各自捕获异常；初始化失败时插件保持惰性并在 DSH 主日志给出原因；同一进程内若出现第二个探针实例，新实例会先让旧实例停止上报，避免双倍数据。关闭 DSH 时宿主只给插件 5 秒时间卸载，探针据此把最终导出的预算限制在 3 秒内，不会拖住退出。
+
+**自监控**：运行期间把健康快照写到 `<outputDir>/health.json`（每次导出后更新），内容包括两条通道各自「入队 / 已导出 / 导出成功与失败次数 / 重试次数 / 丢弃数 / 队列深度 / 最近一次成功与失败时间及原因」，以及探针自身的异常计数和指标基数折叠次数；字段说明见 [docs/接入指导.md](docs/接入指导.md) 的「健康自检」。导出失败不会立即丢失：指标导出失败的数据块保留原始时间范围，在下一次导出前逐块单独补发（分块部分成功时只补发未成功的块），连续失败的导出累积超过 50 个单元才丢弃；调用链重试耗尽的批次进入内存缓冲（默认最多 4096 条 / 32 MiB，缓存 30 分钟），网络恢复后按先进先出补报。两者都只有 `dropped` 增长才表示有数据丢失。
+
+探针的 DFX（可靠性、可观测性、安全、性能、兼容性、可测试性、可维护性、可运维性）逐项评估与证据见 [docs/probe-dfx-checklist.md](docs/probe-dfx-checklist.md)。
 
 配置由安装脚本从命令行参数生成/合并（保留无关字段，写入前备份）；也可手工维护。
 
 **凭据处理**：脚本写入 `config.json` 后会自动收紧文件权限（Windows 下移除继承，仅保留当前用户、SYSTEM、Administrators；Linux/macOS 下 `chmod 600`），历史备份同样处理，并只保留最近 5 份备份——备份同样含明文凭据。凭据也可以通过环境变量 `DSH_AGENTARTS_APM_TOKEN` 提供，避免出现在命令行（会被 shell 历史与进程列表记录）。
 
 安全审查的范围、已修复问题与残余风险见 [SECURITY-NOTES.md](SECURITY-NOTES.md)。
+
+## 开发与验证
+
+```sh
+npm install        # 安装开发依赖（运行时依赖全部内联进 dist/plugin.mjs）
+npm run build      # tsc + esbuild：编译测试并重新生成 dist/plugin.mjs（入库的分发产物，改了 src 必须重新构建）
+npm test           # 单元测试（node --test）
+npm run e2e        # 端到端冒烟：本地 OTLP gRPC 接收端 + 隔离 HOME 的子进程，验证真实产物的双通道导出
+```
+
+`npm run e2e` 不需要任何凭据，也不访问真实网络：它启动一个本地 OTLP gRPC 接收端，在临时目录作为 HOME 的
+全新子进程里加载 `dist/plugin.mjs`，用环境变量把 APM / AOM 两路指向本地接收端，模拟一轮对话
+（LLM 流式调用 + 工具调用）后卸载插件，然后断言调用链层级（`invoke_agent → react step → chat / execute_tool`）、
+span 属性、指标名与取值、鉴权 metadata、`health.json` 的计数，以及日志里没有凭据。它验证的是「数据按 OTLP
+协议发出且结构正确」；对真实 AgentArts 平台的入库仍按接入指导手工验证一次。
 
 ## 隐私与数据外发（重要）
 
@@ -98,8 +145,10 @@ DSH 运行时 ── session/created|event|disposed、llm/stream ──▶ coord
 | 工具调用 | `gen_ai.tool.call.arguments`、`gen_ai.tool.call.result` | 工具参数与返回结果原文 |
 | 设备标识 | `user.id` | 未配置时取主机名 |
 | 会话标识 | `gen_ai.session.id` | 会话 ID |
+| 指标 Label | `user_id`、`conversation_id` | 指标（AOM）同样携带用户标识与会话 ID；高基数，设有基数上限 |
 
 此外还会上报 span 结构、耗时、token 用量、模型名等运行指标——这些不含内容文本。
+关闭内容采集**不影响**指标：调用量、错误分类、耗时、TTFT、Token 用量与会话 ID、用户标识仍会作为指标上报。
 
 **如果会话中可能出现敏感信息**（源码、内部文档、临时粘贴的凭据），请在
 `config.json` 中关闭内容采集：

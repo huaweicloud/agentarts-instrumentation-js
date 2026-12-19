@@ -26,14 +26,21 @@
     // 串联子 agent trace 到父 trace（默认开启；false 时子 agent trace 独立上报）
     "linkSubagentTrace": true,
     // 日志保留天数：自动删除更早的 plugin-YYYY-MM-DD.log（0 关闭清理）
-    "logRetentionDays": 14
+    "logRetentionDays": 14,
+    // 每个内容属性（输入 / 输出消息、工具参数与结果）的字符预算：超出时优先保留最新的内容，
+    // 较早的内容被截断（末尾带标记）或省略，避免超大上下文 / 工具结果让单个 span 超过服务端接收上限。
+    // 0 表示不限制。热生效。
+    "maxContentChars": 200000
   },
-  // OpenTelemetry 上报配置（APM 调用链；默认不配置则不上报）
+  // OpenTelemetry 上报配置（APM 调用链 / AOM 指标；默认不配置则不上报）
   "otel": {
     // APM（trace）总开关
     "agentarts_agentops_otel_agent_apm_enable": true,
     // ── AgentArts 控制台参数 ──
-    "agent_resource_id": "", // Agent 资源 ID（gen_ai.resource.id）
+    "agent_resource_id": "", // Agent 资源 ID（gen_ai.resource.id；指标公共 Label resource_id）
+    // 智能体项目 ID：开启 AOM 时必填。用作 AOM 的 projectid 头，写入 span 的
+    // gen_ai.project.id，并作为指标公共 Label agentarts_project_id
+    "agentarts_project_id": "",
     // 资源版本不在此配置：统一取运行中的 DSH 版本。
     // ── APM（trace）OTLP gRPC ──
     "agentarts_agentops_apm_token": "", // APM 认证 token（gRPC metadata: authentication）
@@ -41,6 +48,28 @@
     //   https://apm-access.<region>.myhuaweicloud.com   （生产域名，TLS/443）
     //   apm-access.<region>.myhuaweicloud.com:443       （域名:端口）
     //   10.x.x.x:4317                                   （内网明文 gRPC）
-    "agentarts_agentops_apm_exporter_endpoint": ""
+    "agentarts_agentops_apm_exporter_endpoint": "",
+    // ── AOM（指标）总开关：开启需同时配置以下四项，缺一则指标通道不启用 ──
+    "agentarts_agentops_otel_agent_aom_enable": false,
+    "agentarts_agentops_aom_access_code": "", // AOM 接入码
+    // 形如 https://aom-access.<region>.myhuaweicloud.com:443
+    "agentarts_agentops_aom_exporter_endpoint": "",
+    "agentarts_agentops_aom_prometheus_id": "" // AOM Prometheus 实例 ID
+  },
+  // 指标上报设置（仅 AOM 开启时生效；修改后需重启 DSH）
+  "metrics": {
+    // 上报周期（秒）：每个周期只统计本周期新增量（周期增量 Gauge），规范建议 30 或 60
+    "exportIntervalSeconds": 60,
+    // 高基数 Label 的基数上限：容量满后新出现的会话 / 用户归并为 other；0 表示不限制
+    "maxConversationCardinality": 100,
+    "maxUserCardinality": 100,
+    // 单个上报周期内的序列总数上限：超过后新出现的序列折叠到 other（会话与用户均为 other）；0 表示不限制
+    "maxSeriesPerWindow": 2000,
+    // 过渡期双发旧的累计型指标（gen_ai.* / gen_ai_*）：默认关闭，旧看板迁移到 genai_* 后保持关闭即可
+    "legacyMetrics": false,
+    // 状态类指标：活跃会话数、实例数、CPU 与内存使用率
+    "stateMetrics": true,
+    // CPU / 内存口径：process（DSH 进程自身，默认）| system（整机）
+    "stateScope": "process"
   }
 }
