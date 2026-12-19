@@ -10,7 +10,9 @@ import { DshTraceCoordinator } from "./coordinator.js"
 import {
   beginRootSpan,
   initOtel,
+  recordCallMetric,
   reportEvents,
+  setActiveSessionsSupplier,
   setAgentName,
   setCaptureContentEnabled,
   shutdownOtel
@@ -78,16 +80,21 @@ export default class DshMetricsPlugin {
       logError(message)
     }
     // 只启用确定可用的通道：声明开启但缺字段的那一路不注册导出器
-    initOtel({
-      ...config.otel,
-      agentarts_agentops_otel_agent_apm_enable: reporting.apmEnabled,
-      agentarts_agentops_otel_agent_aom_enable: reporting.aomEnabled
-    })
+    const userId = config["user.id"] || os.hostname()
+    initOtel(
+      {
+        ...config.otel,
+        agentarts_agentops_otel_agent_apm_enable: reporting.apmEnabled,
+        agentarts_agentops_otel_agent_aom_enable: reporting.aomEnabled,
+        metrics: config.metrics
+      },
+      { userId }
+    )
     log("[agentarts-dsh] OTel initialized", {
       apm: reporting.apmEnabled,
-      aom: reporting.aomEnabled
+      aom: reporting.aomEnabled,
+      metrics: config.metrics
     })
-    const userId = config["user.id"] || os.hostname()
     this.coordinator = new DshTraceCoordinator(config, userId, dsh.logger)
     this.coordinator.onTurnStart = (startTime, parentContext, subagentName, isSubagent) => {
       return beginRootSpan(startTime, parentContext, subagentName, isSubagent)
@@ -97,8 +104,12 @@ export default class DshMetricsPlugin {
       log("[agentarts-dsh] reporting turn events:", events.length, handle ? "(pre-created root span)" : "")
       return reportEvents(events, handle)
     }
+    // 调用类指标：LLM / 工具 / 步骤 / turn 结束时即时累计（AOM 未开启时为空操作）
+    this.coordinator.onMetricEvent = recordCallMetric
+    // 状态类指标 agent_active_sessions：当前有 turn 进行中的会话数
+    setActiveSessionsSupplier(() => this.coordinator?.activeTurnCount() ?? 0)
     for (const session of dsh.sessions.list()) this.coordinator.adoptSession(session)
-    // 热重载：轻量字段（features/agent_name）即时生效；otel/enabled/outputDir/user.id
+    // 热重载：轻量字段（features/agent_name）即时生效；otel/metrics/enabled/outputDir/user.id
     // 变更只提示重启（OTel 管线与 userId 在构造期绑定，不支持热切换）。
     const reportIssues = (target: Record<string, any>) => {
       for (const issue of validateConfig(target)) {
@@ -113,6 +124,9 @@ export default class DshMetricsPlugin {
         const restartReasons: string[] = []
         if (JSON.stringify(config.otel ?? null) !== JSON.stringify(next.otel ?? null)) {
           restartReasons.push("otel (reporting settings)")
+        }
+        if (JSON.stringify(config.metrics ?? null) !== JSON.stringify(next.metrics ?? null)) {
+          restartReasons.push("metrics (metric export settings)")
         }
         if (config.enabled !== next.enabled) restartReasons.push("enabled")
         if (config.outputDir !== next.outputDir) restartReasons.push("outputDir")

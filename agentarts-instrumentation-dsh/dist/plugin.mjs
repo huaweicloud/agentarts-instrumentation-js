@@ -5307,20 +5307,20 @@ var require_time = __commonJS({
     var NANOSECOND_DIGITS_IN_MILLIS = 6;
     var MILLISECONDS_TO_NANOSECONDS = Math.pow(10, NANOSECOND_DIGITS_IN_MILLIS);
     var SECOND_TO_NANOSECONDS = Math.pow(10, NANOSECOND_DIGITS);
-    function millisToHrTime(epochMillis) {
+    function millisToHrTime2(epochMillis) {
       const epochSeconds = epochMillis / 1e3;
       const seconds = Math.trunc(epochSeconds);
       const nanos = Math.round(epochMillis % 1e3 * MILLISECONDS_TO_NANOSECONDS);
       return [seconds, nanos];
     }
-    exports.millisToHrTime = millisToHrTime;
+    exports.millisToHrTime = millisToHrTime2;
     function getTimeOrigin() {
       return platform_1.otperformance.timeOrigin;
     }
     exports.getTimeOrigin = getTimeOrigin;
     function hrTime2(performanceNow) {
-      const timeOrigin = millisToHrTime(platform_1.otperformance.timeOrigin);
-      const now = millisToHrTime(typeof performanceNow === "number" ? performanceNow : platform_1.otperformance.now());
+      const timeOrigin = millisToHrTime2(platform_1.otperformance.timeOrigin);
+      const now = millisToHrTime2(typeof performanceNow === "number" ? performanceNow : platform_1.otperformance.now());
       return addHrTimes(timeOrigin, now);
     }
     exports.hrTime = hrTime2;
@@ -5331,10 +5331,10 @@ var require_time = __commonJS({
         if (time < platform_1.otperformance.timeOrigin / 2) {
           return hrTime2(time);
         } else {
-          return millisToHrTime(time);
+          return millisToHrTime2(time);
         }
       } else if (time instanceof Date) {
-        return millisToHrTime(time.getTime());
+        return millisToHrTime2(time.getTime());
       } else {
         throw TypeError("Invalid input type");
       }
@@ -6495,10 +6495,10 @@ var require_ResourceImpl = __commonJS({
       return new ResourceImpl(detectedResource, options);
     }
     exports.resourceFromDetectedResource = resourceFromDetectedResource;
-    function emptyResource() {
+    function emptyResource2() {
       return resourceFromAttributes2({});
     }
-    exports.emptyResource = emptyResource;
+    exports.emptyResource = emptyResource2;
     function defaultResource() {
       return resourceFromAttributes2({
         [semantic_conventions_1.ATTR_SERVICE_NAME]: (0, default_service_name_1.defaultServiceName)(),
@@ -6974,7 +6974,7 @@ var require_ProcessDetector = __commonJS({
     exports.processDetector = void 0;
     var api_1 = (init_esm(), __toCommonJS(esm_exports));
     var semconv_1 = require_semconv2();
-    var os3 = __require("os");
+    var os4 = __require("os");
     var ProcessDetector = class {
       detect(_config) {
         const attributes = {
@@ -6994,7 +6994,7 @@ var require_ProcessDetector = __commonJS({
           attributes[semconv_1.ATTR_PROCESS_COMMAND] = process.argv[1];
         }
         try {
-          const userInfo = os3.userInfo();
+          const userInfo = os4.userInfo();
           attributes[semconv_1.ATTR_PROCESS_OWNER] = userInfo.username;
         } catch (e) {
           api_1.diag.debug(`error obtaining process owner: ${e}`);
@@ -9030,11 +9030,11 @@ var require_AggregationTemporality = __commonJS({
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     exports.AggregationTemporality = void 0;
-    var AggregationTemporality;
-    (function(AggregationTemporality2) {
-      AggregationTemporality2[AggregationTemporality2["DELTA"] = 0] = "DELTA";
-      AggregationTemporality2[AggregationTemporality2["CUMULATIVE"] = 1] = "CUMULATIVE";
-    })(AggregationTemporality || (exports.AggregationTemporality = AggregationTemporality = {}));
+    var AggregationTemporality2;
+    (function(AggregationTemporality3) {
+      AggregationTemporality3[AggregationTemporality3["DELTA"] = 0] = "DELTA";
+      AggregationTemporality3[AggregationTemporality3["CUMULATIVE"] = 1] = "CUMULATIVE";
+    })(AggregationTemporality2 || (exports.AggregationTemporality = AggregationTemporality2 = {}));
   }
 });
 
@@ -9054,13 +9054,13 @@ var require_MetricData = __commonJS({
       InstrumentType2["OBSERVABLE_GAUGE"] = "OBSERVABLE_GAUGE";
       InstrumentType2["OBSERVABLE_UP_DOWN_COUNTER"] = "OBSERVABLE_UP_DOWN_COUNTER";
     })(InstrumentType || (exports.InstrumentType = InstrumentType = {}));
-    var DataPointType;
-    (function(DataPointType2) {
-      DataPointType2[DataPointType2["HISTOGRAM"] = 0] = "HISTOGRAM";
-      DataPointType2[DataPointType2["EXPONENTIAL_HISTOGRAM"] = 1] = "EXPONENTIAL_HISTOGRAM";
-      DataPointType2[DataPointType2["GAUGE"] = 2] = "GAUGE";
-      DataPointType2[DataPointType2["SUM"] = 3] = "SUM";
-    })(DataPointType || (exports.DataPointType = DataPointType = {}));
+    var DataPointType2;
+    (function(DataPointType3) {
+      DataPointType3[DataPointType3["HISTOGRAM"] = 0] = "HISTOGRAM";
+      DataPointType3[DataPointType3["EXPONENTIAL_HISTOGRAM"] = 1] = "EXPONENTIAL_HISTOGRAM";
+      DataPointType3[DataPointType3["GAUGE"] = 2] = "GAUGE";
+      DataPointType3[DataPointType3["SUM"] = 3] = "SUM";
+    })(DataPointType2 || (exports.DataPointType = DataPointType2 = {}));
   }
 });
 
@@ -9430,8 +9430,8 @@ var require_Buckets = __commonJS({
        * @param bucketIndex
        * @param increment
        */
-      incrementBucket(bucketIndex, increment) {
-        this.backing.increment(bucketIndex, increment);
+      incrementBucket(bucketIndex2, increment) {
+        this.backing.increment(bucketIndex2, increment);
       }
       /**
        * decrementBucket decrements the backing array index by `decrement`
@@ -9439,8 +9439,8 @@ var require_Buckets = __commonJS({
        * @param bucketIndex
        * @param decrement
        */
-      decrementBucket(bucketIndex, decrement) {
-        this.backing.decrement(bucketIndex, decrement);
+      decrementBucket(bucketIndex2, decrement) {
+        this.backing.decrement(bucketIndex2, decrement);
       }
       /**
        * trim removes leading and / or trailing zero buckets (which can occur
@@ -9579,17 +9579,17 @@ var require_Buckets = __commonJS({
       /**
        * increments a bucket by `increment`
        */
-      increment(bucketIndex, increment) {
-        this._counts[bucketIndex] += increment;
+      increment(bucketIndex2, increment) {
+        this._counts[bucketIndex2] += increment;
       }
       /**
        * decrements a bucket by `decrement`
        */
-      decrement(bucketIndex, decrement) {
-        if (this._counts[bucketIndex] >= decrement) {
-          this._counts[bucketIndex] -= decrement;
+      decrement(bucketIndex2, decrement) {
+        if (this._counts[bucketIndex2] >= decrement) {
+          this._counts[bucketIndex2] -= decrement;
         } else {
-          this._counts[bucketIndex] = 0;
+          this._counts[bucketIndex2] = 0;
         }
       }
       /**
@@ -10124,11 +10124,11 @@ var require_ExponentialHistogram = __commonJS({
           }
           buckets.indexEnd = index;
         }
-        let bucketIndex = index - buckets.indexBase;
-        if (bucketIndex < 0) {
-          bucketIndex += buckets.backing.length;
+        let bucketIndex2 = index - buckets.indexBase;
+        if (bucketIndex2 < 0) {
+          bucketIndex2 += buckets.backing.length;
         }
-        buckets.incrementBucket(bucketIndex, increment);
+        buckets.incrementBucket(bucketIndex2, increment);
       }
       /**
        * grow resizes the backing array by doubling in size up to maxSize.
@@ -10213,11 +10213,11 @@ var require_ExponentialHistogram = __commonJS({
         const theirChange = other.scale - scale;
         for (let i = 0; i < theirs.length; i++) {
           const ourIndex = theirOffset + i >> theirChange;
-          let bucketIndex = ourIndex - ours.indexBase;
-          if (bucketIndex < 0) {
-            bucketIndex += ours.backing.length;
+          let bucketIndex2 = ourIndex - ours.indexBase;
+          if (bucketIndex2 < 0) {
+            bucketIndex2 += ours.backing.length;
           }
-          ours.decrementBucket(bucketIndex, theirs.at(i));
+          ours.decrementBucket(bucketIndex2, theirs.at(i));
         }
         ours.trim();
       }
@@ -14237,7 +14237,7 @@ var require_service_config = __commonJS({
     exports.validateRetryThrottling = validateRetryThrottling;
     exports.validateServiceConfig = validateServiceConfig;
     exports.extractAndSelectServiceConfig = extractAndSelectServiceConfig;
-    var os3 = __require("os");
+    var os4 = __require("os");
     var constants_1 = require_constants2();
     var DURATION_REGEX = /^\d+(\.\d{1,9})?s$/;
     var CLIENT_LANGUAGE_STRING = "node";
@@ -14536,7 +14536,7 @@ var require_service_config = __commonJS({
         if (Array.isArray(validatedConfig.clientHostname)) {
           let hostnameMatched = false;
           for (const hostname2 of validatedConfig.clientHostname) {
-            if (hostname2 === os3.hostname()) {
+            if (hostname2 === os4.hostname()) {
               hostnameMatched = true;
             }
           }
@@ -29092,7 +29092,7 @@ var require_subchannel_call = __commonJS({
     Object.defineProperty(exports, "__esModule", { value: true });
     exports.Http2SubchannelCall = void 0;
     var http2 = __require("http2");
-    var os3 = __require("os");
+    var os4 = __require("os");
     var constants_1 = require_constants2();
     var metadata_1 = require_metadata();
     var stream_decoder_1 = require_stream_decoder();
@@ -29100,7 +29100,7 @@ var require_subchannel_call = __commonJS({
     var constants_2 = require_constants2();
     var TRACER_NAME = "subchannel_call";
     function getSystemErrorName(errno) {
-      for (const [name, num] of Object.entries(os3.constants.errno)) {
+      for (const [name, num] of Object.entries(os4.constants.errno)) {
         if (num === errno) {
           return name;
         }
@@ -41679,7 +41679,7 @@ var require_src14 = __commonJS({
 });
 
 // src/plugin.ts
-import * as os2 from "node:os";
+import * as os3 from "node:os";
 import * as path4 from "node:path";
 
 // src/config.ts
@@ -41711,7 +41711,22 @@ var DEFAULT_CONFIG = {
     // 日志保留天数：自动删除更早的 plugin-YYYY-MM-DD.log（0 关闭清理）
   },
   // OpenTelemetry 上报配置（默认不启用，需要用户配置）
-  otel: void 0
+  otel: void 0,
+  // 指标（AOM）配置：周期增量 Gauge 的上报周期、基数上限与开关
+  metrics: {
+    exportIntervalSeconds: 60,
+    // 上报周期（秒），规范建议 30 或 60
+    maxConversationCardinality: 100,
+    // conversation_id 基数上限，超限归并为 other（0 表示不限制）
+    maxUserCardinality: 100,
+    // user_id 基数上限，同上
+    legacyMetrics: false,
+    // 过渡期双发旧的累计型指标（gen_ai.* / gen_ai_*）
+    stateMetrics: true,
+    // 上报状态类指标（活跃会话、实例数、CPU、内存）
+    stateScope: "process"
+    // CPU / 内存口径：process（DSH 进程）| system（整机）
+  }
 };
 var KNOWN_ROOT_KEYS = [
   "version",
@@ -41720,6 +41735,7 @@ var KNOWN_ROOT_KEYS = [
   "outputDir",
   "user.id",
   "features",
+  "metrics",
   "otel"
 ];
 var KNOWN_FEATURES_KEYS = [
@@ -41728,6 +41744,21 @@ var KNOWN_FEATURES_KEYS = [
   "linkSubagentTrace",
   "logRetentionDays"
 ];
+var KNOWN_METRICS_KEYS = [
+  "exportIntervalSeconds",
+  "maxConversationCardinality",
+  "maxUserCardinality",
+  "legacyMetrics",
+  "stateMetrics",
+  "stateScope"
+];
+var METRICS_BOOLEAN_KEYS = ["legacyMetrics", "stateMetrics"];
+var METRICS_INTEGER_RANGES = {
+  exportIntervalSeconds: { min: 10, max: 3600 },
+  maxConversationCardinality: { min: 0, max: 1e5 },
+  maxUserCardinality: { min: 0, max: 1e5 }
+};
+var METRICS_STATE_SCOPES = ["process", "system"];
 var KNOWN_OTEL_KEYS = [
   "agentarts_agentops_otel_agent_apm_enable",
   "agentarts_agentops_otel_agent_aom_enable",
@@ -41846,6 +41877,9 @@ function mergeConfig(userConfig) {
   if (userConfig.features) {
     merged.features = { ...DEFAULT_CONFIG.features, ...userConfig.features };
   }
+  if (userConfig.metrics) {
+    merged.metrics = { ...DEFAULT_CONFIG.metrics, ...userConfig.metrics };
+  }
   return merged;
 }
 var ENV_PLACEHOLDER = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
@@ -41872,6 +41906,7 @@ var DIRECT_ENV_OTEL_KEYS = KNOWN_OTEL_KEYS.filter(
   (key) => !DEPRECATED_OTEL_KEYS.includes(key)
 );
 var DIRECT_ENV_FEATURE_KEYS = ["debug", "captureMessageContent", "linkSubagentTrace"];
+var DIRECT_ENV_METRICS_KEYS = KNOWN_METRICS_KEYS;
 function parseEnvBoolean(raw) {
   switch (raw.trim().toLowerCase()) {
     case "true":
@@ -41891,8 +41926,10 @@ function parseEnvBoolean(raw) {
 function applyDirectEnvOverrides(config) {
   const otel = { ...config.otel ?? {} };
   const features = { ...config.features ?? {} };
+  const metrics2 = { ...config.metrics ?? {} };
   let otelChanged = false;
   let featuresChanged = false;
+  let metricsChanged = false;
   for (const key of DIRECT_ENV_OTEL_KEYS) {
     const raw = process.env[key];
     if (raw === void 0 || raw === "") continue;
@@ -41919,10 +41956,42 @@ function applyDirectEnvOverrides(config) {
     features[key] = parsed;
     featuresChanged = true;
   }
-  if (!otelChanged && !featuresChanged) return config;
+  for (const key of DIRECT_ENV_METRICS_KEYS) {
+    const raw = process.env[key];
+    if (raw === void 0 || raw === "") continue;
+    if (METRICS_BOOLEAN_KEYS.includes(key)) {
+      const parsed = parseEnvBoolean(raw);
+      if (parsed === void 0) {
+        console.warn(`[agentarts-dsh] env ${key} expects true/false, got "${raw}"; ignored`);
+        continue;
+      }
+      metrics2[key] = parsed;
+    } else if (key in METRICS_INTEGER_RANGES) {
+      const range = METRICS_INTEGER_RANGES[key];
+      const parsed = Number(raw);
+      if (!Number.isInteger(parsed) || parsed < range.min || parsed > range.max) {
+        console.warn(
+          `[agentarts-dsh] env ${key} expects an integer in [${range.min}, ${range.max}], got "${raw}"; ignored`
+        );
+        continue;
+      }
+      metrics2[key] = parsed;
+    } else if (key === "stateScope") {
+      if (!METRICS_STATE_SCOPES.includes(raw.trim())) {
+        console.warn(`[agentarts-dsh] env stateScope expects process|system, got "${raw}"; ignored`);
+        continue;
+      }
+      metrics2[key] = raw.trim();
+    } else {
+      metrics2[key] = raw;
+    }
+    metricsChanged = true;
+  }
+  if (!otelChanged && !featuresChanged && !metricsChanged) return config;
   const next = { ...config };
   if (otelChanged) next.otel = otel;
   if (featuresChanged) next.features = features;
+  if (metricsChanged) next.metrics = metrics2;
   return next;
 }
 var BOOLEAN_CONFIG_PATHS = [
@@ -41930,7 +41999,9 @@ var BOOLEAN_CONFIG_PATHS = [
   ["otel", "agentarts_agentops_otel_agent_aom_enable"],
   ["features", "debug"],
   ["features", "captureMessageContent"],
-  ["features", "linkSubagentTrace"]
+  ["features", "linkSubagentTrace"],
+  ["metrics", "legacyMetrics"],
+  ["metrics", "stateMetrics"]
 ];
 function normalizeBooleanConfig(config) {
   const out = { ...config };
@@ -41975,10 +42046,32 @@ function resolveReportingState(config) {
   const apmEnabled = apmWanted && typeof otel.agentarts_agentops_apm_exporter_endpoint === "string" && otel.agentarts_agentops_apm_exporter_endpoint !== "" && typeof otel.agentarts_agentops_apm_token === "string" && otel.agentarts_agentops_apm_token !== "";
   if (apmWanted && !apmEnabled) missing.push("APM (endpoint + token)");
   const aomWanted = otel.agentarts_agentops_otel_agent_aom_enable === true;
-  const aomEnabled = aomWanted && typeof otel.agentarts_agentops_aom_exporter_endpoint === "string" && otel.agentarts_agentops_aom_exporter_endpoint !== "" && typeof otel.agentarts_agentops_aom_access_code === "string" && otel.agentarts_agentops_aom_access_code !== "" && typeof otel.agentarts_agentops_aom_prometheus_id === "string" && otel.agentarts_agentops_aom_prometheus_id !== "";
-  if (aomWanted && !aomEnabled) missing.push("AOM (endpoint + access code + prometheus id)");
+  const aomEnabled = aomWanted && typeof otel.agentarts_agentops_aom_exporter_endpoint === "string" && otel.agentarts_agentops_aom_exporter_endpoint !== "" && typeof otel.agentarts_agentops_aom_access_code === "string" && otel.agentarts_agentops_aom_access_code !== "" && typeof otel.agentarts_agentops_aom_prometheus_id === "string" && otel.agentarts_agentops_aom_prometheus_id !== "" && typeof otel.agentarts_project_id === "string" && otel.agentarts_project_id !== "";
+  if (aomWanted && !aomEnabled) missing.push("AOM (endpoint + access code + prometheus id + project id)");
   const enabled = config?.enabled !== false;
   return { apmEnabled, aomEnabled, ready: enabled && (apmEnabled || aomEnabled), missing };
+}
+function resolveMetricsSettings(config) {
+  const raw = config?.metrics ?? {};
+  const defaults = DEFAULT_CONFIG.metrics;
+  const integer = (key) => {
+    const value = raw[key];
+    const range = METRICS_INTEGER_RANGES[key];
+    return typeof value === "number" && Number.isInteger(value) && value >= range.min && value <= range.max ? value : defaults[key];
+  };
+  const bool = (key) => {
+    const value = raw[key];
+    return typeof value === "boolean" ? value : defaults[key];
+  };
+  const scope = raw.stateScope;
+  return {
+    exportIntervalSeconds: integer("exportIntervalSeconds"),
+    maxConversationCardinality: integer("maxConversationCardinality"),
+    maxUserCardinality: integer("maxUserCardinality"),
+    legacyMetrics: bool("legacyMetrics"),
+    stateMetrics: bool("stateMetrics"),
+    stateScope: METRICS_STATE_SCOPES.includes(scope) ? scope : defaults.stateScope
+  };
 }
 function stripBom(text) {
   return text.charCodeAt(0) === 65279 ? text.slice(1) : text;
@@ -42082,6 +42175,36 @@ function validateConfig(config) {
     }
   }
   if (config.enabled === false) return issues;
+  if (config.metrics !== void 0) {
+    if (typeof config.metrics !== "object" || config.metrics === null || Array.isArray(config.metrics)) {
+      issues.push({ field: "metrics", message: `expected object, got ${typeof config.metrics}` });
+    } else {
+      issues.push(...unknownKeyIssues("metrics", config.metrics, KNOWN_METRICS_KEYS));
+      for (const key of METRICS_BOOLEAN_KEYS) {
+        const value = config.metrics[key];
+        if (value !== void 0 && typeof value !== "boolean") {
+          issues.push({ field: `metrics.${key}`, message: `expected boolean, got ${typeof value}` });
+        }
+      }
+      for (const [key, range] of Object.entries(METRICS_INTEGER_RANGES)) {
+        const value = config.metrics[key];
+        if (value === void 0) continue;
+        if (typeof value !== "number" || !Number.isInteger(value) || value < range.min || value > range.max) {
+          issues.push({
+            field: `metrics.${key}`,
+            message: `expected an integer in [${range.min}, ${range.max}], got ${JSON.stringify(value)}; using the default`
+          });
+        }
+      }
+      const scope = config.metrics.stateScope;
+      if (scope !== void 0 && !METRICS_STATE_SCOPES.includes(scope)) {
+        issues.push({
+          field: "metrics.stateScope",
+          message: `expected ${METRICS_STATE_SCOPES.join(" | ")}, got ${JSON.stringify(scope)}; using the default`
+        });
+      }
+    }
+  }
   const otel = config.otel;
   if (otel === void 0 || otel === null) {
     issues.push({ field: "otel", message: "missing: no traces or metrics will be reported" });
@@ -42130,6 +42253,7 @@ function validateConfig(config) {
     if (!otel.agentarts_agentops_aom_exporter_endpoint) missing.push("agentarts_agentops_aom_exporter_endpoint");
     if (!otel.agentarts_agentops_aom_prometheus_id) missing.push("agentarts_agentops_aom_prometheus_id");
     if (!otel.agentarts_project_id) missing.push("agentarts_project_id");
+    if (!otel.agent_resource_id) missing.push("agent_resource_id");
     if (missing.length > 0) {
       issues.push({
         field: "otel",
@@ -42429,6 +42553,90 @@ function extractToolResultText(message) {
   return mapContent(message.content).map((p) => p.content || "").filter(Boolean).join("");
 }
 
+// src/metrics/error-type.ts
+var NON_ERROR_CODES = /* @__PURE__ */ new Set(["ABORTED", "ABORT_ERR", "ABORTERROR"]);
+var ERROR_CODE_MAPPING = Object.freeze({
+  // ── timeout：请求超时 ──
+  TIMEOUT: "timeout",
+  // ── rate_limit：限流与配额耗尽（配额耗尽同样表现为请求被拒，建议与限流同归一类） ──
+  RATE_LIMIT: "rate_limit",
+  QUOTA: "rate_limit",
+  ACCOUNT_QUOTA: "rate_limit",
+  // ── content_blocked：内容被拒 ──
+  CONTENT_REFUSED: "content_blocked",
+  // ── invalid_request：请求、模型参数或凭据问题（修正请求/配置后可恢复） ──
+  INVALID_REQUEST: "invalid_request",
+  INVALID_MODEL_CONTEXT: "invalid_request",
+  INVALID_MODEL_INFO: "invalid_request",
+  INVALID_MODEL_MAX_TOKENS: "invalid_request",
+  INVALID_MODEL_REASONING: "invalid_request",
+  INVALID_PREPARED_CALL: "invalid_request",
+  CONTEXT_WINDOW_EXCEEDED: "invalid_request",
+  UNSUPPORTED_OPTION: "invalid_request",
+  UNSUPPORTED_REASONING_EFFORT: "invalid_request",
+  UNSUPPORTED_CONTENT: "invalid_request",
+  MODEL_UNSUPPORTED: "invalid_request",
+  UNKNOWN_MODEL: "invalid_request",
+  IMAGE_OFFLOAD_REQUIRED: "invalid_request",
+  AUTH: "invalid_request",
+  INVALID_CREDENTIAL: "invalid_request",
+  MISSING_CREDENTIAL: "invalid_request",
+  ACCOUNT_SIGN_IN_REQUIRED: "invalid_request",
+  ACCOUNT_TOKEN_INVALID: "invalid_request",
+  NO_CREDENTIAL_STORE: "invalid_request",
+  // ── model_error：模型服务端或响应异常 ──
+  SERVER: "model_error",
+  EMPTY_RESPONSE: "model_error",
+  MALFORMED_RESPONSE: "model_error",
+  INVALID_RESPONSE: "model_error",
+  INVALID_TOOL_ARGUMENTS: "model_error",
+  STREAM_CLOSED: "model_error",
+  MODEL_SWITCH_COMPACTION_FAILED: "model_error",
+  FILES_API: "model_error",
+  // ── internal_error：探针 / harness 自身的配置、注册与传输问题 ──
+  NO_ADAPTER: "internal_error",
+  NO_DISCOVERY: "internal_error",
+  DISCOVERY_FAILED: "internal_error",
+  DISCOVERY_UNSUPPORTED: "internal_error",
+  INVALID_DISCOVERY: "internal_error",
+  DUPLICATE_DISCOVERY: "internal_error",
+  DUPLICATE_ADAPTER: "internal_error",
+  DUPLICATE_DIRECTORY: "internal_error",
+  INVALID_ADAPTER: "internal_error",
+  INVALID_DIRECTORY: "internal_error",
+  INVALID_CATALOG: "internal_error",
+  INVALID_CONFIG: "internal_error",
+  INVALID_REPLAY_STATE: "internal_error",
+  REGISTRATION_DISPOSED: "internal_error",
+  PI_AI_ERROR: "internal_error",
+  TRANSPORT: "internal_error",
+  UNKNOWN: "internal_error",
+  REQUEST_EXTENSION: "internal_error",
+  REQUEST_HEADERS: "internal_error",
+  UNSTORABLE_PROVIDER_ID: "internal_error",
+  CLIENT_UPGRADE_REQUIRED: "internal_error",
+  // coordinator 合成：会话被替代 / 插件卸载导致进行中的调用被强制结束
+  INTERRUPTED: "internal_error",
+  PLUGIN_UNLOADED: "internal_error"
+});
+function httpStatusErrorType(status) {
+  if (status === 408 || status === 504) return "timeout";
+  if (status === 429) return "rate_limit";
+  if (status >= 400 && status < 500) return "invalid_request";
+  if (status >= 500 && status < 600) return "model_error";
+  return "unknown";
+}
+function classifyErrorType(spanKind, code) {
+  const normalized = typeof code === "string" ? code.trim().toUpperCase() : "";
+  if (NON_ERROR_CODES.has(normalized)) return void 0;
+  if (spanKind === "TOOL") return "tool_error";
+  if (spanKind === "MEMORY") return "memory_error";
+  if (normalized === "") return "unknown";
+  const http = normalized.match(/^HTTP_(\d{3})$/);
+  if (http) return httpStatusErrorType(Number(http[1]));
+  return ERROR_CODE_MAPPING[normalized] ?? "unknown";
+}
+
 // src/coordinator.ts
 function nowNanos() {
   return String(Date.now() * 1e6);
@@ -42438,6 +42646,16 @@ function msToNanos(ms) {
 }
 function errorMessage(error) {
   return error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+}
+function failureCode(error) {
+  if (typeof error === "object" && error !== null) {
+    const code = error.code;
+    if (typeof code === "string" && code !== "") return code;
+  }
+  return void 0;
+}
+function syntheticError(code, message) {
+  return Object.assign(new Error(message), { code });
 }
 function finishFailure(reason) {
   if (reason.kind === "error") {
@@ -42514,6 +42732,14 @@ var DshTraceCoordinator = class {
   // 子 agent 独立名称：key = childSessionId，value = subagent/catalog 事件注册的 name
   //（父 session 的 catalog 事件写入；子 startTurn 查名用于 root span 名）
   subagentNames = /* @__PURE__ */ new Map();
+  /** 当前有 turn 正在进行（turn 已开始且尚未结束）的会话数 */
+  activeTurnCount() {
+    let count = 0;
+    for (const state of this.sessions.values()) {
+      if (state.turn !== void 0) count += 1;
+    }
+    return count;
+  }
   adoptSession(session) {
     const id = String(session.id);
     const previous = this.sessions.get(id);
@@ -42660,7 +42886,8 @@ var DshTraceCoordinator = class {
       events: [],
       traceId,
       ended: false,
-      rootSpanHandle
+      rootSpanHandle,
+      firstTokenMs: null
     };
     if (rootSpanHandle) {
       this.rootSpanRegistry.set(sessionId, rootSpanHandle.context);
@@ -42687,24 +42914,49 @@ var DshTraceCoordinator = class {
     };
     this.debug(`started step ${turn}:${step}`);
   }
-  closeStep(turn, endTime, forcedReason) {
+  /**
+   * 收尾步骤，并把仍在进行的子调用强制结束。
+   *
+   * 被强制结束的子调用按 turn 级原因合成失败码：用户取消（aborted）时用 ABORTED——
+   * 这些调用仍然计数并计入耗时，但不计入错误；其余情况（会话被替代、步骤被新步骤顶替）用 INTERRUPTED。
+   */
+  closeStep(turn, endTime, forcedReason, turnReason) {
     const step = turn.step;
     if (step === void 0) return;
+    const forcedCode = turnReason?.kind === "aborted" ? "ABORTED" : "INTERRUPTED";
     for (const llm of step.llms) {
-      if (!llm.ended) this.failLlm(llm, new Error("DSH step ended before the LLM stream"), endTime);
+      if (!llm.ended) {
+        this.failLlm(llm, syntheticError(forcedCode, "DSH step ended before the LLM stream"), endTime);
+      }
     }
     for (const tool of step.tools.values()) {
-      if (!tool.ended) this.failTool(turn, step, tool, new Error("DSH step ended before the tool result"), endTime);
+      if (!tool.ended) {
+        this.failTool(
+          turn,
+          step,
+          tool,
+          syntheticError(forcedCode, "DSH step ended before the tool result"),
+          endTime
+        );
+      }
     }
     step.lastFinishReason = forcedReason ?? step.lastFinishReason ?? "completed";
     step.lastEndTimeMs = endTime;
     turn.step = void 0;
+    const failure = step.firstFailure;
+    this.emitMetric({
+      spanKind: "STEP",
+      conversationId: String(turn.session.id),
+      userId: this.userId,
+      durationSeconds: Math.max(0, endTime - step.startTimeMs) / 1e3,
+      errorType: failure ? classifyErrorType(failure.spanKind, failure.code) : void 0
+    });
   }
   closeTurn(state, reason, endTime) {
     const turn = state.turn;
     if (turn === void 0 || turn.ended) return;
     turn.ended = true;
-    if (turn.step !== void 0) this.closeStep(turn, endTime, "interrupted");
+    if (turn.step !== void 0) this.closeStep(turn, endTime, "interrupted", reason);
     turn.events[0]["dsh.turn.end_reason"] = reason.kind;
     const failure = finishFailure(reason);
     if (failure !== void 0) {
@@ -42741,6 +42993,7 @@ var DshTraceCoordinator = class {
     if (turn.usage.cacheWriteTokens > 0) {
       rootEvent["gen_ai.usage.cache_write.input_tokens"] = turn.usage.cacheWriteTokens;
     }
+    this.emitTurnMetric(turn, reason, endTime);
     const sessionId = String(state.session.id);
     this.debug(`closed turn ${sessionId}:${turn.turn} with reason ${reason.kind}, events: ${turn.events.length}`);
     state.turn = void 0;
@@ -42755,6 +43008,46 @@ var DshTraceCoordinator = class {
     } catch (error) {
       logError("[agentarts-dsh] onTurnComplete callback failed:", error);
       return void 0;
+    }
+  }
+  /** turn 结束即产出 AGENT 指标事件（含 AGENT TTFT：turn 开始 → 首个可见 token） */
+  emitTurnMetric(turn, reason, endTime) {
+    const event = {
+      spanKind: "AGENT",
+      conversationId: String(turn.session.id),
+      userId: this.userId,
+      durationSeconds: Math.max(0, endTime - turn.startTimeMs) / 1e3,
+      errorType: this.turnErrorType(turn, reason)
+    };
+    if (turn.firstTokenMs !== null) {
+      event.ttftSeconds = Math.max(0, turn.firstTokenMs - turn.startTimeMs) / 1e3;
+    }
+    this.emitMetric(event);
+  }
+  /**
+   * AGENT 的失败分类：turn 级失败（reason.kind = error）优先，其次取 turn 内第一个失败的子调用。
+   * 用户取消（aborted）时被强制结束的子调用按 ABORTED 收尾、不计入失败，因此纯粹的取消不会让 AGENT 记为错误；
+   * 只有取消前已真实失败的子调用才会。会话被替代 / 插件卸载导致的收尾（interrupted）则按失败子调用计入。
+   */
+  turnErrorType(turn, reason) {
+    if (reason.kind === "error") {
+      return classifyErrorType("AGENT", reason.error?.code ?? "ERROR");
+    }
+    const first = turn.firstFailure;
+    return first ? classifyErrorType(first.spanKind, first.code) : void 0;
+  }
+  /** 记录子调用失败（步骤级 / AGENT 级 error_type 取第一个失败子调用的分类） */
+  noteFailure(turn, step, record) {
+    if (step && step.firstFailure === void 0) step.firstFailure = record;
+    if (turn.firstFailure === void 0) turn.firstFailure = record;
+  }
+  /** 产出指标事件；任何异常只记日志，不影响 trace 上报 */
+  emitMetric(event) {
+    if (!this.onMetricEvent) return;
+    try {
+      this.onMetricEvent(event);
+    } catch (error) {
+      logError("[agentarts-dsh] onMetricEvent callback failed:", error);
     }
   }
   // -------------------------------------------------------------------------
@@ -42775,6 +43068,7 @@ var DshTraceCoordinator = class {
     requestEvent["dsh.step"] = step.step;
     requestEvent["dsh.llm.attempt"] = attempt;
     Object.assign(requestEvent, llmRequestAttributes(options));
+    requestEvent["gen_ai.model.id"] = options.model;
     if (this.config.features.captureMessageContent) {
       requestEvent["gen_ai.input.messages"] = inputMessages;
       requestEvent["gen_ai.system_instructions"] = mapSystemInstruction(options.system);
@@ -42817,19 +43111,14 @@ var DshTraceCoordinator = class {
         yield chunk;
       }
       if (!state.ended) {
-        this.failLlm(state, new Error("LLM stream ended without a finish chunk"), Date.now());
+        this.failLlm(state, syntheticError("STREAM_CLOSED", "LLM stream ended without a finish chunk"), Date.now());
       }
     } catch (error) {
       if (!state.ended) this.failLlm(state, error, Date.now());
       throw error;
     } finally {
       if (!state.ended) {
-        const aborted = state.options.signal?.aborted === true;
-        this.failLlm(
-          state,
-          new Error(aborted ? "LLM stream was aborted" : "LLM stream consumer stopped early"),
-          Date.now()
-        );
+        this.failLlm(state, syntheticError("INTERRUPTED", "LLM stream consumer stopped early"), Date.now());
       }
     }
   }
@@ -42841,6 +43130,8 @@ var DshTraceCoordinator = class {
         state.firstTokenMs = Date.now();
         state.lastTokenMs = state.firstTokenMs;
         state.tokenCount = 1;
+        const turn = this.sessions.get(String(state.options.sessionId))?.turn;
+        if (turn && turn.firstTokenMs === null) turn.firstTokenMs = state.firstTokenMs;
       } else {
         state.lastTokenMs = Date.now();
         state.tokenCount++;
@@ -42872,7 +43163,8 @@ var DshTraceCoordinator = class {
     const finishReason = aborted ? "cancelled" : "error";
     const failure = {
       message: error instanceof Error ? error.message : String(error),
-      code: aborted ? "ABORTED" : "ERROR"
+      // 优先保留 DSH 的稳定失败码（HarnessError.code），指标据此映射 error_type
+      code: aborted ? "ABORTED" : failureCode(error) ?? "ERROR"
     };
     this.completeLlm(state, finishReason, { kind: finishReason, failure }, endTime);
   }
@@ -42889,11 +43181,13 @@ var DshTraceCoordinator = class {
     responseEvent["gen_ai.provider.name"] = state.options.provider;
     responseEvent["gen_ai.request.model"] = state.options.model;
     responseEvent["gen_ai.response.model"] = state.options.model;
+    responseEvent["gen_ai.model.id"] = state.options.model;
     responseEvent["gen_ai.response.finish_reasons"] = [finishReason];
     responseEvent["dsh.llm.attempt"] = state.attempt;
     const usage = state.usage ?? { inputTokens: 0, outputTokens: 0 };
     applyUsageToRecord(responseEvent, usage);
     addUsage(turn.usage, usage);
+    const failure = reason.kind === "error" || reason.kind === "aborted" ? reason.failure ?? { message: `LLM ${reason.kind}`, code: reason.kind.toUpperCase() } : void 0;
     if (state.firstTokenMs !== null) {
       const ttftSec = (state.firstTokenMs - state.startTimeMs) / 1e3;
       responseEvent["gen_ai.response.ttft"] = ttftSec;
@@ -42907,8 +43201,8 @@ var DshTraceCoordinator = class {
     if (this.config.features.captureMessageContent) {
       const contentBlocks = mapContent(state.blocks);
       if ((reason.kind === "error" || reason.kind === "aborted") && contentBlocks.length === 0) {
-        const failure = reason.failure ?? { message: `LLM ${reason.kind}`, code: reason.kind.toUpperCase() };
-        contentBlocks.push({ type: "text", content: `[${failure.code}] ${failure.message}` });
+        const failure2 = reason.failure ?? { message: `LLM ${reason.kind}`, code: reason.kind.toUpperCase() };
+        contentBlocks.push({ type: "text", content: `[${failure2.code}] ${failure2.message}` });
       }
       const outputMessage = {
         role: "assistant",
@@ -42920,8 +43214,7 @@ var DshTraceCoordinator = class {
         responseEvent["gen_ai.input.messages"] = state.inputMessages;
       }
     }
-    if (reason.kind === "error" || reason.kind === "aborted") {
-      const failure = reason.failure ?? { message: `LLM ${reason.kind}`, code: reason.kind.toUpperCase() };
+    if (failure) {
       responseEvent["error.type"] = failure.code;
       responseEvent["error.message"] = failure.message;
       responseEvent["gen_ai.call.status"] = false;
@@ -42929,6 +43222,22 @@ var DshTraceCoordinator = class {
     turn.events.push(responseEvent);
     step.lastFinishReason = finishReason;
     step.lastEndTimeMs = endTime;
+    if (failure) this.noteFailure(turn, step, { spanKind: "LLM", code: failure.code });
+    const event = {
+      spanKind: "LLM",
+      modelName: String(state.options.model ?? ""),
+      conversationId: String(state.options.sessionId),
+      userId: this.userId,
+      durationSeconds: Math.max(0, endTime - state.startTimeMs) / 1e3,
+      errorType: failure ? classifyErrorType("LLM", failure.code) : void 0,
+      // 与 span 的 gen_ai.usage.* 同口径：input 含缓存读写 token
+      inputTokens: Number(responseEvent["gen_ai.usage.input_tokens"]) || 0,
+      outputTokens: Number(responseEvent["gen_ai.usage.output_tokens"]) || 0
+    };
+    if (state.firstTokenMs !== null) {
+      event.ttftSeconds = Math.max(0, state.firstTokenMs - state.startTimeMs) / 1e3;
+    }
+    this.emitMetric(event);
     this.debug(`finished LLM for session ${String(state.options.sessionId)}: ${finishReason}`);
   }
   // -------------------------------------------------------------------------
@@ -42992,6 +43301,15 @@ var DshTraceCoordinator = class {
       resultEvent["error.message"] = data.error?.name ?? "Tool execution failed";
     }
     turn.events.push(resultEvent);
+    const failure = isError ? { spanKind: "TOOL", code: data.error?.code ?? "TOOL_ERROR" } : void 0;
+    if (failure) this.noteFailure(turn, step, failure);
+    this.emitMetric({
+      spanKind: "TOOL",
+      conversationId: String(state.session.id),
+      userId: this.userId,
+      durationSeconds: Math.max(0, durationMs) / 1e3,
+      errorType: failure ? classifyErrorType("TOOL", failure.code) : void 0
+    });
     this.debug(`ended tool ${tool.name} (${callId}): ${isError ? "error" : "success"}`);
   }
   failTool(turn, step, tool, error, endTime) {
@@ -43011,9 +43329,18 @@ var DshTraceCoordinator = class {
     if (this.config.features.captureMessageContent) {
       resultEvent["gen_ai.tool.call.result"] = `[TOOL_ERROR] ${message}`;
     }
-    resultEvent["error.type"] = "TOOL_ERROR";
+    const code = failureCode(error) ?? "TOOL_ERROR";
+    resultEvent["error.type"] = code;
     resultEvent["error.message"] = message;
     turn.events.push(resultEvent);
+    this.noteFailure(turn, step, { spanKind: "TOOL", code });
+    this.emitMetric({
+      spanKind: "TOOL",
+      conversationId: String(session.id),
+      userId: this.userId,
+      durationSeconds: Math.max(0, endTime - tool.startTimeMs) / 1e3,
+      errorType: classifyErrorType("TOOL", code)
+    });
     this.debug(`failed tool ${tool.name} (${tool.callId}): ended without result`);
   }
   // -------------------------------------------------------------------------
@@ -43050,6 +43377,8 @@ var DshTraceCoordinator = class {
       // 资源类型可配置（otel.resource_type），未配置时用默认值；
       // 资源版本统一取运行中的 DSH 版本
       "gen_ai.resource.type": otel?.resource_type || DEFAULT_RESOURCE_TYPE,
+      // 智能体项目 ID：指标公共 Label agentarts_project_id 的 span 侧来源
+      "gen_ai.project.id": otel?.agentarts_project_id ?? "",
       "resource_version": detectDshVersion(),
       "gen_ai.call.status": true,
       "event.name": eventName
@@ -43062,6 +43391,11 @@ var DshTraceCoordinator = class {
   onTurnStart = null;
   /** turn 完成回调：由 plugin.ts 注入 otel-reporter 的 reportEvents（带提前创建的 handle，返回 root context） */
   onTurnComplete = null;
+  /**
+   * 调用指标事件回调：由 plugin.ts 注入 otel-reporter 的 recordCallMetric。
+   * 在 LLM / 工具 / 步骤 / turn 四个结束点即时触发，数据与对应的 span 同源。
+   */
+  onMetricEvent = null;
   debug(message) {
     if (this.config.features.debug) this.logger.debug?.(`[agentarts-dsh] ${message}`);
     logDebug("[agentarts-dsh]", message);
@@ -43076,9 +43410,9 @@ var DshTraceCoordinator = class {
 init_esm();
 var import_context_async_hooks = __toESM(require_src(), 1);
 var import_sdk_trace_base = __toESM(require_index_shim(), 1);
-var import_sdk_metrics = __toESM(require_src5(), 1);
+var import_sdk_metrics2 = __toESM(require_src5(), 1);
 var import_core5 = __toESM(require_src2(), 1);
-var import_resources = __toESM(require_src3(), 1);
+var import_resources2 = __toESM(require_src3(), 1);
 var import_grpc_js = __toESM(require_src8(), 1);
 var import_exporter_trace_otlp_grpc = __toESM(require_src12(), 1);
 var import_exporter_metrics_otlp_grpc = __toESM(require_src14(), 1);
@@ -43086,11 +43420,550 @@ var import_exporter_metrics_otlp_grpc = __toESM(require_src14(), 1);
 // src/probe-version.generated.ts
 var PROBE_VERSION = "1.0.2";
 
+// src/metrics/types.ts
+var METRIC_NAMES = {
+  callCount: "genai_call_count",
+  callErrors: "genai_call_errors_count",
+  durationSum: "genai_call_duration_seconds_sum",
+  durationBucket: "genai_call_duration_seconds_bucket",
+  ttftSum: "genai_time_to_first_token_seconds_sum",
+  ttftBucket: "genai_time_to_first_token_seconds_bucket",
+  tokenUsage: "genai_token_usage_count",
+  activeSessions: "agent_active_sessions",
+  instances: "agent_instances",
+  cpuUtilization: "agent_cpu_utilization_ratio",
+  memoryUtilization: "agent_memory_utilization_ratio"
+};
+var METRIC_DESCRIPTIONS = {
+  [METRIC_NAMES.callCount]: "Number of GenAI calls in the current export interval",
+  [METRIC_NAMES.callErrors]: "Number of failed GenAI calls in the current export interval",
+  [METRIC_NAMES.durationSum]: "Total duration of GenAI calls in the current export interval",
+  [METRIC_NAMES.durationBucket]: "Duration histogram buckets of GenAI calls in the current export interval",
+  [METRIC_NAMES.ttftSum]: "Total time to first token of streaming calls in the current export interval",
+  [METRIC_NAMES.ttftBucket]: "Time to first token histogram buckets of streaming calls in the current export interval",
+  [METRIC_NAMES.tokenUsage]: "LLM token usage in the current export interval",
+  [METRIC_NAMES.activeSessions]: "Number of sessions with a turn in progress",
+  [METRIC_NAMES.instances]: "Number of running agent instances reported by this process",
+  [METRIC_NAMES.cpuUtilization]: "CPU utilization of the agent process, 0 to 1",
+  [METRIC_NAMES.memoryUtilization]: "Memory utilization of the agent process, 0 to 1"
+};
+var CALL_DURATION_BUCKET_BOUNDARIES = [
+  0.01,
+  0.02,
+  0.04,
+  0.08,
+  0.16,
+  0.32,
+  0.64,
+  1.28,
+  2.56,
+  5.12,
+  10.24,
+  20.48,
+  40.96,
+  81.92
+];
+var TTFT_BUCKET_BOUNDARIES = [
+  1e-3,
+  5e-3,
+  0.01,
+  0.02,
+  0.04,
+  0.06,
+  0.08,
+  0.1,
+  0.25,
+  0.5,
+  0.75,
+  1,
+  2.5,
+  5,
+  7.5,
+  10
+];
+var INF_LE = "+Inf";
+var CARDINALITY_OVERFLOW_VALUE = "other";
+var LABELS = {
+  resourceId: "resource_id",
+  resourceType: "resource_type",
+  userId: "user_id",
+  conversationId: "conversation_id",
+  projectId: "agentarts_project_id",
+  probeVersion: "probe_version",
+  spanKind: "span_kind",
+  modelName: "model_name",
+  usageType: "usage_type",
+  errorType: "error_type",
+  le: "le",
+  instance: "instance"
+};
+function formatLe(bound) {
+  return String(bound);
+}
+function bucketIndex(boundaries, value) {
+  for (let i = 0; i < boundaries.length; i++) {
+    if (value <= boundaries[i]) return i;
+  }
+  return boundaries.length;
+}
+function addBucketCount(counts, boundaries, value) {
+  const index = bucketIndex(boundaries, value);
+  for (let i = index; i < counts.length; i++) counts[i] += 1;
+}
+function hasTtft(spanKind) {
+  return spanKind === "AGENT" || spanKind === "LLM";
+}
+
+// src/metrics/aggregator.ts
+function millisToHrTime(ms) {
+  const whole = Math.floor(ms / 1e3);
+  return [whole, Math.round((ms - whole * 1e3) * 1e6)];
+}
+function nowHrTime() {
+  return millisToHrTime(Date.now());
+}
+var CardinalityLimiter = class {
+  constructor(max, overflow = CARDINALITY_OVERFLOW_VALUE) {
+    this.max = max;
+    this.overflow = overflow;
+  }
+  max;
+  overflow;
+  /** 取值 → 最近一次使用的窗口序号（Map 的插入顺序即登记顺序） */
+  lastSeen = /* @__PURE__ */ new Map();
+  overflowCount = 0;
+  /**
+   * 解析某个取值应该上报的实际值。
+   * @param window 当前窗口序号，用于淘汰长期未使用的取值
+   */
+  resolve(value, window2 = 0) {
+    if (value === "" || value === this.overflow || this.max <= 0) return value;
+    if (this.lastSeen.has(value)) {
+      this.lastSeen.set(value, window2);
+      return value;
+    }
+    if (this.lastSeen.size >= this.max) {
+      this.overflowCount += 1;
+      return this.overflow;
+    }
+    this.lastSeen.set(value, window2);
+    return value;
+  }
+  /** 淘汰超过 maxIdleWindows 个窗口未使用的取值 */
+  sweep(currentWindow, maxIdleWindows = 5) {
+    for (const [value, seen] of this.lastSeen) {
+      if (currentWindow - seen > maxIdleWindows) this.lastSeen.delete(value);
+    }
+  }
+  get size() {
+    return this.lastSeen.size;
+  }
+  /** 因容量已满而归并的次数（调试用） */
+  get overflowed() {
+    return this.overflowCount;
+  }
+};
+function seriesKey(identity) {
+  return `${identity.spanKind}\0${identity.modelName}\0${identity.conversationId}\0${identity.userId}`;
+}
+function baseKey(spanKind, modelName) {
+  return `${spanKind}\0${modelName}`;
+}
+function newSeries(identity) {
+  return {
+    ...identity,
+    count: 0,
+    errors: /* @__PURE__ */ new Map(),
+    durationSum: 0,
+    durationBuckets: new Array(CALL_DURATION_BUCKET_BOUNDARIES.length + 1).fill(0),
+    ttftCount: 0,
+    ttftSum: 0,
+    ttftBuckets: new Array(TTFT_BUCKET_BOUNDARIES.length + 1).fill(0),
+    inputTokens: 0,
+    outputTokens: 0
+  };
+}
+function safeNumber(value) {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+}
+var CallMetricsAggregator = class {
+  constructor(options = {}, startTime = nowHrTime()) {
+    this.options = options;
+    this.windowStart = startTime;
+    this.conversationLimiter = new CardinalityLimiter(options.maxConversationCardinality ?? 100);
+    this.userLimiter = new CardinalityLimiter(options.maxUserCardinality ?? 100);
+    for (const spanKind of ["AGENT", "TOOL", "STEP"]) this.registerBaseLabelSet(spanKind, "");
+  }
+  options;
+  window = /* @__PURE__ */ new Map();
+  baseLabelSets = /* @__PURE__ */ new Map();
+  windowStart;
+  conversationLimiter;
+  userLimiter;
+  /** 当前窗口序号：每次 takeWindow 递增 */
+  windowIndex = 0;
+  /** 登记基础 Label 集合（幂等） */
+  registerBaseLabelSet(spanKind, modelName) {
+    const key = baseKey(spanKind, modelName);
+    if (!this.baseLabelSets.has(key)) this.baseLabelSets.set(key, { spanKind, modelName });
+  }
+  /** 记录一次调用（由 coordinator 在调用结束时调用） */
+  record(event) {
+    const spanKind = event.spanKind;
+    const modelName = spanKind === "LLM" ? String(event.modelName ?? "") : "";
+    const identity = {
+      spanKind,
+      modelName,
+      conversationId: this.conversationLimiter.resolve(String(event.conversationId ?? ""), this.windowIndex),
+      userId: this.userLimiter.resolve(String(event.userId ?? ""), this.windowIndex)
+    };
+    const key = seriesKey(identity);
+    let series = this.window.get(key);
+    if (series === void 0) {
+      series = newSeries(identity);
+      this.window.set(key, series);
+    }
+    series.count += 1;
+    if (event.errorType !== void 0) {
+      series.errors.set(event.errorType, (series.errors.get(event.errorType) ?? 0) + 1);
+    }
+    const duration = safeNumber(event.durationSeconds);
+    series.durationSum += duration;
+    addBucketCount(series.durationBuckets, CALL_DURATION_BUCKET_BOUNDARIES, duration);
+    if (hasTtft(spanKind) && event.ttftSeconds !== void 0) {
+      const ttft = safeNumber(event.ttftSeconds);
+      series.ttftCount += 1;
+      series.ttftSum += ttft;
+      addBucketCount(series.ttftBuckets, TTFT_BUCKET_BOUNDARIES, ttft);
+    }
+    if (spanKind === "LLM") {
+      series.inputTokens += Math.round(safeNumber(event.inputTokens));
+      series.outputTokens += Math.round(safeNumber(event.outputTokens));
+    }
+    this.registerBaseLabelSet(spanKind, modelName);
+  }
+  /** 取走当前窗口并开始新窗口（每个上报周期调用一次） */
+  takeWindow(endTime = nowHrTime()) {
+    const snapshot = {
+      startTime: this.windowStart,
+      endTime,
+      series: [...this.window.values()],
+      baseLabelSets: [...this.baseLabelSets.values()]
+    };
+    this.window = /* @__PURE__ */ new Map();
+    this.windowStart = endTime;
+    this.windowIndex += 1;
+    this.conversationLimiter.sweep(this.windowIndex);
+    this.userLimiter.sweep(this.windowIndex);
+    return snapshot;
+  }
+  /** 当前窗口内已累计的 Label 集合数（调试用） */
+  get pendingSeriesCount() {
+    return this.window.size;
+  }
+};
+
+// src/metrics/producer.ts
+init_esm();
+var import_sdk_metrics = __toESM(require_src5(), 1);
+var import_resources = __toESM(require_src3(), 1);
+var INT = ValueType.INT;
+var DOUBLE = ValueType.DOUBLE;
+function seriesAttributes(common, identity) {
+  return {
+    [LABELS.resourceId]: common.resource_id,
+    [LABELS.resourceType]: common.resource_type,
+    [LABELS.userId]: identity.userId,
+    [LABELS.conversationId]: identity.conversationId,
+    [LABELS.projectId]: common.agentarts_project_id,
+    [LABELS.probeVersion]: common.probe_version,
+    [LABELS.spanKind]: identity.spanKind,
+    // model_name 只对 LLM 有值；其余类型按空值聚合
+    [LABELS.modelName]: identity.modelName
+  };
+}
+function pushSeriesPoints(points, common, identity, values) {
+  const attrs = seriesAttributes(common, identity);
+  const ttft = hasTtft(identity.spanKind);
+  points.push({ name: METRIC_NAMES.callCount, value: values.count, attributes: attrs, valueType: INT });
+  for (const [errorType, count] of values.errors) {
+    points.push({
+      name: METRIC_NAMES.callErrors,
+      value: count,
+      attributes: { ...attrs, [LABELS.errorType]: errorType },
+      valueType: INT
+    });
+  }
+  points.push({ name: METRIC_NAMES.durationSum, value: values.durationSum, attributes: attrs, valueType: DOUBLE });
+  for (let i = 0; i < CALL_DURATION_BUCKET_BOUNDARIES.length; i++) {
+    points.push({
+      name: METRIC_NAMES.durationBucket,
+      value: values.durationBuckets[i],
+      attributes: { ...attrs, [LABELS.le]: formatLe(CALL_DURATION_BUCKET_BOUNDARIES[i]) },
+      valueType: INT
+    });
+  }
+  points.push({
+    name: METRIC_NAMES.durationBucket,
+    value: values.durationBuckets[CALL_DURATION_BUCKET_BOUNDARIES.length],
+    attributes: { ...attrs, [LABELS.le]: INF_LE },
+    valueType: INT
+  });
+  if (ttft) {
+    points.push({ name: METRIC_NAMES.ttftSum, value: values.ttftSum, attributes: attrs, valueType: DOUBLE });
+    for (let i = 0; i < TTFT_BUCKET_BOUNDARIES.length; i++) {
+      points.push({
+        name: METRIC_NAMES.ttftBucket,
+        value: values.ttftBuckets[i],
+        attributes: { ...attrs, [LABELS.le]: formatLe(TTFT_BUCKET_BOUNDARIES[i]) },
+        valueType: INT
+      });
+    }
+    points.push({
+      name: METRIC_NAMES.ttftBucket,
+      value: values.ttftBuckets[TTFT_BUCKET_BOUNDARIES.length],
+      attributes: { ...attrs, [LABELS.le]: INF_LE },
+      valueType: INT
+    });
+  }
+  if (identity.spanKind === "LLM") {
+    points.push({
+      name: METRIC_NAMES.tokenUsage,
+      value: values.inputTokens,
+      attributes: { ...attrs, [LABELS.usageType]: "input" },
+      valueType: INT
+    });
+    points.push({
+      name: METRIC_NAMES.tokenUsage,
+      value: values.outputTokens,
+      attributes: { ...attrs, [LABELS.usageType]: "output" },
+      valueType: INT
+    });
+  }
+}
+function accumulatorValues(series) {
+  return {
+    count: series.count,
+    errors: series.errors,
+    durationSum: series.durationSum,
+    durationBuckets: series.durationBuckets,
+    ttftSum: series.ttftSum,
+    ttftBuckets: series.ttftBuckets,
+    inputTokens: series.inputTokens,
+    outputTokens: series.outputTokens
+  };
+}
+function heartbeatValues() {
+  return {
+    count: 0,
+    // 空闲心跳的错误数恒为 0，error_type 取空串
+    errors: [["", 0]],
+    durationSum: 0,
+    durationBuckets: new Array(CALL_DURATION_BUCKET_BOUNDARIES.length + 1).fill(0),
+    ttftSum: 0,
+    ttftBuckets: new Array(TTFT_BUCKET_BOUNDARIES.length + 1).fill(0),
+    inputTokens: 0,
+    outputTokens: 0
+  };
+}
+function identityKey(identity) {
+  return `${identity.spanKind}\0${identity.modelName}\0${identity.conversationId}\0${identity.userId}`;
+}
+function buildWindowMetrics(snapshot, common, heartbeatUserId) {
+  const points = [];
+  const activeIdentities = /* @__PURE__ */ new Set();
+  for (const series of snapshot.series) {
+    activeIdentities.add(identityKey(series));
+    pushSeriesPoints(points, common, series, accumulatorValues(series));
+  }
+  for (const base of heartbeatIdentities(snapshot.baseLabelSets, heartbeatUserId)) {
+    if (activeIdentities.has(identityKey(base))) continue;
+    pushSeriesPoints(points, common, base, heartbeatValues());
+  }
+  return groupGaugeMetrics(points, snapshot.startTime, snapshot.endTime);
+}
+function heartbeatIdentities(base, userId) {
+  return base.map((set) => ({
+    spanKind: set.spanKind,
+    modelName: set.modelName,
+    conversationId: "",
+    userId
+  }));
+}
+function buildStateMetrics(common, userId, state, sample, startTime, endTime) {
+  const base = {
+    [LABELS.resourceId]: common.resource_id,
+    [LABELS.resourceType]: common.resource_type,
+    [LABELS.userId]: userId,
+    [LABELS.conversationId]: "",
+    [LABELS.projectId]: common.agentarts_project_id,
+    [LABELS.probeVersion]: common.probe_version
+  };
+  const withInstance = { ...base, [LABELS.instance]: state.sampler.instanceId };
+  const points = [
+    {
+      name: METRIC_NAMES.activeSessions,
+      value: Math.max(0, Math.trunc(state.activeSessions())),
+      attributes: base,
+      valueType: INT
+    },
+    // 单个插件进程只能感知自己：每实例上报 1，由平台按 resource_id / user_id 求和
+    { name: METRIC_NAMES.instances, value: 1, attributes: base, valueType: INT }
+  ];
+  if (sample.cpuRatio !== null) {
+    points.push({
+      name: METRIC_NAMES.cpuUtilization,
+      value: sample.cpuRatio,
+      attributes: withInstance,
+      valueType: DOUBLE
+    });
+  }
+  if (sample.memoryRatio !== null) {
+    points.push({
+      name: METRIC_NAMES.memoryUtilization,
+      value: sample.memoryRatio,
+      attributes: withInstance,
+      valueType: DOUBLE
+    });
+  }
+  return groupGaugeMetrics(points, startTime, endTime);
+}
+function groupGaugeMetrics(points, startTime, endTime) {
+  const grouped = /* @__PURE__ */ new Map();
+  for (const point of points) {
+    let bucket = grouped.get(point.name);
+    if (bucket === void 0) {
+      bucket = [];
+      grouped.set(point.name, bucket);
+    }
+    bucket.push(point);
+  }
+  const metrics2 = [];
+  for (const [name, bucket] of grouped) {
+    const data = {
+      descriptor: {
+        name,
+        description: METRIC_DESCRIPTIONS[name] ?? name,
+        unit: "",
+        valueType: bucket[0].valueType
+      },
+      aggregationTemporality: import_sdk_metrics.AggregationTemporality.CUMULATIVE,
+      dataPointType: import_sdk_metrics.DataPointType.GAUGE,
+      dataPoints: bucket.map((point) => ({
+        startTime,
+        endTime,
+        attributes: point.attributes,
+        value: point.value
+      }))
+    };
+    metrics2.push(data);
+  }
+  return metrics2;
+}
+var GenaiMetricProducer = class {
+  constructor(options) {
+    this.options = options;
+    this.scope = options.scope ?? { name: "agentarts-instrumentation-dsh" };
+  }
+  options;
+  scope;
+  startedAt = nowHrTime();
+  async collect() {
+    const endTime = nowHrTime();
+    try {
+      const snapshot = this.options.aggregator.takeWindow(endTime);
+      const metrics2 = buildWindowMetrics(snapshot, this.options.commonLabels, this.options.userId);
+      const state = this.options.state;
+      if (state) {
+        metrics2.push(
+          ...buildStateMetrics(
+            this.options.commonLabels,
+            this.options.userId,
+            state,
+            state.sampler.sample(),
+            this.startedAt,
+            endTime
+          )
+        );
+      }
+      return {
+        resourceMetrics: {
+          // 资源信息由 MeterProvider 提供，这里只需占位（reader 合并时取 SDK 的 Resource）
+          resource: EMPTY_RESOURCE,
+          scopeMetrics: [{ scope: this.scope, metrics: metrics2 }]
+        },
+        errors: []
+      };
+    } catch (error) {
+      return {
+        resourceMetrics: { resource: EMPTY_RESOURCE, scopeMetrics: [] },
+        errors: [error]
+      };
+    }
+  }
+};
+var EMPTY_RESOURCE = (0, import_resources.emptyResource)();
+
+// src/metrics/state.ts
+import * as os2 from "node:os";
+function clampRatio(value) {
+  if (!Number.isFinite(value)) return null;
+  return Math.min(1, Math.max(0, value));
+}
+var StateMetricsSampler = class {
+  constructor(scope = "process", startedAtMs = Date.now()) {
+    this.scope = scope;
+    this.startedAtMs = startedAtMs;
+    this.instanceId = `dsh-${process.pid}-${startedAtMs}`;
+  }
+  scope;
+  startedAtMs;
+  previous = null;
+  /** 本进程的实例标识：用于区分同一用户同时运行的多个 DSH 进程（如 desktop 与 web） */
+  instanceId;
+  /** 采样一次；两次采样之间取差分，首次采样回退为「自进程启动 / 自开机以来的平均值」 */
+  sample() {
+    const now = Date.now();
+    const cores = Math.max(1, os2.cpus().length || 1);
+    const usage = process.cpuUsage();
+    const processCpuUs = usage.user + usage.system;
+    let systemBusyMs = 0;
+    let systemTotalMs = 0;
+    if (this.scope === "system") {
+      for (const cpu of os2.cpus()) {
+        const t = cpu.times;
+        systemBusyMs += t.user + t.nice + t.sys + t.irq;
+        systemTotalMs += t.user + t.nice + t.sys + t.idle + t.irq;
+      }
+    }
+    const previous = this.previous;
+    this.previous = { timeMs: now, processCpuUs, systemBusyMs, systemTotalMs };
+    let cpuRatio;
+    if (this.scope === "system") {
+      cpuRatio = previous && now > previous.timeMs && systemTotalMs > previous.systemTotalMs ? (systemBusyMs - previous.systemBusyMs) / (systemTotalMs - previous.systemTotalMs) : systemTotalMs > 0 ? systemBusyMs / systemTotalMs : null;
+    } else {
+      const elapsedMs = previous && now > previous.timeMs ? now - previous.timeMs : Math.max(1, process.uptime() * 1e3);
+      const usedUs = previous ? processCpuUs - previous.processCpuUs : processCpuUs;
+      cpuRatio = usedUs / (elapsedMs * 1e3 * cores);
+    }
+    const totalBytes = os2.totalmem();
+    let memoryRatio;
+    if (this.scope === "system") {
+      memoryRatio = totalBytes > 0 ? (totalBytes - os2.freemem()) / totalBytes : null;
+    } else {
+      memoryRatio = totalBytes > 0 ? process.memoryUsage().rss / totalBytes : null;
+    }
+    return { cpuRatio: clampRatio(cpuRatio), memoryRatio: clampRatio(memoryRatio) };
+  }
+};
+
 // src/otel-reporter.ts
 var tracerProvider = null;
 var meterProvider = null;
 var tracer = null;
-var metricInstruments = null;
+var legacyInstruments = null;
+var callMetrics = null;
+var activeSessionsSupplier = null;
 var captureContentEnabled = true;
 function setCaptureContentEnabled(enabled) {
   captureContentEnabled = enabled;
@@ -43153,6 +44026,68 @@ function resolveExportMaxBytes(raw = process.env.AGENTARTS_EXPORT_MAX_BYTES) {
     return DEFAULT_MAX_EXPORT_BYTES;
   }
   return Math.floor(parsed);
+}
+var DEFAULT_MAX_EXPORT_DATA_POINTS = 5e3;
+function resolveExportMaxDataPoints(raw = process.env.AGENTARTS_EXPORT_MAX_DATA_POINTS) {
+  if (raw === void 0 || raw.trim() === "") return DEFAULT_MAX_EXPORT_DATA_POINTS;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 100) {
+    logError(
+      `[agentarts-dsh] invalid AGENTARTS_EXPORT_MAX_DATA_POINTS "${raw}", using ${DEFAULT_MAX_EXPORT_DATA_POINTS}`
+    );
+    return DEFAULT_MAX_EXPORT_DATA_POINTS;
+  }
+  return Math.floor(parsed);
+}
+function countDataPoints(metrics2) {
+  let total = 0;
+  for (const scopeMetrics of metrics2.scopeMetrics ?? []) {
+    for (const metric of scopeMetrics.metrics ?? []) total += metric.dataPoints?.length ?? 0;
+  }
+  return total;
+}
+function splitResourceMetricsByDataPoints(metrics2, maxPoints) {
+  if (!(maxPoints > 0) || countDataPoints(metrics2) <= maxPoints) return [metrics2];
+  const chunks = [];
+  let currentScopes = [];
+  let currentCount = 0;
+  const flush = () => {
+    const filled = currentScopes.filter((scope) => scope.metrics.length > 0);
+    if (filled.length > 0) chunks.push({ resource: metrics2.resource, scopeMetrics: filled });
+    currentScopes = [];
+    currentCount = 0;
+  };
+  for (const scopeMetrics of metrics2.scopeMetrics ?? []) {
+    let bucket;
+    const ensureBucket = () => {
+      if (!bucket) {
+        bucket = [];
+        currentScopes.push({ scope: scopeMetrics.scope, metrics: bucket });
+      }
+      return bucket;
+    };
+    for (const metric of scopeMetrics.metrics ?? []) {
+      const total = metric.dataPoints?.length ?? 0;
+      if (total === 0) {
+        ensureBucket().push(metric);
+        continue;
+      }
+      let offset = 0;
+      while (offset < total) {
+        if (currentCount >= maxPoints) {
+          flush();
+          bucket = void 0;
+        }
+        const take = Math.min(maxPoints - currentCount, total - offset);
+        const dataPoints = metric.dataPoints.slice(offset, offset + take);
+        ensureBucket().push(take === total ? metric : { ...metric, dataPoints });
+        currentCount += take;
+        offset += take;
+      }
+    }
+  }
+  flush();
+  return chunks;
 }
 function estimateSpanBytes(span) {
   try {
@@ -43219,7 +44154,7 @@ function buildServiceName(resourceId) {
   const id = String(resourceId ?? "").trim();
   return `${SERVICE_NAME_PREFIX}.${id === "" ? "default" : id}.default`;
 }
-function initOtel(config) {
+function initOtel(config, options = {}) {
   ensureContextManager();
   const apmEnabled = config.agentarts_agentops_otel_agent_apm_enable === true;
   const aomEnabled = config.agentarts_agentops_otel_agent_aom_enable === true;
@@ -43227,6 +44162,7 @@ function initOtel(config) {
     log("[agentarts-dsh] OTel disabled (both APM and AOM are off)");
     return;
   }
+  const settings = resolveMetricsSettings({ metrics: config.metrics });
   diag2.setLogger(
     {
       debug: (msg, ...args) => log("[agentarts-dsh] [OTel]", msg, ...args),
@@ -43245,10 +44181,19 @@ function initOtel(config) {
     aomEndpoint: config.agentarts_agentops_aom_exporter_endpoint,
     resourceId: config.agent_resource_id,
     resourceType: config.resource_type || DEFAULT_RESOURCE_TYPE,
-    promId: config.agentarts_agentops_aom_prometheus_id
+    promId: config.agentarts_agentops_aom_prometheus_id,
+    projectId: config.agentarts_project_id,
+    metrics: {
+      exportIntervalSeconds: settings.exportIntervalSeconds,
+      legacyMetrics: settings.legacyMetrics,
+      stateMetrics: settings.stateMetrics,
+      stateScope: settings.stateScope,
+      maxConversationCardinality: settings.maxConversationCardinality,
+      maxUserCardinality: settings.maxUserCardinality
+    }
   });
   const serviceName = buildServiceName(config.agent_resource_id);
-  const resource = (0, import_resources.resourceFromAttributes)({
+  const resource = (0, import_resources2.resourceFromAttributes)({
     "service.name": serviceName,
     "gen_ai.resource.id": config.agent_resource_id,
     "gen_ai.resource.type": config.resource_type || DEFAULT_RESOURCE_TYPE,
@@ -43337,183 +44282,202 @@ function initOtel(config) {
         timeoutMillis: EXPORT_TIMEOUT_MS
       });
       const origMetricExport = metricExporter.export.bind(metricExporter);
+      const maxExportDataPoints = resolveExportMaxDataPoints();
       metricExporter.export = (metrics2, callback) => {
-        let totalDataPoints = 0;
+        const totalDataPoints = countDataPoints(metrics2);
         const metricNames = [];
-        const collectDetails = isDebugEnabled();
-        const skillMetricDetails = [];
-        const allMetricDetails = [];
-        const tokenCounterDetails = [];
-        if (metrics2?.scopeMetrics) {
-          for (const sm of metrics2.scopeMetrics) {
-            for (const m of sm.metrics || []) {
-              const name = m.descriptor?.name || "unknown";
-              metricNames.push(name);
-              const dpCount = m.dataPoints?.length || 0;
-              totalDataPoints += dpCount;
-              if (!collectDetails) continue;
-              const dataPoints = m.dataPoints || [];
-              dataPoints.forEach((dp, idx) => {
-                allMetricDetails.push({
-                  metricName: name,
-                  index: idx,
-                  value: dp.value,
-                  startTime: dp.startTime,
-                  endTime: dp.endTime,
-                  attributes: dp.attributes
-                });
-              });
-              if (name.includes("skill")) {
-                dataPoints.forEach((dp, idx) => {
-                  skillMetricDetails.push({
-                    metricName: name,
-                    index: idx,
-                    value: dp.value,
-                    startTime: dp.startTime,
-                    endTime: dp.endTime,
-                    attributes: dp.attributes
-                  });
-                });
-              }
-              if (name.includes("tokens") || name === "gen_ai.total.requests") {
-                dataPoints.forEach((dp, idx) => {
-                  tokenCounterDetails.push({
-                    metric: name,
-                    cumulativeValue: dp.value,
-                    attributes: dp.attributes
-                  });
-                });
-              }
-            }
-          }
+        for (const sm of metrics2?.scopeMetrics ?? []) {
+          for (const m of sm.metrics ?? []) metricNames.push(m.descriptor?.name || "unknown");
         }
-        exportWithRetry(
-          origMetricExport,
-          metrics2,
-          callback,
-          "AOM (Metrics)",
-          () => ({ totalDataPoints, endpoint: aomEndpoint, metricNames: metricNames.join(", ") }),
-          () => {
-            if (tokenCounterDetails.length > 0) {
-              logDebug("[agentarts-dsh] AOM Token/Request Counter values:", tokenCounterDetails);
-            }
-            if (allMetricDetails.length > 0) {
-              logDebug("[agentarts-dsh] AOM All Metric Details:", {
-                count: allMetricDetails.length,
-                details: allMetricDetails
-              });
-            }
-            if (skillMetricDetails.length > 0) {
-              logDebug("[agentarts-dsh] AOM Skill Metric Details:", {
-                count: skillMetricDetails.length,
-                details: skillMetricDetails
+        const describe = (chunk) => ({
+          totalDataPoints,
+          chunk,
+          endpoint: aomEndpoint,
+          metricNames: metricNames.join(", ")
+        });
+        const describeDetails = () => {
+          if (!isDebugEnabled()) return;
+          const details = [];
+          for (const sm of metrics2?.scopeMetrics ?? []) {
+            for (const m of sm.metrics ?? []) {
+              const name = m.descriptor?.name || "unknown";
+              (m.dataPoints ?? []).forEach((dp, idx) => {
+                details.push({ metricName: name, index: idx, value: dp.value, attributes: dp.attributes });
               });
             }
           }
-        );
+          if (details.length > 0) logDebug("[agentarts-dsh] AOM Metric Details:", { count: details.length, details });
+        };
+        const chunks = splitResourceMetricsByDataPoints(metrics2, maxExportDataPoints);
+        if (chunks.length <= 1) {
+          exportWithRetry(origMetricExport, metrics2, callback, "AOM (Metrics)", () => describe(), describeDetails);
+          return;
+        }
+        log("[agentarts-dsh] AOM (Metrics) splitting export by data points", {
+          totalDataPoints,
+          chunks: chunks.length,
+          maxExportDataPoints
+        });
+        let index = 0;
+        const sendNext = () => {
+          if (index >= chunks.length) {
+            callback({ code: import_core5.ExportResultCode.SUCCESS });
+            return;
+          }
+          const chunk = chunks[index];
+          index += 1;
+          exportWithRetry(
+            origMetricExport,
+            chunk,
+            (result) => {
+              if (result.code !== import_core5.ExportResultCode.SUCCESS) {
+                callback(result);
+                return;
+              }
+              sendNext();
+            },
+            "AOM (Metrics)",
+            () => describe(`${index}/${chunks.length}`),
+            index === 1 ? describeDetails : void 0
+          );
+        };
+        sendNext();
       };
-      const metricReader = new import_sdk_metrics.PeriodicExportingMetricReader({
-        exporter: metricExporter,
-        exportIntervalMillis: 6e4
+      callMetrics = new CallMetricsAggregator({
+        maxConversationCardinality: settings.maxConversationCardinality,
+        maxUserCardinality: settings.maxUserCardinality
       });
-      meterProvider = new import_sdk_metrics.MeterProvider({
+      const producer = new GenaiMetricProducer({
+        commonLabels: {
+          resource_id: config.agent_resource_id ?? "",
+          resource_type: config.resource_type || DEFAULT_RESOURCE_TYPE,
+          agentarts_project_id: config.agentarts_project_id ?? "",
+          probe_version: PROBE_VERSION
+        },
+        userId: options.userId ?? "",
+        aggregator: callMetrics,
+        scope: { name: SCOPE_NAME, version: PROBE_VERSION },
+        state: settings.stateMetrics ? {
+          sampler: new StateMetricsSampler(settings.stateScope),
+          activeSessions: () => activeSessionsSupplier?.() ?? 0
+        } : void 0
+      });
+      const metricReader = new import_sdk_metrics2.PeriodicExportingMetricReader({
+        exporter: metricExporter,
+        exportIntervalMillis: settings.exportIntervalSeconds * 1e3,
+        // 指标全部由自定义 producer 产出：周期增量 Gauge，直接构造数据点，
+        // 不受 SDK 仪表的基数上限与「曾观测序列持续重发」限制
+        metricProducers: [producer]
+      });
+      meterProvider = new import_sdk_metrics2.MeterProvider({
         resource,
         readers: [metricReader]
       });
-      const meter = meterProvider.getMeter(SCOPE_NAME, PROBE_VERSION);
-      metricInstruments = {
-        // LLM metrics
-        inputTokens: meter.createCounter("gen_ai.usage.input_tokens", { description: "Number of input tokens" }),
-        outputTokens: meter.createCounter("gen_ai.usage.output_tokens", { description: "Number of output tokens" }),
-        totalRequests: meter.createCounter("gen_ai.total.requests", { description: "Number of requests to GenAI" }),
-        llmDuration: meter.createHistogram("gen_ai.client.operation.duration", {
-          description: "Time to successful call LLM",
-          unit: "s",
-          advice: { explicitBucketBoundaries: DURATION_HISTOGRAM_BUCKETS }
-        }),
-        // 诊断别名：直接上报 agent-ops 查询名 gen_ai_client_operation_duration_seconds
-        //（若模型平均耗时 Top5 由此别名生效 → 证明 AOM 对 operation.duration 未自动加 seconds 后缀）
-        llmDurationSeconds: meter.createHistogram("gen_ai_client_operation_duration_seconds", {
-          description: "Time to successful call LLM (underscore alias)",
-          unit: "s",
-          advice: { explicitBucketBoundaries: DURATION_HISTOGRAM_BUCKETS }
-        }),
-        ttft: meter.createHistogram("gen_ai.server.time_to_first_token", { description: "Time to first token", unit: "s" }),
-        // 下划线别名：AOM 对带点 Histogram 不自动加 _seconds 后缀（opencode 2026-10-12 验证），
-        // 平台查询名 gen_ai_server_time_to_first_token_seconds 依赖此别名（对齐 llama metrics.py L35-40）
-        ttftSeconds: meter.createHistogram("gen_ai_server_time_to_first_token_seconds", {
-          description: "Time to first token (underscore alias)",
-          unit: "s"
-        }),
-        tbt: meter.createHistogram("gen_ai.server.time_per_output_token", { description: "Time per output token", unit: "s" }),
-        // Agent/workflow metrics
-        totalAgentRequests: meter.createCounter("total.requests", { description: "Number of requests count processed" }),
-        agentDuration: meter.createHistogram("client.operation.duration", {
-          description: "Time to successful responses",
-          unit: "s"
-        }),
-        // 下划线别名：平台查询名 client_operation_duration_seconds（对齐 llama metrics.py L54-59）
-        agentDurationSeconds: meter.createHistogram("client_operation_duration_seconds", {
-          description: "Time to successful responses (underscore alias)",
-          unit: "s",
-          advice: { explicitBucketBoundaries: DURATION_HISTOGRAM_BUCKETS }
-        }),
-        // Synchronous Gauges (matching Python reference's meter.create_gauge)
-        usageStatusGauge: meter.createGauge("gen_ai.usage.status", {
-          description: "Status of processed",
-          unit: "1"
-        }),
-        sessionCountGauge: meter.createGauge("gen_ai.session.count", {
-          description: "Number of session count processed",
-          unit: "1"
-        }),
-        // Tool metrics
-        toolCallTotal: meter.createCounter("gen_ai.client.tool_call.total", { description: "Number of tool call requests" }),
-        toolCallDuration: meter.createHistogram("gen_ai.client.tool_call.duration", {
-          description: "Duration of tool call requests",
-          unit: "s",
-          advice: { explicitBucketBoundaries: DURATION_HISTOGRAM_BUCKETS }
-        }),
-        // 下划线别名：平台查询名 gen_ai_client_tool_call_duration_seconds（对齐 llama metrics.py L83-88）
-        toolCallDurationSeconds: meter.createHistogram("gen_ai_client_tool_call_duration_seconds", {
-          description: "Duration of tool call requests (underscore alias)",
-          unit: "s",
-          advice: { explicitBucketBoundaries: DURATION_HISTOGRAM_BUCKETS }
-        }),
-        toolCallInputTokens: meter.createCounter("gen_ai.client.tool_call.input_tokens", {
-          description: "Number of input tokens in tool call requests"
-        }),
-        toolCallOutputTokens: meter.createCounter("gen_ai.client.tool_call.output_tokens", {
-          description: "Number of output tokens in tool call requests"
-        }),
-        // Skill metrics
-        skillCallCount: meter.createCounter("gen_ai.skill.call.count", { description: "Number of tool call skills", unit: "1" }),
-        skillDuration: meter.createHistogram("gen_ai.skill.duration", {
-          description: "Duration of tool call skills",
-          unit: "s",
-          advice: { explicitBucketBoundaries: DURATION_HISTOGRAM_BUCKETS }
-        }),
-        // 下划线别名：平台查询名 gen_ai_skill_duration_seconds（对齐 llama metrics.py L96-101）
-        skillDurationSeconds: meter.createHistogram("gen_ai_skill_duration_seconds", {
-          description: "Duration of tool call skills (underscore alias)",
-          unit: "s",
-          advice: { explicitBucketBoundaries: DURATION_HISTOGRAM_BUCKETS }
-        }),
-        skillErrorCount: meter.createCounter("gen_ai.skill.error.count", { description: "Number of failed skill calls", unit: "1" }),
-        // 下划线命名副本：值与 gen_ai.skill.call.count 完全一致，用于验证 AOM 指标名转换规则
-        skillCallCountTotal: meter.createCounter("gen_ai_skill_call_count_total", {
-          description: "Number of tool call skills (underscore alias)",
-          unit: "1"
-        })
-      };
+      if (settings.legacyMetrics) {
+        legacyInstruments = createLegacyInstruments(meterProvider.getMeter(SCOPE_NAME, PROBE_VERSION));
+      }
       log("[agentarts-dsh] AOM (Metrics) initialized", {
         endpoint: aomEndpoint,
-        protocol: "gRPC"
+        protocol: "gRPC",
+        exportIntervalSeconds: settings.exportIntervalSeconds,
+        legacyMetrics: settings.legacyMetrics,
+        stateMetrics: settings.stateMetrics,
+        stateScope: settings.stateScope,
+        maxConversationCardinality: settings.maxConversationCardinality,
+        maxUserCardinality: settings.maxUserCardinality,
+        maxExportDataPoints
       });
     } catch (error) {
       logError("[agentarts-dsh] AOM init failed:", error);
     }
   }
+}
+function createLegacyInstruments(meter) {
+  return {
+    // LLM metrics
+    inputTokens: meter.createCounter("gen_ai.usage.input_tokens", { description: "Number of input tokens" }),
+    outputTokens: meter.createCounter("gen_ai.usage.output_tokens", { description: "Number of output tokens" }),
+    totalRequests: meter.createCounter("gen_ai.total.requests", { description: "Number of requests to GenAI" }),
+    llmDuration: meter.createHistogram("gen_ai.client.operation.duration", {
+      description: "Time to successful call LLM",
+      unit: "s",
+      advice: { explicitBucketBoundaries: DURATION_HISTOGRAM_BUCKETS }
+    }),
+    // 诊断别名：直接上报 agent-ops 查询名 gen_ai_client_operation_duration_seconds
+    //（若模型平均耗时 Top5 由此别名生效 → 证明 AOM 对 operation.duration 未自动加 seconds 后缀）
+    llmDurationSeconds: meter.createHistogram("gen_ai_client_operation_duration_seconds", {
+      description: "Time to successful call LLM (underscore alias)",
+      unit: "s",
+      advice: { explicitBucketBoundaries: DURATION_HISTOGRAM_BUCKETS }
+    }),
+    ttft: meter.createHistogram("gen_ai.server.time_to_first_token", { description: "Time to first token", unit: "s" }),
+    // 下划线别名：AOM 对带点 Histogram 不自动加 _seconds 后缀（opencode 2026-10-12 验证），
+    // 平台查询名 gen_ai_server_time_to_first_token_seconds 依赖此别名（对齐 llama metrics.py L35-40）
+    ttftSeconds: meter.createHistogram("gen_ai_server_time_to_first_token_seconds", {
+      description: "Time to first token (underscore alias)",
+      unit: "s"
+    }),
+    tbt: meter.createHistogram("gen_ai.server.time_per_output_token", { description: "Time per output token", unit: "s" }),
+    // Agent/workflow metrics
+    totalAgentRequests: meter.createCounter("total.requests", { description: "Number of requests count processed" }),
+    agentDuration: meter.createHistogram("client.operation.duration", {
+      description: "Time to successful responses",
+      unit: "s"
+    }),
+    // 下划线别名：平台查询名 client_operation_duration_seconds（对齐 llama metrics.py L54-59）
+    agentDurationSeconds: meter.createHistogram("client_operation_duration_seconds", {
+      description: "Time to successful responses (underscore alias)",
+      unit: "s",
+      advice: { explicitBucketBoundaries: DURATION_HISTOGRAM_BUCKETS }
+    }),
+    // Synchronous Gauges (matching Python reference's meter.create_gauge)
+    usageStatusGauge: meter.createGauge("gen_ai.usage.status", {
+      description: "Status of processed",
+      unit: "1"
+    }),
+    sessionCountGauge: meter.createGauge("gen_ai.session.count", {
+      description: "Number of session count processed",
+      unit: "1"
+    }),
+    // Tool metrics
+    toolCallTotal: meter.createCounter("gen_ai.client.tool_call.total", { description: "Number of tool call requests" }),
+    toolCallDuration: meter.createHistogram("gen_ai.client.tool_call.duration", {
+      description: "Duration of tool call requests",
+      unit: "s",
+      advice: { explicitBucketBoundaries: DURATION_HISTOGRAM_BUCKETS }
+    }),
+    // 下划线别名：平台查询名 gen_ai_client_tool_call_duration_seconds（对齐 llama metrics.py L83-88）
+    toolCallDurationSeconds: meter.createHistogram("gen_ai_client_tool_call_duration_seconds", {
+      description: "Duration of tool call requests (underscore alias)",
+      unit: "s",
+      advice: { explicitBucketBoundaries: DURATION_HISTOGRAM_BUCKETS }
+    }),
+    toolCallInputTokens: meter.createCounter("gen_ai.client.tool_call.input_tokens", {
+      description: "Number of input tokens in tool call requests"
+    }),
+    toolCallOutputTokens: meter.createCounter("gen_ai.client.tool_call.output_tokens", {
+      description: "Number of output tokens in tool call requests"
+    }),
+    // Skill metrics
+    skillCallCount: meter.createCounter("gen_ai.skill.call.count", { description: "Number of tool call skills", unit: "1" }),
+    skillDuration: meter.createHistogram("gen_ai.skill.duration", {
+      description: "Duration of tool call skills",
+      unit: "s",
+      advice: { explicitBucketBoundaries: DURATION_HISTOGRAM_BUCKETS }
+    }),
+    // 下划线别名：平台查询名 gen_ai_skill_duration_seconds（对齐 llama metrics.py L96-101）
+    skillDurationSeconds: meter.createHistogram("gen_ai_skill_duration_seconds", {
+      description: "Duration of tool call skills (underscore alias)",
+      unit: "s",
+      advice: { explicitBucketBoundaries: DURATION_HISTOGRAM_BUCKETS }
+    }),
+    skillErrorCount: meter.createCounter("gen_ai.skill.error.count", { description: "Number of failed skill calls", unit: "1" }),
+    // 下划线命名副本：值与 gen_ai.skill.call.count 完全一致，用于验证 AOM 指标名转换规则
+    skillCallCountTotal: meter.createCounter("gen_ai_skill_call_count_total", {
+      description: "Number of tool call skills (underscore alias)",
+      unit: "1"
+    })
+  };
 }
 function resolveRootSpanName(explicitAgentName, isSubagent) {
   if (explicitAgentName && explicitAgentName.length > 0) return `invoke_agent ${explicitAgentName}`;
@@ -43553,7 +44517,7 @@ function beginRootSpan(startTime, parentContext, agentName2, isSubagent = false)
   }
 }
 function reportEvents(events, handle) {
-  if (!tracer && !metricInstruments) return void 0;
+  if (!tracer && !legacyInstruments) return void 0;
   if (events.length === 0) return void 0;
   try {
     const typeCounts = {};
@@ -43648,23 +44612,23 @@ function processTurn(turnId, events, handle) {
       logError("[agentarts-dsh] OTel root agent span creation failed:", { turnId, error });
     }
   }
-  if (metricInstruments && otherEvent) {
+  if (legacyInstruments && otherEvent) {
     try {
       const userId = String(otherEvent["user.id"] || "");
       if (userId) {
         const statusAttrs = buildUsageStatusAttrs(otherEvent);
-        metricInstruments.usageStatusGauge.record(1, statusAttrs);
+        legacyInstruments.usageStatusGauge.record(1, statusAttrs);
         log("[agentarts-dsh] OTel usage status gauge recorded:", { userId, attrs: statusAttrs });
       }
       const genAttrs = buildGenerationAttrs(otherEvent);
-      metricInstruments.totalAgentRequests.add(1, genAttrs);
+      legacyInstruments.totalAgentRequests.add(1, genAttrs);
       const turnStartMs = nanoToMs(otherEvent.time_unix_nano);
       const turnEndMs = nanoToMs(events[events.length - 1].time_unix_nano);
       const turnDurationS = (turnEndMs - turnStartMs) / 1e3;
       if (turnDurationS > 0) {
-        metricInstruments.agentDuration.record(turnDurationS, genAttrs);
-        if (metricInstruments.agentDurationSeconds) {
-          metricInstruments.agentDurationSeconds.record(turnDurationS, genAttrs);
+        legacyInstruments.agentDuration.record(turnDurationS, genAttrs);
+        if (legacyInstruments.agentDurationSeconds) {
+          legacyInstruments.agentDurationSeconds.record(turnDurationS, genAttrs);
         }
       }
       log("[agentarts-dsh] OTel agent metrics recorded:", { turnId, turnDurationS });
@@ -43814,17 +44778,17 @@ function processTurn(turnId, events, handle) {
   } else {
     processAll();
   }
-  if (metricInstruments && otherEvent && intentSkillName) {
+  if (legacyInstruments && otherEvent && intentSkillName) {
     try {
       const skillAttrs = buildSkillMetricAttrs(otherEvent, intentSkillName);
-      metricInstruments.skillCallCount.add(1, skillAttrs);
-      metricInstruments.skillCallCountTotal.add(1, skillAttrs);
+      legacyInstruments.skillCallCount.add(1, skillAttrs);
+      legacyInstruments.skillCallCountTotal.add(1, skillAttrs);
       const turnStartNs = Number(otherEvent.time_unix_nano || 0);
       const turnEndNs = events.length > 0 ? Number(events[events.length - 1].time_unix_nano || 0) : 0;
       const turnDurationS = turnEndNs > turnStartNs ? (turnEndNs - turnStartNs) / 1e9 : 0;
-      metricInstruments.skillDuration.record(turnDurationS, skillAttrs);
-      if (metricInstruments.skillDurationSeconds) {
-        metricInstruments.skillDurationSeconds.record(turnDurationS, skillAttrs);
+      legacyInstruments.skillDuration.record(turnDurationS, skillAttrs);
+      if (legacyInstruments.skillDurationSeconds) {
+        legacyInstruments.skillDurationSeconds.record(turnDurationS, skillAttrs);
       }
       log("[agentarts-dsh] OTel intent skill metrics recorded:", {
         turnId,
@@ -43903,7 +44867,7 @@ function rootUsageAttributes(totals) {
 function processLlmSpan(events) {
   const requestEvent = events.find((e) => e["event.name"] === "llm.request");
   const responseEvent = events.find((e) => e["event.name"] === "llm.response");
-  if (!tracer && !metricInstruments) return null;
+  if (!tracer && !legacyInstruments) return null;
   if (!requestEvent && !responseEvent) return null;
   const startTime = requestEvent ? nanoToMs(requestEvent.time_unix_nano) : responseEvent ? nanoToMs(responseEvent.time_unix_nano) : Date.now();
   const endTime = responseEvent ? nanoToMs(responseEvent.time_unix_nano) : startTime;
@@ -43984,47 +44948,47 @@ function processLlmSpan(events) {
       logError("[agentarts-dsh] OTel LLM span creation failed:", { stepId, error });
     }
   }
-  if (metricInstruments && responseEvent) {
+  if (legacyInstruments && responseEvent) {
     try {
       const attrs = buildLLMMetricAttrs(responseEvent);
       const inputTokens = responseEvent["gen_ai.usage.input_tokens"];
       const outputTokens = responseEvent["gen_ai.usage.output_tokens"];
       if (typeof inputTokens === "number") {
-        metricInstruments.inputTokens.add(inputTokens, attrs);
+        legacyInstruments.inputTokens.add(inputTokens, attrs);
       }
       if (typeof outputTokens === "number") {
-        metricInstruments.outputTokens.add(outputTokens, attrs);
+        legacyInstruments.outputTokens.add(outputTokens, attrs);
       }
-      metricInstruments.totalRequests.add(1, attrs);
+      legacyInstruments.totalRequests.add(1, attrs);
       const llmDurationS = (endTime - startTime) / 1e3;
       if (llmDurationS > 0) {
-        metricInstruments.llmDuration.record(llmDurationS, attrs);
-        if (metricInstruments.llmDurationSeconds) {
-          metricInstruments.llmDurationSeconds.record(llmDurationS, attrs);
+        legacyInstruments.llmDuration.record(llmDurationS, attrs);
+        if (legacyInstruments.llmDurationSeconds) {
+          legacyInstruments.llmDurationSeconds.record(llmDurationS, attrs);
         }
       }
       const ttft = responseEvent["gen_ai.response.ttft"];
       if (typeof ttft === "number" && ttft > 0) {
-        metricInstruments.ttft.record(ttft, buildTTOMetricAttrs(responseEvent));
-        if (metricInstruments.ttftSeconds) {
-          metricInstruments.ttftSeconds.record(ttft, buildTTOMetricAttrs(responseEvent));
+        legacyInstruments.ttft.record(ttft, buildTTOMetricAttrs(responseEvent));
+        if (legacyInstruments.ttftSeconds) {
+          legacyInstruments.ttftSeconds.record(ttft, buildTTOMetricAttrs(responseEvent));
         }
       }
       const tbt = responseEvent["gen_ai.response.tbt"];
       if (typeof tbt === "number" && tbt > 0) {
-        metricInstruments.tbt.record(tbt, buildTTOMetricAttrs(responseEvent));
+        legacyInstruments.tbt.record(tbt, buildTTOMetricAttrs(responseEvent));
       }
       log("[agentarts-dsh] OTel LLM metrics recorded:", { stepId, inputTokens, outputTokens, model, llmDurationS, ttft, tbt });
     } catch (error) {
       logError("[agentarts-dsh] OTel LLM metric recording failed:", { stepId, error });
     }
   }
-  if (metricInstruments && requestEvent) {
+  if (legacyInstruments && requestEvent) {
     try {
       const sessionId = String(requestEvent["gen_ai.session.id"] || requestEvent["gen_ai.conversation.id"] || "");
       if (sessionId) {
         const countAttrs = buildSessionCountAttrs(requestEvent);
-        metricInstruments.sessionCountGauge.record(1, countAttrs);
+        legacyInstruments.sessionCountGauge.record(1, countAttrs);
         log("[agentarts-dsh] OTel session count gauge recorded:", { sessionId, attrs: countAttrs });
       }
     } catch (error) {
@@ -44039,7 +45003,7 @@ function processLlmSpan(events) {
 function processToolSpan(events, skipSkillMetrics = false) {
   const callEvent = events.find((e) => e["event.name"] === "tool.call");
   const resultEvent = events.find((e) => e["event.name"] === "tool.result");
-  if (!tracer && !metricInstruments) return;
+  if (!tracer && !legacyInstruments) return;
   if (!callEvent && !resultEvent) return;
   const startTime = callEvent ? nanoToMs(callEvent.time_unix_nano) : resultEvent ? nanoToMs(resultEvent.time_unix_nano) : Date.now();
   const endTime = resultEvent ? nanoToMs(resultEvent.time_unix_nano) : startTime;
@@ -44092,27 +45056,27 @@ function processToolSpan(events, skipSkillMetrics = false) {
       logError("[agentarts-dsh] OTel tool span creation failed:", { toolName, callId, error });
     }
   }
-  if (metricInstruments && callEvent) {
+  if (legacyInstruments && callEvent) {
     try {
       const metricEvent = resultEvent || callEvent;
       const attrs = buildToolMetricAttrs(metricEvent);
-      metricInstruments.toolCallTotal.add(1, attrs);
+      legacyInstruments.toolCallTotal.add(1, attrs);
       const durationMs = resultEvent?.["gen_ai.tool.call.duration"];
       if (typeof durationMs === "number" && durationMs > 0) {
-        metricInstruments.toolCallDuration.record(durationMs / 1e3, attrs);
-        if (metricInstruments.toolCallDurationSeconds) {
-          metricInstruments.toolCallDurationSeconds.record(durationMs / 1e3, attrs);
+        legacyInstruments.toolCallDuration.record(durationMs / 1e3, attrs);
+        if (legacyInstruments.toolCallDurationSeconds) {
+          legacyInstruments.toolCallDurationSeconds.record(durationMs / 1e3, attrs);
         }
       }
       const argsStr = callEvent["gen_ai.tool.call.arguments"];
       if (argsStr) {
         const estimatedInput = Math.ceil(String(argsStr).length / 4);
-        metricInstruments.toolCallInputTokens.add(estimatedInput, attrs);
+        legacyInstruments.toolCallInputTokens.add(estimatedInput, attrs);
       }
       const resultStr = resultEvent?.["gen_ai.tool.call.result"];
       if (resultStr) {
         const estimatedOutput = Math.ceil(String(resultStr).length / 4);
-        metricInstruments.toolCallOutputTokens.add(estimatedOutput, attrs);
+        legacyInstruments.toolCallOutputTokens.add(estimatedOutput, attrs);
       }
       log("[agentarts-dsh] OTel tool metrics recorded:", toolName);
       if (skipSkillMetrics) {
@@ -44130,20 +45094,20 @@ function processToolSpan(events, skipSkillMetrics = false) {
             fullAttrs: skillAttrs
           });
           try {
-            metricInstruments.skillCallCount.add(1, skillAttrs);
+            legacyInstruments.skillCallCount.add(1, skillAttrs);
             log("[agentarts-dsh] OTel skillCallCount.add(1) succeeded for:", skillName2);
           } catch (error) {
             logError("[agentarts-dsh] OTel skillCallCount.add(1) failed:", { skillName: skillName2, error });
           }
           try {
-            metricInstruments.skillCallCountTotal.add(1, skillAttrs);
+            legacyInstruments.skillCallCountTotal.add(1, skillAttrs);
             log("[agentarts-dsh] OTel skillCallCountTotal.add(1) succeeded for:", skillName2);
           } catch (error) {
             logError("[agentarts-dsh] OTel skillCallCountTotal.add(1) failed:", { skillName: skillName2, error });
           }
           if (skillAttrs["gen_ai.call.status"] === false) {
             try {
-              metricInstruments.skillErrorCount.add(1, skillAttrs);
+              legacyInstruments.skillErrorCount.add(1, skillAttrs);
               log("[agentarts-dsh] OTel skillErrorCount.add(1) succeeded for failed skill:", skillName2);
             } catch (error) {
               logError("[agentarts-dsh] OTel skillErrorCount.add(1) failed:", { skillName: skillName2, error });
@@ -44152,9 +45116,9 @@ function processToolSpan(events, skipSkillMetrics = false) {
           if (typeof durationMs === "number" && durationMs > 0) {
             const durationSeconds = durationMs / 1e3;
             try {
-              metricInstruments.skillDuration.record(durationSeconds, skillAttrs);
-              if (metricInstruments.skillDurationSeconds) {
-                metricInstruments.skillDurationSeconds.record(durationSeconds, skillAttrs);
+              legacyInstruments.skillDuration.record(durationSeconds, skillAttrs);
+              if (legacyInstruments.skillDurationSeconds) {
+                legacyInstruments.skillDurationSeconds.record(durationSeconds, skillAttrs);
               }
               log("[agentarts-dsh] OTel skillDuration.record() succeeded:", {
                 skillName: skillName2,
@@ -44194,6 +45158,7 @@ function buildCommonSpanAttrs(event) {
   attrs["probe_version"] = PROBE_VERSION;
   if (event["gen_ai.resource.id"]) attrs["gen_ai.resource.id"] = event["gen_ai.resource.id"];
   if (event["gen_ai.resource.type"]) attrs["gen_ai.resource.type"] = event["gen_ai.resource.type"];
+  if (event["gen_ai.project.id"]) attrs["gen_ai.project.id"] = event["gen_ai.project.id"];
   if (event["gen_ai.call.status"]) attrs["gen_ai.call.status"] = event["gen_ai.call.status"];
   if (event["gen_ai.agent.type"]) attrs["gen_ai.agent.type"] = event["gen_ai.agent.type"];
   if (event["gen_ai.agent.name"]) attrs["gen_ai.agent.name"] = event["gen_ai.agent.name"];
@@ -44382,12 +45347,23 @@ function toGrpcUrl(endpoint) {
   }
   return `http://${ep}`;
 }
+var SHUTDOWN_TIMEOUT_MS = 35e3;
+function shutdownWithTimeout(shutdown, timeoutMillis, label) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} shutdown timed out after ${timeoutMillis}ms`)), timeoutMillis);
+  });
+  return Promise.race([shutdown(), timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
 async function shutdownOtel() {
   const promises2 = [];
   if (tracerProvider) {
     log("[agentarts-dsh] OTel shutting down APM (Traces)...");
+    const provider = tracerProvider;
     promises2.push(
-      tracerProvider.shutdown().then(() => {
+      shutdownWithTimeout(() => provider.shutdown(), SHUTDOWN_TIMEOUT_MS, "APM (Traces)").then(() => {
         tracerProvider = null;
         tracer = null;
         log("[agentarts-dsh] OTel APM shutdown complete");
@@ -44401,19 +45377,33 @@ async function shutdownOtel() {
   if (meterProvider) {
     log("[agentarts-dsh] OTel shutting down AOM (Metrics)...");
     promises2.push(
-      meterProvider.shutdown().then(() => {
+      meterProvider.shutdown({ timeoutMillis: SHUTDOWN_TIMEOUT_MS }).then(() => {
         meterProvider = null;
-        metricInstruments = null;
+        legacyInstruments = null;
+        callMetrics = null;
         log("[agentarts-dsh] OTel AOM shutdown complete");
       }).catch((error) => {
         logError("[agentarts-dsh] OTel AOM shutdown failed:", error);
         meterProvider = null;
-        metricInstruments = null;
+        legacyInstruments = null;
+        callMetrics = null;
       })
     );
   }
+  activeSessionsSupplier = null;
   await Promise.allSettled(promises2);
   log("[agentarts-dsh] OTel shutdown complete");
+}
+function recordCallMetric(event) {
+  if (!callMetrics) return;
+  try {
+    callMetrics.record(event);
+  } catch (error) {
+    logError("[agentarts-dsh] metric recording failed:", error);
+  }
+}
+function setActiveSessionsSupplier(supplier) {
+  activeSessionsSupplier = supplier;
 }
 
 // src/plugin.ts
@@ -44471,16 +45461,21 @@ var DshMetricsPlugin = class {
       dsh.logger.warn(message);
       logError(message);
     }
-    initOtel({
-      ...config.otel,
-      agentarts_agentops_otel_agent_apm_enable: reporting.apmEnabled,
-      agentarts_agentops_otel_agent_aom_enable: reporting.aomEnabled
-    });
+    const userId = config["user.id"] || os3.hostname();
+    initOtel(
+      {
+        ...config.otel,
+        agentarts_agentops_otel_agent_apm_enable: reporting.apmEnabled,
+        agentarts_agentops_otel_agent_aom_enable: reporting.aomEnabled,
+        metrics: config.metrics
+      },
+      { userId }
+    );
     log("[agentarts-dsh] OTel initialized", {
       apm: reporting.apmEnabled,
-      aom: reporting.aomEnabled
+      aom: reporting.aomEnabled,
+      metrics: config.metrics
     });
-    const userId = config["user.id"] || os2.hostname();
     this.coordinator = new DshTraceCoordinator(config, userId, dsh.logger);
     this.coordinator.onTurnStart = (startTime, parentContext, subagentName, isSubagent) => {
       return beginRootSpan(startTime, parentContext, subagentName, isSubagent);
@@ -44490,6 +45485,8 @@ var DshMetricsPlugin = class {
       log("[agentarts-dsh] reporting turn events:", events.length, handle ? "(pre-created root span)" : "");
       return reportEvents(events, handle);
     };
+    this.coordinator.onMetricEvent = recordCallMetric;
+    setActiveSessionsSupplier(() => this.coordinator?.activeTurnCount() ?? 0);
     for (const session of dsh.sessions.list()) this.coordinator.adoptSession(session);
     const reportIssues = (target) => {
       for (const issue of validateConfig(target)) {
@@ -44504,6 +45501,9 @@ var DshMetricsPlugin = class {
         const restartReasons = [];
         if (JSON.stringify(config.otel ?? null) !== JSON.stringify(next.otel ?? null)) {
           restartReasons.push("otel (reporting settings)");
+        }
+        if (JSON.stringify(config.metrics ?? null) !== JSON.stringify(next.metrics ?? null)) {
+          restartReasons.push("metrics (metric export settings)");
         }
         if (config.enabled !== next.enabled) restartReasons.push("enabled");
         if (config.outputDir !== next.outputDir) restartReasons.push("outputDir");

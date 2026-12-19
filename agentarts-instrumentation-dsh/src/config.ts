@@ -28,7 +28,16 @@ const DEFAULT_CONFIG = {
     logRetentionDays: 14 // 日志保留天数：自动删除更早的 plugin-YYYY-MM-DD.log（0 关闭清理）
   },
   // OpenTelemetry 上报配置（默认不启用，需要用户配置）
-  otel: undefined
+  otel: undefined,
+  // 指标（AOM）配置：周期增量 Gauge 的上报周期、基数上限与开关
+  metrics: {
+    exportIntervalSeconds: 60, // 上报周期（秒），规范建议 30 或 60
+    maxConversationCardinality: 100, // conversation_id 基数上限，超限归并为 other（0 表示不限制）
+    maxUserCardinality: 100, // user_id 基数上限，同上
+    legacyMetrics: false, // 过渡期双发旧的累计型指标（gen_ai.* / gen_ai_*）
+    stateMetrics: true, // 上报状态类指标（活跃会话、实例数、CPU、内存）
+    stateScope: "process" // CPU / 内存口径：process（DSH 进程）| system（整机）
+  }
 }
 
 // ── 已知字段表（校验用；新增字段时同步 config.example.json 与安装脚本） ──
@@ -39,6 +48,7 @@ export const KNOWN_ROOT_KEYS = [
   "outputDir",
   "user.id",
   "features",
+  "metrics",
   "otel"
 ] as const
 
@@ -48,6 +58,26 @@ export const KNOWN_FEATURES_KEYS = [
   "linkSubagentTrace",
   "logRetentionDays"
 ] as const
+
+export const KNOWN_METRICS_KEYS = [
+  "exportIntervalSeconds",
+  "maxConversationCardinality",
+  "maxUserCardinality",
+  "legacyMetrics",
+  "stateMetrics",
+  "stateScope"
+] as const
+
+/** metrics 段的布尔键 */
+export const METRICS_BOOLEAN_KEYS = ["legacyMetrics", "stateMetrics"] as const
+/** metrics 段的整数键及其取值范围 */
+export const METRICS_INTEGER_RANGES: Readonly<Record<string, { min: number; max: number }>> = {
+  exportIntervalSeconds: { min: 10, max: 3600 },
+  maxConversationCardinality: { min: 0, max: 100_000 },
+  maxUserCardinality: { min: 0, max: 100_000 }
+}
+/** CPU / 内存口径的合法取值 */
+export const METRICS_STATE_SCOPES = ["process", "system"] as const
 
 export const KNOWN_OTEL_KEYS = [
   "agentarts_agentops_otel_agent_apm_enable",
@@ -199,6 +229,9 @@ function mergeConfig(userConfig: Record<string, any>) {
   if (userConfig.features) {
     merged.features = { ...DEFAULT_CONFIG.features, ...userConfig.features }
   }
+  if (userConfig.metrics) {
+    merged.metrics = { ...DEFAULT_CONFIG.metrics, ...userConfig.metrics }
+  }
   return merged
 }
 
@@ -237,6 +270,9 @@ export const DIRECT_ENV_OTEL_KEYS = KNOWN_OTEL_KEYS.filter(
 /** 支持用同名环境变量覆盖的 features 布尔项（含输入输出采集开关） */
 export const DIRECT_ENV_FEATURE_KEYS = ["debug", "captureMessageContent", "linkSubagentTrace"] as const
 
+/** 支持用配置键名直接覆盖的 metrics 段环境变量 */
+export const DIRECT_ENV_METRICS_KEYS: readonly string[] = KNOWN_METRICS_KEYS
+
 /** 布尔型环境变量解析：true/false/1/0/yes/no（大小写不敏感），无法识别返回 undefined */
 function parseEnvBoolean(raw: string): boolean | undefined {
   switch (raw.trim().toLowerCase()) {
@@ -265,8 +301,10 @@ function parseEnvBoolean(raw: string): boolean | undefined {
 export function applyDirectEnvOverrides(config: Record<string, any>): Record<string, any> {
   const otel = { ...(config.otel ?? {}) }
   const features = { ...(config.features ?? {}) }
+  const metrics = { ...(config.metrics ?? {}) }
   let otelChanged = false
   let featuresChanged = false
+  let metricsChanged = false
 
   for (const key of DIRECT_ENV_OTEL_KEYS) {
     const raw = process.env[key]
@@ -296,10 +334,43 @@ export function applyDirectEnvOverrides(config: Record<string, any>): Record<str
     featuresChanged = true
   }
 
-  if (!otelChanged && !featuresChanged) return config
+  for (const key of DIRECT_ENV_METRICS_KEYS) {
+    const raw = process.env[key]
+    if (raw === undefined || raw === "") continue
+    if ((METRICS_BOOLEAN_KEYS as readonly string[]).includes(key)) {
+      const parsed = parseEnvBoolean(raw)
+      if (parsed === undefined) {
+        console.warn(`[agentarts-dsh] env ${key} expects true/false, got "${raw}"; ignored`)
+        continue
+      }
+      metrics[key] = parsed
+    } else if (key in METRICS_INTEGER_RANGES) {
+      const range = METRICS_INTEGER_RANGES[key]
+      const parsed = Number(raw)
+      if (!Number.isInteger(parsed) || parsed < range.min || parsed > range.max) {
+        console.warn(
+          `[agentarts-dsh] env ${key} expects an integer in [${range.min}, ${range.max}], got "${raw}"; ignored`
+        )
+        continue
+      }
+      metrics[key] = parsed
+    } else if (key === "stateScope") {
+      if (!(METRICS_STATE_SCOPES as readonly string[]).includes(raw.trim())) {
+        console.warn(`[agentarts-dsh] env stateScope expects process|system, got "${raw}"; ignored`)
+        continue
+      }
+      metrics[key] = raw.trim()
+    } else {
+      metrics[key] = raw
+    }
+    metricsChanged = true
+  }
+
+  if (!otelChanged && !featuresChanged && !metricsChanged) return config
   const next: Record<string, any> = { ...config }
   if (otelChanged) next.otel = otel
   if (featuresChanged) next.features = features
+  if (metricsChanged) next.metrics = metrics
   return next
 }
 
@@ -309,7 +380,9 @@ const BOOLEAN_CONFIG_PATHS: ReadonlyArray<readonly [string, string]> = [
   ["otel", "agentarts_agentops_otel_agent_aom_enable"],
   ["features", "debug"],
   ["features", "captureMessageContent"],
-  ["features", "linkSubagentTrace"]
+  ["features", "linkSubagentTrace"],
+  ["metrics", "legacyMetrics"],
+  ["metrics", "stateMetrics"]
 ]
 
 /**
@@ -391,6 +464,8 @@ export function resolveReportingState(config: Record<string, any> | undefined): 
   if (apmWanted && !apmEnabled) missing.push("APM (endpoint + token)")
 
   const aomWanted = otel.agentarts_agentops_otel_agent_aom_enable === true
+  // agentarts_project_id 既是 AOM 的 gRPC projectid 头，也是指标的必填公共 Label
+  // （agentarts_project_id），缺失时数据无法归属项目，因此与端点/凭证同样视为必填。
   const aomEnabled =
     aomWanted &&
     typeof otel.agentarts_agentops_aom_exporter_endpoint === "string" &&
@@ -398,11 +473,52 @@ export function resolveReportingState(config: Record<string, any> | undefined): 
     typeof otel.agentarts_agentops_aom_access_code === "string" &&
     otel.agentarts_agentops_aom_access_code !== "" &&
     typeof otel.agentarts_agentops_aom_prometheus_id === "string" &&
-    otel.agentarts_agentops_aom_prometheus_id !== ""
-  if (aomWanted && !aomEnabled) missing.push("AOM (endpoint + access code + prometheus id)")
+    otel.agentarts_agentops_aom_prometheus_id !== "" &&
+    typeof otel.agentarts_project_id === "string" &&
+    otel.agentarts_project_id !== ""
+  if (aomWanted && !aomEnabled) missing.push("AOM (endpoint + access code + prometheus id + project id)")
 
   const enabled = config?.enabled !== false
   return { apmEnabled, aomEnabled, ready: enabled && (apmEnabled || aomEnabled), missing }
+}
+
+/** 指标上报设置（归一化后的运行时视图，供 otel-reporter 使用） */
+export interface MetricsSettings {
+  exportIntervalSeconds: number
+  maxConversationCardinality: number
+  maxUserCardinality: number
+  legacyMetrics: boolean
+  stateMetrics: boolean
+  stateScope: (typeof METRICS_STATE_SCOPES)[number]
+}
+
+/**
+ * 把配置里的 metrics 段归一化为运行时设置：
+ * 非法取值一律回退默认值（validateConfig 已在启动时给出告警），保证上报层拿到的总是合法值。
+ */
+export function resolveMetricsSettings(config: Record<string, any> | undefined): MetricsSettings {
+  const raw = (config?.metrics ?? {}) as Record<string, any>
+  const defaults = DEFAULT_CONFIG.metrics
+  const integer = (key: string) => {
+    const value = raw[key]
+    const range = METRICS_INTEGER_RANGES[key]
+    return typeof value === "number" && Number.isInteger(value) && value >= range.min && value <= range.max
+      ? value
+      : defaults[key as keyof typeof defaults] as number
+  }
+  const bool = (key: string) => {
+    const value = raw[key]
+    return typeof value === "boolean" ? value : (defaults[key as keyof typeof defaults] as boolean)
+  }
+  const scope = raw.stateScope
+  return {
+    exportIntervalSeconds: integer("exportIntervalSeconds"),
+    maxConversationCardinality: integer("maxConversationCardinality"),
+    maxUserCardinality: integer("maxUserCardinality"),
+    legacyMetrics: bool("legacyMetrics"),
+    stateMetrics: bool("stateMetrics"),
+    stateScope: (METRICS_STATE_SCOPES as readonly string[]).includes(scope) ? scope : defaults.stateScope
+  }
 }
 
 /**
@@ -545,6 +661,38 @@ export function validateConfig(config: Record<string, any>): ConfigIssue[] {
   // ── 采集未开启时，otel 问题无运行意义 ──
   if (config.enabled === false) return issues
 
+  // ── metrics ──
+  if (config.metrics !== undefined) {
+    if (typeof config.metrics !== "object" || config.metrics === null || Array.isArray(config.metrics)) {
+      issues.push({ field: "metrics", message: `expected object, got ${typeof config.metrics}` })
+    } else {
+      issues.push(...unknownKeyIssues("metrics", config.metrics, KNOWN_METRICS_KEYS))
+      for (const key of METRICS_BOOLEAN_KEYS) {
+        const value = config.metrics[key]
+        if (value !== undefined && typeof value !== "boolean") {
+          issues.push({ field: `metrics.${key}`, message: `expected boolean, got ${typeof value}` })
+        }
+      }
+      for (const [key, range] of Object.entries(METRICS_INTEGER_RANGES)) {
+        const value = config.metrics[key]
+        if (value === undefined) continue
+        if (typeof value !== "number" || !Number.isInteger(value) || value < range.min || value > range.max) {
+          issues.push({
+            field: `metrics.${key}`,
+            message: `expected an integer in [${range.min}, ${range.max}], got ${JSON.stringify(value)}; using the default`
+          })
+        }
+      }
+      const scope = config.metrics.stateScope
+      if (scope !== undefined && !(METRICS_STATE_SCOPES as readonly unknown[]).includes(scope)) {
+        issues.push({
+          field: "metrics.stateScope",
+          message: `expected ${METRICS_STATE_SCOPES.join(" | ")}, got ${JSON.stringify(scope)}; using the default`
+        })
+      }
+    }
+  }
+
   // ── otel ──
   const otel = config.otel
   if (otel === undefined || otel === null) {
@@ -599,6 +747,9 @@ export function validateConfig(config: Record<string, any>): ConfigIssue[] {
     if (!otel.agentarts_agentops_aom_exporter_endpoint) missing.push("agentarts_agentops_aom_exporter_endpoint")
     if (!otel.agentarts_agentops_aom_prometheus_id) missing.push("agentarts_agentops_aom_prometheus_id")
     if (!otel.agentarts_project_id) missing.push("agentarts_project_id")
+    // resource_id 是指标的必填公共 Label；未配置时 service.name 回退 AgentArts.default.default，
+    // 指标仍可上报但无法按智能体资源聚合，因此只告警不阻止
+    if (!otel.agent_resource_id) missing.push("agent_resource_id")
     if (missing.length > 0) {
       issues.push({
         field: "otel",

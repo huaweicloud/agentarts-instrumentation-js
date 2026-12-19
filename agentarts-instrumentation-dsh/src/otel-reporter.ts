@@ -1,13 +1,14 @@
 // OTel 上报层：初始化 APM（trace，OTLP gRPC + authentication 头）与
 // AOM（metric，OTLP gRPC + Bearer/projectid/promid 头），把 coordinator 聚合的
-// EventRecord 转成 AgentArts 规范的 span 层级与 metric。
+// EventRecord 转成 AgentArts 规范的 span 层级；指标经自定义 MetricProducer 以
+// 周期增量 Gauge（genai_* / agent_*）上报。
 import { context, trace, diag, DiagLogLevel, SpanStatusCode, TraceFlags } from "@opentelemetry/api"
-import type { AttributeValue, Counter, Gauge, Histogram, Span, SpanContext, Tracer } from "@opentelemetry/api"
+import type { AttributeValue, Counter, Gauge, Histogram, Meter, Span, SpanContext, Tracer } from "@opentelemetry/api"
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks"
 import { BasicTracerProvider, BatchSpanProcessor } from "@opentelemetry/sdk-trace-base"
 import type { ReadableSpan } from "@opentelemetry/sdk-trace-base"
 import { MeterProvider, PeriodicExportingMetricReader } from "@opentelemetry/sdk-metrics"
-import type { ResourceMetrics } from "@opentelemetry/sdk-metrics"
+import type { MetricData, ResourceMetrics, ScopeMetrics } from "@opentelemetry/sdk-metrics"
 import type { ExportResult } from "@opentelemetry/core"
 import { ExportResultCode } from "@opentelemetry/core"
 import { resourceFromAttributes } from "@opentelemetry/resources"
@@ -16,8 +17,13 @@ import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-grpc"
 import { OTLPMetricExporter } from "@opentelemetry/exporter-metrics-otlp-grpc"
 import { log, logError, logDebug, isDebugEnabled } from "./logger.js"
 import { PROBE_VERSION } from "./probe-version.generated.js"
-import { DEFAULT_RESOURCE_TYPE, detectDshVersion } from "./config.js"
+import { DEFAULT_RESOURCE_TYPE, detectDshVersion, resolveMetricsSettings } from "./config.js"
+import type { MetricsSettings } from "./config.js"
 import type { RootSpanContext, RootSpanHandle, TurnEventRecord } from "./coordinator.js"
+import { CallMetricsAggregator } from "./metrics/aggregator.js"
+import { GenaiMetricProducer } from "./metrics/producer.js"
+import { StateMetricsSampler } from "./metrics/state.js"
+import type { CallMetricEvent } from "./metrics/types.js"
 
 /** AgentArts APM/AOM 上报配置（config.json 的 otel 节点） */
 export interface AgentArtsOtelConfig {
@@ -31,9 +37,17 @@ export interface AgentArtsOtelConfig {
   agentarts_agentops_aom_access_code?: string
   agentarts_agentops_aom_exporter_endpoint?: string
   agentarts_agentops_aom_prometheus_id?: string
+  /** 指标上报设置（缺省时使用 config.ts 的默认值） */
+  metrics?: Partial<MetricsSettings> | undefined
 }
 
-interface MetricInstruments {
+/**
+ * 旧的累计型指标（过渡期双发用）。
+ *
+ * 新规范要求周期增量 Gauge + genai_* 命名，默认不再上报这些旧指标；
+ * 只有 metrics.legacyMetrics=true 时才创建并双发，便于旧看板平滑迁移。
+ */
+interface LegacyMetricInstruments {
   // LLM metrics
   inputTokens: Counter
   outputTokens: Counter
@@ -82,7 +96,11 @@ interface StepUnit {
 let tracerProvider: BasicTracerProvider | null = null
 let meterProvider: MeterProvider | null = null
 let tracer: Tracer | null = null
-let metricInstruments: MetricInstruments | null = null
+let legacyInstruments: LegacyMetricInstruments | null = null
+/** 调用类指标累加器（AOM 开启时创建） */
+let callMetrics: CallMetricsAggregator | null = null
+/** 状态类指标的活跃会话数来源（由 plugin.ts 注入 coordinator） */
+let activeSessionsSupplier: (() => number) | null = null
 let captureContentEnabled = true
 
 function setCaptureContentEnabled(enabled: boolean) {
@@ -185,6 +203,88 @@ export function resolveExportMaxBytes(raw: string | undefined = process.env.AGEN
     return DEFAULT_MAX_EXPORT_BYTES
   }
   return Math.floor(parsed)
+}
+
+/**
+ * 单次指标导出的数据点预算。
+ *
+ * 指标 payload 通常远小于 span，但 conversation_id 等高基数 Label 在极端情况下
+ * 仍可能让单条 gRPC 消息逼近服务端接收上限；按数据点数切分，避免整窗指标因超限被拒。
+ */
+export const DEFAULT_MAX_EXPORT_DATA_POINTS = 5000
+
+export function resolveExportMaxDataPoints(
+  raw: string | undefined = process.env.AGENTARTS_EXPORT_MAX_DATA_POINTS
+): number {
+  if (raw === undefined || raw.trim() === "") return DEFAULT_MAX_EXPORT_DATA_POINTS
+  const parsed = Number(raw)
+  if (!Number.isFinite(parsed) || parsed < 100) {
+    logError(
+      `[agentarts-dsh] invalid AGENTARTS_EXPORT_MAX_DATA_POINTS "${raw}", using ${DEFAULT_MAX_EXPORT_DATA_POINTS}`
+    )
+    return DEFAULT_MAX_EXPORT_DATA_POINTS
+  }
+  return Math.floor(parsed)
+}
+
+/** 统计一次导出包含的数据点总数 */
+export function countDataPoints(metrics: ResourceMetrics): number {
+  let total = 0
+  for (const scopeMetrics of metrics.scopeMetrics ?? []) {
+    for (const metric of scopeMetrics.metrics ?? []) total += metric.dataPoints?.length ?? 0
+  }
+  return total
+}
+
+/**
+ * 按数据点预算把一次导出切成多批（顺序贪心装箱）。
+ *
+ * - 单个指标的数据点可以跨批切分（同一指标名出现在多批中，后端按 Label 集合合并）
+ * - 没有数据点的指标原样放入当前批
+ * - maxPoints <= 0 表示不切分
+ */
+export function splitResourceMetricsByDataPoints(metrics: ResourceMetrics, maxPoints: number): ResourceMetrics[] {
+  if (!(maxPoints > 0) || countDataPoints(metrics) <= maxPoints) return [metrics]
+  const chunks: ResourceMetrics[] = []
+  let currentScopes: ScopeMetrics[] = []
+  let currentCount = 0
+  const flush = () => {
+    const filled = currentScopes.filter((scope) => scope.metrics.length > 0)
+    if (filled.length > 0) chunks.push({ resource: metrics.resource, scopeMetrics: filled })
+    currentScopes = []
+    currentCount = 0
+  }
+  for (const scopeMetrics of metrics.scopeMetrics ?? []) {
+    let bucket: MetricData[] | undefined
+    const ensureBucket = (): MetricData[] => {
+      if (!bucket) {
+        bucket = []
+        currentScopes.push({ scope: scopeMetrics.scope, metrics: bucket })
+      }
+      return bucket
+    }
+    for (const metric of scopeMetrics.metrics ?? []) {
+      const total = metric.dataPoints?.length ?? 0
+      if (total === 0) {
+        ensureBucket().push(metric)
+        continue
+      }
+      let offset = 0
+      while (offset < total) {
+        if (currentCount >= maxPoints) {
+          flush()
+          bucket = undefined
+        }
+        const take = Math.min(maxPoints - currentCount, total - offset)
+        const dataPoints = metric.dataPoints.slice(offset, offset + take)
+        ensureBucket().push(take === total ? metric : ({ ...metric, dataPoints } as MetricData))
+        currentCount += take
+        offset += take
+      }
+    }
+  }
+  flush()
+  return chunks
 }
 
 /**
@@ -298,7 +398,13 @@ export function buildServiceName(resourceId?: string | null): string {
   return `${SERVICE_NAME_PREFIX}.${id === "" ? "default" : id}.default`
 }
 
-function initOtel(config: AgentArtsOtelConfig) {
+/** initOtel 的附加选项 */
+export interface InitOtelOptions {
+  /** 进程级用户标识：用于指标的空闲心跳序列与状态类指标 */
+  userId?: string
+}
+
+function initOtel(config: AgentArtsOtelConfig, options: InitOtelOptions = {}) {
   ensureContextManager()
   const apmEnabled = config.agentarts_agentops_otel_agent_apm_enable === true
   const aomEnabled = config.agentarts_agentops_otel_agent_aom_enable === true
@@ -306,6 +412,7 @@ function initOtel(config: AgentArtsOtelConfig) {
     log("[agentarts-dsh] OTel disabled (both APM and AOM are off)")
     return
   }
+  const settings = resolveMetricsSettings({ metrics: config.metrics })
   diag.setLogger(
     {
       debug: (msg, ...args) => log("[agentarts-dsh] [OTel]", msg, ...args),
@@ -323,7 +430,16 @@ function initOtel(config: AgentArtsOtelConfig) {
     aomEndpoint: config.agentarts_agentops_aom_exporter_endpoint,
     resourceId: config.agent_resource_id,
     resourceType: config.resource_type || DEFAULT_RESOURCE_TYPE,
-    promId: config.agentarts_agentops_aom_prometheus_id
+    promId: config.agentarts_agentops_aom_prometheus_id,
+    projectId: config.agentarts_project_id,
+    metrics: {
+      exportIntervalSeconds: settings.exportIntervalSeconds,
+      legacyMetrics: settings.legacyMetrics,
+      stateMetrics: settings.stateMetrics,
+      stateScope: settings.stateScope,
+      maxConversationCardinality: settings.maxConversationCardinality,
+      maxUserCardinality: settings.maxUserCardinality
+    }
   })
   const serviceName = buildServiceName(config.agent_resource_id)
   const resource = resourceFromAttributes({
@@ -416,184 +532,214 @@ function initOtel(config: AgentArtsOtelConfig) {
         timeoutMillis: EXPORT_TIMEOUT_MS
       })
       const origMetricExport = metricExporter.export.bind(metricExporter)
+      const maxExportDataPoints = resolveExportMaxDataPoints()
       metricExporter.export = (metrics: ResourceMetrics, callback: (result: ExportResult) => void) => {
-        let totalDataPoints = 0
+        const totalDataPoints = countDataPoints(metrics)
         const metricNames: string[] = []
-        // 仅在 debug 日志开启时收集全量 datapoint 明细：
-        // 每次导出（60s）对所有 dataPoints 做对象展开开销不小，非 debug 时只保留计数与指标名。
-        const collectDetails = isDebugEnabled()
-        const skillMetricDetails: unknown[] = []
-        const allMetricDetails: unknown[] = []
-        const tokenCounterDetails: unknown[] = []
-        if (metrics?.scopeMetrics) {
-          for (const sm of metrics.scopeMetrics) {
-            for (const m of sm.metrics || []) {
-              const name = m.descriptor?.name || "unknown"
-              metricNames.push(name)
-              const dpCount = m.dataPoints?.length || 0
-              totalDataPoints += dpCount
-              if (!collectDetails) continue
-              const dataPoints = m.dataPoints || []
-              dataPoints.forEach((dp, idx) => {
-                allMetricDetails.push({
-                  metricName: name,
-                  index: idx,
-                  value: dp.value,
-                  startTime: dp.startTime,
-                  endTime: dp.endTime,
-                  attributes: dp.attributes
-                })
-              })
-              if (name.includes("skill")) {
-                dataPoints.forEach((dp, idx) => {
-                  skillMetricDetails.push({
-                    metricName: name,
-                    index: idx,
-                    value: dp.value,
-                    startTime: dp.startTime,
-                    endTime: dp.endTime,
-                    attributes: dp.attributes
-                  })
-                })
-              }
-              if (name.includes("tokens") || name === "gen_ai.total.requests") {
-                dataPoints.forEach((dp, idx) => {
-                  tokenCounterDetails.push({
-                    metric: name,
-                    cumulativeValue: dp.value,
-                    attributes: dp.attributes
-                  })
-                })
-              }
-            }
-          }
+        for (const sm of metrics?.scopeMetrics ?? []) {
+          for (const m of sm.metrics ?? []) metricNames.push(m.descriptor?.name || "unknown")
         }
-        exportWithRetry(
-          origMetricExport,
-          metrics,
-          callback,
-          "AOM (Metrics)",
-          () => ({ totalDataPoints, endpoint: aomEndpoint, metricNames: metricNames.join(", ") }),
-          () => {
-            if (tokenCounterDetails.length > 0) {
-              logDebug("[agentarts-dsh] AOM Token/Request Counter values:", tokenCounterDetails)
-            }
-            if (allMetricDetails.length > 0) {
-              logDebug("[agentarts-dsh] AOM All Metric Details:", {
-                count: allMetricDetails.length,
-                details: allMetricDetails
-              })
-            }
-            if (skillMetricDetails.length > 0) {
-              logDebug("[agentarts-dsh] AOM Skill Metric Details:", {
-                count: skillMetricDetails.length,
-                details: skillMetricDetails
+        const describe = (chunk?: string) => ({
+          totalDataPoints,
+          chunk,
+          endpoint: aomEndpoint,
+          metricNames: metricNames.join(", ")
+        })
+        // 仅在 debug 日志开启时收集全量 datapoint 明细：
+        // 每次导出对所有 dataPoints 做对象展开开销不小，非 debug 时只保留计数与指标名。
+        const describeDetails = () => {
+          if (!isDebugEnabled()) return
+          const details: unknown[] = []
+          for (const sm of metrics?.scopeMetrics ?? []) {
+            for (const m of sm.metrics ?? []) {
+              const name = m.descriptor?.name || "unknown"
+              ;(m.dataPoints ?? []).forEach((dp, idx) => {
+                details.push({ metricName: name, index: idx, value: dp.value, attributes: dp.attributes })
               })
             }
           }
-        )
+          if (details.length > 0) logDebug("[agentarts-dsh] AOM Metric Details:", { count: details.length, details })
+        }
+        // 按数据点预算切分，避免单条 gRPC 消息超过服务端接收上限
+        const chunks = splitResourceMetricsByDataPoints(metrics, maxExportDataPoints)
+        if (chunks.length <= 1) {
+          exportWithRetry(origMetricExport, metrics, callback, "AOM (Metrics)", () => describe(), describeDetails)
+          return
+        }
+        log("[agentarts-dsh] AOM (Metrics) splitting export by data points", {
+          totalDataPoints,
+          chunks: chunks.length,
+          maxExportDataPoints
+        })
+        let index = 0
+        const sendNext = () => {
+          if (index >= chunks.length) {
+            callback({ code: ExportResultCode.SUCCESS })
+            return
+          }
+          const chunk = chunks[index]
+          index += 1
+          exportWithRetry(
+            origMetricExport,
+            chunk,
+            (result) => {
+              if (result.code !== ExportResultCode.SUCCESS) {
+                callback(result)
+                return
+              }
+              sendNext()
+            },
+            "AOM (Metrics)",
+            () => describe(`${index}/${chunks.length}`),
+            index === 1 ? describeDetails : undefined
+          )
+        }
+        sendNext()
       }
+      callMetrics = new CallMetricsAggregator({
+        maxConversationCardinality: settings.maxConversationCardinality,
+        maxUserCardinality: settings.maxUserCardinality
+      })
+      const producer = new GenaiMetricProducer({
+        commonLabels: {
+          resource_id: config.agent_resource_id ?? "",
+          resource_type: config.resource_type || DEFAULT_RESOURCE_TYPE,
+          agentarts_project_id: config.agentarts_project_id ?? "",
+          probe_version: PROBE_VERSION
+        },
+        userId: options.userId ?? "",
+        aggregator: callMetrics,
+        scope: { name: SCOPE_NAME, version: PROBE_VERSION },
+        state: settings.stateMetrics
+          ? {
+              sampler: new StateMetricsSampler(settings.stateScope),
+              activeSessions: () => activeSessionsSupplier?.() ?? 0
+            }
+          : undefined
+      })
       const metricReader = new PeriodicExportingMetricReader({
         exporter: metricExporter,
-        exportIntervalMillis: 6e4
+        exportIntervalMillis: settings.exportIntervalSeconds * 1000,
+        // 指标全部由自定义 producer 产出：周期增量 Gauge，直接构造数据点，
+        // 不受 SDK 仪表的基数上限与「曾观测序列持续重发」限制
+        metricProducers: [producer]
       })
       meterProvider = new MeterProvider({
         resource,
         readers: [metricReader]
       })
-      const meter = meterProvider.getMeter(SCOPE_NAME, PROBE_VERSION)
-      metricInstruments = {
-        // LLM metrics
-        inputTokens: meter.createCounter("gen_ai.usage.input_tokens", { description: "Number of input tokens" }),
-        outputTokens: meter.createCounter("gen_ai.usage.output_tokens", { description: "Number of output tokens" }),
-        totalRequests: meter.createCounter("gen_ai.total.requests", { description: "Number of requests to GenAI" }),
-        llmDuration: meter.createHistogram("gen_ai.client.operation.duration", {
-          description: "Time to successful call LLM",
-          unit: "s",
-          advice: { explicitBucketBoundaries: DURATION_HISTOGRAM_BUCKETS }
-        }),
-        // 诊断别名：直接上报 agent-ops 查询名 gen_ai_client_operation_duration_seconds
-        //（若模型平均耗时 Top5 由此别名生效 → 证明 AOM 对 operation.duration 未自动加 seconds 后缀）
-        llmDurationSeconds: meter.createHistogram("gen_ai_client_operation_duration_seconds", {
-          description: "Time to successful call LLM (underscore alias)",
-          unit: "s",
-          advice: { explicitBucketBoundaries: DURATION_HISTOGRAM_BUCKETS }
-        }),
-        ttft: meter.createHistogram("gen_ai.server.time_to_first_token", { description: "Time to first token", unit: "s" }),
-        // 下划线别名：AOM 对带点 Histogram 不自动加 _seconds 后缀（opencode 2026-10-12 验证），
-        // 平台查询名 gen_ai_server_time_to_first_token_seconds 依赖此别名（对齐 llama metrics.py L35-40）
-        ttftSeconds: meter.createHistogram("gen_ai_server_time_to_first_token_seconds", {
-          description: "Time to first token (underscore alias)",
-          unit: "s"
-        }),
-        tbt: meter.createHistogram("gen_ai.server.time_per_output_token", { description: "Time per output token", unit: "s" }),
-        // Agent/workflow metrics
-        totalAgentRequests: meter.createCounter("total.requests", { description: "Number of requests count processed" }),
-        agentDuration: meter.createHistogram("client.operation.duration", {
-          description: "Time to successful responses",
-          unit: "s"
-        }),
-        // 下划线别名：平台查询名 client_operation_duration_seconds（对齐 llama metrics.py L54-59）
-        agentDurationSeconds: meter.createHistogram("client_operation_duration_seconds", {
-          description: "Time to successful responses (underscore alias)",
-          unit: "s",
-          advice: { explicitBucketBoundaries: DURATION_HISTOGRAM_BUCKETS }
-        }),
-        // Synchronous Gauges (matching Python reference's meter.create_gauge)
-        usageStatusGauge: meter.createGauge("gen_ai.usage.status", {
-          description: "Status of processed",
-          unit: "1"
-        }),
-        sessionCountGauge: meter.createGauge("gen_ai.session.count", {
-          description: "Number of session count processed",
-          unit: "1"
-        }),
-        // Tool metrics
-        toolCallTotal: meter.createCounter("gen_ai.client.tool_call.total", { description: "Number of tool call requests" }),
-        toolCallDuration: meter.createHistogram("gen_ai.client.tool_call.duration", {
-          description: "Duration of tool call requests",
-          unit: "s",
-          advice: { explicitBucketBoundaries: DURATION_HISTOGRAM_BUCKETS }
-        }),
-        // 下划线别名：平台查询名 gen_ai_client_tool_call_duration_seconds（对齐 llama metrics.py L83-88）
-        toolCallDurationSeconds: meter.createHistogram("gen_ai_client_tool_call_duration_seconds", {
-          description: "Duration of tool call requests (underscore alias)",
-          unit: "s",
-          advice: { explicitBucketBoundaries: DURATION_HISTOGRAM_BUCKETS }
-        }),
-        toolCallInputTokens: meter.createCounter("gen_ai.client.tool_call.input_tokens", {
-          description: "Number of input tokens in tool call requests"
-        }),
-        toolCallOutputTokens: meter.createCounter("gen_ai.client.tool_call.output_tokens", {
-          description: "Number of output tokens in tool call requests"
-        }),
-        // Skill metrics
-        skillCallCount: meter.createCounter("gen_ai.skill.call.count", { description: "Number of tool call skills", unit: "1" }),
-        skillDuration: meter.createHistogram("gen_ai.skill.duration", {
-          description: "Duration of tool call skills",
-          unit: "s",
-          advice: { explicitBucketBoundaries: DURATION_HISTOGRAM_BUCKETS }
-        }),
-        // 下划线别名：平台查询名 gen_ai_skill_duration_seconds（对齐 llama metrics.py L96-101）
-        skillDurationSeconds: meter.createHistogram("gen_ai_skill_duration_seconds", {
-          description: "Duration of tool call skills (underscore alias)",
-          unit: "s",
-          advice: { explicitBucketBoundaries: DURATION_HISTOGRAM_BUCKETS }
-        }),
-        skillErrorCount: meter.createCounter("gen_ai.skill.error.count", { description: "Number of failed skill calls", unit: "1" }),
-        // 下划线命名副本：值与 gen_ai.skill.call.count 完全一致，用于验证 AOM 指标名转换规则
-        skillCallCountTotal: meter.createCounter("gen_ai_skill_call_count_total", {
-          description: "Number of tool call skills (underscore alias)",
-          unit: "1"
-        })
+      if (settings.legacyMetrics) {
+        legacyInstruments = createLegacyInstruments(meterProvider.getMeter(SCOPE_NAME, PROBE_VERSION))
       }
       log("[agentarts-dsh] AOM (Metrics) initialized", {
         endpoint: aomEndpoint,
-        protocol: "gRPC"
+        protocol: "gRPC",
+        exportIntervalSeconds: settings.exportIntervalSeconds,
+        legacyMetrics: settings.legacyMetrics,
+        stateMetrics: settings.stateMetrics,
+        stateScope: settings.stateScope,
+        maxConversationCardinality: settings.maxConversationCardinality,
+        maxUserCardinality: settings.maxUserCardinality,
+        maxExportDataPoints
       })
     } catch (error) {
       logError("[agentarts-dsh] AOM init failed:", error)
     }
+  }
+}
+
+/**
+ * 创建旧的累计型指标（Counter / Histogram，gen_ai.* 与下划线别名）。
+ *
+ * 仅当 metrics.legacyMetrics=true 时调用，用于过渡期与新的周期增量 Gauge 双发；
+ * 旧指标的 Label（gen_ai.call.status、tool_name、skill_name 等）不符合新规范，
+ * 新看板请改用 genai_* 指标。
+ */
+function createLegacyInstruments(meter: Meter): LegacyMetricInstruments {
+  return {
+    // LLM metrics
+    inputTokens: meter.createCounter("gen_ai.usage.input_tokens", { description: "Number of input tokens" }),
+    outputTokens: meter.createCounter("gen_ai.usage.output_tokens", { description: "Number of output tokens" }),
+    totalRequests: meter.createCounter("gen_ai.total.requests", { description: "Number of requests to GenAI" }),
+    llmDuration: meter.createHistogram("gen_ai.client.operation.duration", {
+      description: "Time to successful call LLM",
+      unit: "s",
+      advice: { explicitBucketBoundaries: DURATION_HISTOGRAM_BUCKETS }
+    }),
+    // 诊断别名：直接上报 agent-ops 查询名 gen_ai_client_operation_duration_seconds
+    //（若模型平均耗时 Top5 由此别名生效 → 证明 AOM 对 operation.duration 未自动加 seconds 后缀）
+    llmDurationSeconds: meter.createHistogram("gen_ai_client_operation_duration_seconds", {
+      description: "Time to successful call LLM (underscore alias)",
+      unit: "s",
+      advice: { explicitBucketBoundaries: DURATION_HISTOGRAM_BUCKETS }
+    }),
+    ttft: meter.createHistogram("gen_ai.server.time_to_first_token", { description: "Time to first token", unit: "s" }),
+    // 下划线别名：AOM 对带点 Histogram 不自动加 _seconds 后缀（opencode 2026-10-12 验证），
+    // 平台查询名 gen_ai_server_time_to_first_token_seconds 依赖此别名（对齐 llama metrics.py L35-40）
+    ttftSeconds: meter.createHistogram("gen_ai_server_time_to_first_token_seconds", {
+      description: "Time to first token (underscore alias)",
+      unit: "s"
+    }),
+    tbt: meter.createHistogram("gen_ai.server.time_per_output_token", { description: "Time per output token", unit: "s" }),
+    // Agent/workflow metrics
+    totalAgentRequests: meter.createCounter("total.requests", { description: "Number of requests count processed" }),
+    agentDuration: meter.createHistogram("client.operation.duration", {
+      description: "Time to successful responses",
+      unit: "s"
+    }),
+    // 下划线别名：平台查询名 client_operation_duration_seconds（对齐 llama metrics.py L54-59）
+    agentDurationSeconds: meter.createHistogram("client_operation_duration_seconds", {
+      description: "Time to successful responses (underscore alias)",
+      unit: "s",
+      advice: { explicitBucketBoundaries: DURATION_HISTOGRAM_BUCKETS }
+    }),
+    // Synchronous Gauges (matching Python reference's meter.create_gauge)
+    usageStatusGauge: meter.createGauge("gen_ai.usage.status", {
+      description: "Status of processed",
+      unit: "1"
+    }),
+    sessionCountGauge: meter.createGauge("gen_ai.session.count", {
+      description: "Number of session count processed",
+      unit: "1"
+    }),
+    // Tool metrics
+    toolCallTotal: meter.createCounter("gen_ai.client.tool_call.total", { description: "Number of tool call requests" }),
+    toolCallDuration: meter.createHistogram("gen_ai.client.tool_call.duration", {
+      description: "Duration of tool call requests",
+      unit: "s",
+      advice: { explicitBucketBoundaries: DURATION_HISTOGRAM_BUCKETS }
+    }),
+    // 下划线别名：平台查询名 gen_ai_client_tool_call_duration_seconds（对齐 llama metrics.py L83-88）
+    toolCallDurationSeconds: meter.createHistogram("gen_ai_client_tool_call_duration_seconds", {
+      description: "Duration of tool call requests (underscore alias)",
+      unit: "s",
+      advice: { explicitBucketBoundaries: DURATION_HISTOGRAM_BUCKETS }
+    }),
+    toolCallInputTokens: meter.createCounter("gen_ai.client.tool_call.input_tokens", {
+      description: "Number of input tokens in tool call requests"
+    }),
+    toolCallOutputTokens: meter.createCounter("gen_ai.client.tool_call.output_tokens", {
+      description: "Number of output tokens in tool call requests"
+    }),
+    // Skill metrics
+    skillCallCount: meter.createCounter("gen_ai.skill.call.count", { description: "Number of tool call skills", unit: "1" }),
+    skillDuration: meter.createHistogram("gen_ai.skill.duration", {
+      description: "Duration of tool call skills",
+      unit: "s",
+      advice: { explicitBucketBoundaries: DURATION_HISTOGRAM_BUCKETS }
+    }),
+    // 下划线别名：平台查询名 gen_ai_skill_duration_seconds（对齐 llama metrics.py L96-101）
+    skillDurationSeconds: meter.createHistogram("gen_ai_skill_duration_seconds", {
+      description: "Duration of tool call skills (underscore alias)",
+      unit: "s",
+      advice: { explicitBucketBoundaries: DURATION_HISTOGRAM_BUCKETS }
+    }),
+    skillErrorCount: meter.createCounter("gen_ai.skill.error.count", { description: "Number of failed skill calls", unit: "1" }),
+    // 下划线命名副本：值与 gen_ai.skill.call.count 完全一致，用于验证 AOM 指标名转换规则
+    skillCallCountTotal: meter.createCounter("gen_ai_skill_call_count_total", {
+      description: "Number of tool call skills (underscore alias)",
+      unit: "1"
+    })
   }
 }
 
@@ -650,7 +796,7 @@ function beginRootSpan(
 }
 
 function reportEvents(events: TurnEventRecord[], handle: RootSpanHandle | undefined) {
-  if (!tracer && !metricInstruments) return undefined
+  if (!tracer && !legacyInstruments) return undefined
   if (events.length === 0) return undefined
   try {
     const typeCounts: Record<string, number> = {}
@@ -752,23 +898,23 @@ function processTurn(turnId: string, events: TurnEventRecord[], handle: RootSpan
       logError("[agentarts-dsh] OTel root agent span creation failed:", { turnId, error })
     }
   }
-  if (metricInstruments && otherEvent) {
+  if (legacyInstruments && otherEvent) {
     try {
       const userId = String(otherEvent["user.id"] || "")
       if (userId) {
         const statusAttrs = buildUsageStatusAttrs(otherEvent)
-        metricInstruments.usageStatusGauge.record(1, statusAttrs)
+        legacyInstruments.usageStatusGauge.record(1, statusAttrs)
         log("[agentarts-dsh] OTel usage status gauge recorded:", { userId, attrs: statusAttrs })
       }
       const genAttrs = buildGenerationAttrs(otherEvent)
-      metricInstruments.totalAgentRequests.add(1, genAttrs)
+      legacyInstruments.totalAgentRequests.add(1, genAttrs)
       const turnStartMs = nanoToMs(otherEvent.time_unix_nano)
       const turnEndMs = nanoToMs(events[events.length - 1].time_unix_nano)
       const turnDurationS = (turnEndMs - turnStartMs) / 1e3
       if (turnDurationS > 0) {
-        metricInstruments.agentDuration.record(turnDurationS, genAttrs)
-        if (metricInstruments.agentDurationSeconds) {
-          metricInstruments.agentDurationSeconds.record(turnDurationS, genAttrs)
+        legacyInstruments.agentDuration.record(turnDurationS, genAttrs)
+        if (legacyInstruments.agentDurationSeconds) {
+          legacyInstruments.agentDurationSeconds.record(turnDurationS, genAttrs)
         }
       }
       log("[agentarts-dsh] OTel agent metrics recorded:", { turnId, turnDurationS })
@@ -920,17 +1066,17 @@ function processTurn(turnId: string, events: TurnEventRecord[], handle: RootSpan
   } else {
     processAll()
   }
-  if (metricInstruments && otherEvent && intentSkillName) {
+  if (legacyInstruments && otherEvent && intentSkillName) {
     try {
       const skillAttrs = buildSkillMetricAttrs(otherEvent, intentSkillName)
-      metricInstruments.skillCallCount.add(1, skillAttrs)
-      metricInstruments.skillCallCountTotal.add(1, skillAttrs)
+      legacyInstruments.skillCallCount.add(1, skillAttrs)
+      legacyInstruments.skillCallCountTotal.add(1, skillAttrs)
       const turnStartNs = Number(otherEvent.time_unix_nano || 0)
       const turnEndNs = events.length > 0 ? Number(events[events.length - 1].time_unix_nano || 0) : 0
       const turnDurationS = turnEndNs > turnStartNs ? (turnEndNs - turnStartNs) / 1e9 : 0
-      metricInstruments.skillDuration.record(turnDurationS, skillAttrs)
-      if (metricInstruments.skillDurationSeconds) {
-        metricInstruments.skillDurationSeconds.record(turnDurationS, skillAttrs)
+      legacyInstruments.skillDuration.record(turnDurationS, skillAttrs)
+      if (legacyInstruments.skillDurationSeconds) {
+        legacyInstruments.skillDurationSeconds.record(turnDurationS, skillAttrs)
       }
       log("[agentarts-dsh] OTel intent skill metrics recorded:", {
         turnId,
@@ -1033,7 +1179,7 @@ export function rootUsageAttributes(totals: {
 function processLlmSpan(events: TurnEventRecord[]) {
   const requestEvent = events.find((e) => e["event.name"] === "llm.request")
   const responseEvent = events.find((e) => e["event.name"] === "llm.response")
-  if (!tracer && !metricInstruments) return null
+  if (!tracer && !legacyInstruments) return null
   if (!requestEvent && !responseEvent) return null
   const startTime = requestEvent
     ? nanoToMs(requestEvent.time_unix_nano)
@@ -1119,47 +1265,47 @@ function processLlmSpan(events: TurnEventRecord[]) {
       logError("[agentarts-dsh] OTel LLM span creation failed:", { stepId, error })
     }
   }
-  if (metricInstruments && responseEvent) {
+  if (legacyInstruments && responseEvent) {
     try {
       const attrs = buildLLMMetricAttrs(responseEvent)
       const inputTokens = responseEvent["gen_ai.usage.input_tokens"]
       const outputTokens = responseEvent["gen_ai.usage.output_tokens"]
       if (typeof inputTokens === "number") {
-        metricInstruments.inputTokens.add(inputTokens, attrs)
+        legacyInstruments.inputTokens.add(inputTokens, attrs)
       }
       if (typeof outputTokens === "number") {
-        metricInstruments.outputTokens.add(outputTokens, attrs)
+        legacyInstruments.outputTokens.add(outputTokens, attrs)
       }
-      metricInstruments.totalRequests.add(1, attrs)
+      legacyInstruments.totalRequests.add(1, attrs)
       const llmDurationS = (endTime - startTime) / 1e3
       if (llmDurationS > 0) {
-        metricInstruments.llmDuration.record(llmDurationS, attrs)
-        if (metricInstruments.llmDurationSeconds) {
-          metricInstruments.llmDurationSeconds.record(llmDurationS, attrs)
+        legacyInstruments.llmDuration.record(llmDurationS, attrs)
+        if (legacyInstruments.llmDurationSeconds) {
+          legacyInstruments.llmDurationSeconds.record(llmDurationS, attrs)
         }
       }
       const ttft = responseEvent["gen_ai.response.ttft"]
       if (typeof ttft === "number" && ttft > 0) {
-        metricInstruments.ttft.record(ttft, buildTTOMetricAttrs(responseEvent))
-        if (metricInstruments.ttftSeconds) {
-          metricInstruments.ttftSeconds.record(ttft, buildTTOMetricAttrs(responseEvent))
+        legacyInstruments.ttft.record(ttft, buildTTOMetricAttrs(responseEvent))
+        if (legacyInstruments.ttftSeconds) {
+          legacyInstruments.ttftSeconds.record(ttft, buildTTOMetricAttrs(responseEvent))
         }
       }
       const tbt = responseEvent["gen_ai.response.tbt"]
       if (typeof tbt === "number" && tbt > 0) {
-        metricInstruments.tbt.record(tbt, buildTTOMetricAttrs(responseEvent))
+        legacyInstruments.tbt.record(tbt, buildTTOMetricAttrs(responseEvent))
       }
       log("[agentarts-dsh] OTel LLM metrics recorded:", { stepId, inputTokens, outputTokens, model, llmDurationS, ttft, tbt })
     } catch (error) {
       logError("[agentarts-dsh] OTel LLM metric recording failed:", { stepId, error })
     }
   }
-  if (metricInstruments && requestEvent) {
+  if (legacyInstruments && requestEvent) {
     try {
       const sessionId = String(requestEvent["gen_ai.session.id"] || requestEvent["gen_ai.conversation.id"] || "")
       if (sessionId) {
         const countAttrs = buildSessionCountAttrs(requestEvent)
-        metricInstruments.sessionCountGauge.record(1, countAttrs)
+        legacyInstruments.sessionCountGauge.record(1, countAttrs)
         log("[agentarts-dsh] OTel session count gauge recorded:", { sessionId, attrs: countAttrs })
       }
     } catch (error) {
@@ -1175,7 +1321,7 @@ function processLlmSpan(events: TurnEventRecord[]) {
 function processToolSpan(events: TurnEventRecord[], skipSkillMetrics = false) {
   const callEvent = events.find((e) => e["event.name"] === "tool.call")
   const resultEvent = events.find((e) => e["event.name"] === "tool.result")
-  if (!tracer && !metricInstruments) return
+  if (!tracer && !legacyInstruments) return
   if (!callEvent && !resultEvent) return
   const startTime = callEvent ? nanoToMs(callEvent.time_unix_nano) : resultEvent ? nanoToMs(resultEvent.time_unix_nano) : Date.now()
   const endTime = resultEvent ? nanoToMs(resultEvent.time_unix_nano) : startTime
@@ -1233,27 +1379,27 @@ function processToolSpan(events: TurnEventRecord[], skipSkillMetrics = false) {
       logError("[agentarts-dsh] OTel tool span creation failed:", { toolName, callId, error })
     }
   }
-  if (metricInstruments && callEvent) {
+  if (legacyInstruments && callEvent) {
     try {
       const metricEvent = resultEvent || callEvent
       const attrs = buildToolMetricAttrs(metricEvent)
-      metricInstruments.toolCallTotal.add(1, attrs)
+      legacyInstruments.toolCallTotal.add(1, attrs)
       const durationMs = resultEvent?.["gen_ai.tool.call.duration"]
       if (typeof durationMs === "number" && durationMs > 0) {
-        metricInstruments.toolCallDuration.record(durationMs / 1e3, attrs)
-        if (metricInstruments.toolCallDurationSeconds) {
-          metricInstruments.toolCallDurationSeconds.record(durationMs / 1e3, attrs)
+        legacyInstruments.toolCallDuration.record(durationMs / 1e3, attrs)
+        if (legacyInstruments.toolCallDurationSeconds) {
+          legacyInstruments.toolCallDurationSeconds.record(durationMs / 1e3, attrs)
         }
       }
       const argsStr = callEvent["gen_ai.tool.call.arguments"]
       if (argsStr) {
         const estimatedInput = Math.ceil(String(argsStr).length / 4)
-        metricInstruments.toolCallInputTokens.add(estimatedInput, attrs)
+        legacyInstruments.toolCallInputTokens.add(estimatedInput, attrs)
       }
       const resultStr = resultEvent?.["gen_ai.tool.call.result"]
       if (resultStr) {
         const estimatedOutput = Math.ceil(String(resultStr).length / 4)
-        metricInstruments.toolCallOutputTokens.add(estimatedOutput, attrs)
+        legacyInstruments.toolCallOutputTokens.add(estimatedOutput, attrs)
       }
       log("[agentarts-dsh] OTel tool metrics recorded:", toolName)
       if (skipSkillMetrics) {
@@ -1271,20 +1417,20 @@ function processToolSpan(events: TurnEventRecord[], skipSkillMetrics = false) {
             fullAttrs: skillAttrs
           })
           try {
-            metricInstruments.skillCallCount.add(1, skillAttrs)
+            legacyInstruments.skillCallCount.add(1, skillAttrs)
             log("[agentarts-dsh] OTel skillCallCount.add(1) succeeded for:", skillName2)
           } catch (error) {
             logError("[agentarts-dsh] OTel skillCallCount.add(1) failed:", { skillName: skillName2, error })
           }
           try {
-            metricInstruments.skillCallCountTotal.add(1, skillAttrs)
+            legacyInstruments.skillCallCountTotal.add(1, skillAttrs)
             log("[agentarts-dsh] OTel skillCallCountTotal.add(1) succeeded for:", skillName2)
           } catch (error) {
             logError("[agentarts-dsh] OTel skillCallCountTotal.add(1) failed:", { skillName: skillName2, error })
           }
           if (skillAttrs["gen_ai.call.status"] === false) {
             try {
-              metricInstruments.skillErrorCount.add(1, skillAttrs)
+              legacyInstruments.skillErrorCount.add(1, skillAttrs)
               log("[agentarts-dsh] OTel skillErrorCount.add(1) succeeded for failed skill:", skillName2)
             } catch (error) {
               logError("[agentarts-dsh] OTel skillErrorCount.add(1) failed:", { skillName: skillName2, error })
@@ -1293,9 +1439,9 @@ function processToolSpan(events: TurnEventRecord[], skipSkillMetrics = false) {
           if (typeof durationMs === "number" && durationMs > 0) {
             const durationSeconds = durationMs / 1e3
             try {
-              metricInstruments.skillDuration.record(durationSeconds, skillAttrs)
-              if (metricInstruments.skillDurationSeconds) {
-                metricInstruments.skillDurationSeconds.record(durationSeconds, skillAttrs)
+              legacyInstruments.skillDuration.record(durationSeconds, skillAttrs)
+              if (legacyInstruments.skillDurationSeconds) {
+                legacyInstruments.skillDurationSeconds.record(durationSeconds, skillAttrs)
               }
               log("[agentarts-dsh] OTel skillDuration.record() succeeded:", {
                 skillName: skillName2,
@@ -1338,6 +1484,8 @@ export function buildCommonSpanAttrs(event: TurnEventRecord) {
   attrs["probe_version"] = PROBE_VERSION
   if (event["gen_ai.resource.id"]) attrs["gen_ai.resource.id"] = event["gen_ai.resource.id"]
   if (event["gen_ai.resource.type"]) attrs["gen_ai.resource.type"] = event["gen_ai.resource.type"]
+  // 智能体项目 ID：指标的公共 Label agentarts_project_id 与之同源
+  if (event["gen_ai.project.id"]) attrs["gen_ai.project.id"] = event["gen_ai.project.id"]
   if (event["gen_ai.call.status"]) attrs["gen_ai.call.status"] = event["gen_ai.call.status"]
   if (event["gen_ai.agent.type"]) attrs["gen_ai.agent.type"] = event["gen_ai.agent.type"]
   if (event["gen_ai.agent.name"]) attrs["gen_ai.agent.name"] = event["gen_ai.agent.name"]
@@ -1583,13 +1731,35 @@ function toGrpcUrl(endpoint: string | undefined) {
   return `http://${ep}`
 }
 
+/**
+ * 退出时的 shutdown 超时。
+ *
+ * MeterProvider.shutdown 自带最后一次采集 + 导出，这里不再额外 forceFlush（会导出两次）；
+ * 超时取值盖过单次导出超时（30s）加一次退避，网络不可达时不会无限拖住 DSH 退出。
+ */
+export const SHUTDOWN_TIMEOUT_MS = 35_000
+
+/**
+ * BasicTracerProvider.shutdown() 不接受超时参数，这里用竞速实现有界等待：
+ * 超时后不再阻塞退出，后台导出若随后完成也不会有副作用。
+ */
+function shutdownWithTimeout(shutdown: () => Promise<void>, timeoutMillis: number, label: string) {
+  let timer: NodeJS.Timeout | undefined
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} shutdown timed out after ${timeoutMillis}ms`)), timeoutMillis)
+  })
+  return Promise.race([shutdown(), timeout]).finally(() => {
+    if (timer) clearTimeout(timer)
+  })
+}
+
 async function shutdownOtel() {
   const promises: Promise<void>[] = []
   if (tracerProvider) {
     log("[agentarts-dsh] OTel shutting down APM (Traces)...")
+    const provider = tracerProvider
     promises.push(
-      tracerProvider
-        .shutdown()
+      shutdownWithTimeout(() => provider.shutdown(), SHUTDOWN_TIMEOUT_MS, "APM (Traces)")
         .then(() => {
           tracerProvider = null
           tracer = null
@@ -1606,21 +1776,45 @@ async function shutdownOtel() {
     log("[agentarts-dsh] OTel shutting down AOM (Metrics)...")
     promises.push(
       meterProvider
-        .shutdown()
+        .shutdown({ timeoutMillis: SHUTDOWN_TIMEOUT_MS })
         .then(() => {
           meterProvider = null
-          metricInstruments = null
+          legacyInstruments = null
+          callMetrics = null
           log("[agentarts-dsh] OTel AOM shutdown complete")
         })
         .catch((error: unknown) => {
           logError("[agentarts-dsh] OTel AOM shutdown failed:", error)
           meterProvider = null
-          metricInstruments = null
+          legacyInstruments = null
+          callMetrics = null
         })
     )
   }
+  activeSessionsSupplier = null
   await Promise.allSettled(promises)
   log("[agentarts-dsh] OTel shutdown complete")
+}
+
+/**
+ * 记录一次调用的指标事件（由 coordinator 在 LLM / 工具 / 步骤 / turn 结束时即时调用）。
+ *
+ * 即时产出而不是等 turn 结束后批量算：一个长 turn 内的多次 LLM / 工具调用
+ * 否则会全部堆到 turn 结束的那个周期。AOM 未开启时为空操作；
+ * 任何异常只记日志，不影响 trace 上报。
+ */
+function recordCallMetric(event: CallMetricEvent) {
+  if (!callMetrics) return
+  try {
+    callMetrics.record(event)
+  } catch (error) {
+    logError("[agentarts-dsh] metric recording failed:", error)
+  }
+}
+
+/** 注入「当前有 turn 进行中的会话数」来源（状态类指标 agent_active_sessions） */
+function setActiveSessionsSupplier(supplier: (() => number) | null) {
+  activeSessionsSupplier = supplier
 }
 
 export {
@@ -1630,6 +1824,8 @@ export {
   shutdownOtel,
   setAgentName,
   setCaptureContentEnabled,
+  recordCallMetric,
+  setActiveSessionsSupplier,
   exportWithRetry,
   toGrpcUrl
 }

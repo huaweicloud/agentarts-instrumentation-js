@@ -1,0 +1,192 @@
+// metrics 配置段测试：校验告警、默认值合并、环境变量覆盖、运行时设置归一化。
+import { test } from "node:test"
+import assert from "node:assert/strict"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import { KNOWN_METRICS_KEYS, KNOWN_ROOT_KEYS, loadConfig, resolveMetricsSettings, validateConfig } from "../config.js"
+
+function withEnv(values: Record<string, string | undefined>, fn: () => void) {
+  const saved: Record<string, string | undefined> = {}
+  for (const key of Object.keys(values)) {
+    saved[key] = process.env[key]
+    if (values[key] === undefined) delete process.env[key]
+    else process.env[key] = values[key]
+  }
+  try {
+    fn()
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
+}
+
+function withConfigFile(body: unknown, fn: (configPath: string) => void) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agentarts-metrics-"))
+  const configPath = path.join(dir, "config.json")
+  fs.writeFileSync(configPath, JSON.stringify(body), "utf8")
+  try {
+    fn(configPath)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+const aomConfig = (): Record<string, any> => ({
+  enabled: true,
+  otel: {
+    agentarts_agentops_otel_agent_apm_enable: false,
+    agentarts_agentops_otel_agent_aom_enable: true,
+    agentarts_project_id: "p1",
+    agent_resource_id: "r1",
+    agentarts_agentops_aom_exporter_endpoint: "https://aom.example",
+    agentarts_agentops_aom_access_code: "c",
+    agentarts_agentops_aom_prometheus_id: "prom1"
+  }
+})
+
+test("validateConfig：默认与合法的 metrics 段都不告警", () => {
+  assert.equal(KNOWN_ROOT_KEYS.includes("metrics"), true, "metrics 是已知根键")
+  assert.deepEqual(validateConfig(aomConfig()).filter((i) => i.field.startsWith("metrics")), [])
+  const config = aomConfig()
+  config.metrics = {
+    exportIntervalSeconds: 30,
+    maxConversationCardinality: 0,
+    maxUserCardinality: 5000,
+    legacyMetrics: true,
+    stateMetrics: false,
+    stateScope: "system"
+  }
+  assert.deepEqual(validateConfig(config), [])
+})
+
+test("validateConfig：metrics 段的未知键、类型错误与越界取值都会告警", () => {
+  const config = aomConfig()
+  config.metrics = {
+    exportIntervalSecond: 60,
+    exportIntervalSeconds: 5,
+    maxConversationCardinality: -1,
+    legacyMetrics: "yes",
+    stateScope: "host"
+  }
+  const issues = validateConfig(config).filter((i) => i.field.startsWith("metrics"))
+  const fields = issues.map((i) => i.field)
+  assert.ok(fields.includes("metrics.exportIntervalSecond"), "未知键应告警")
+  assert.match(
+    issues.find((i) => i.field === "metrics.exportIntervalSecond")!.message,
+    /did you mean "exportIntervalSeconds"/
+  )
+  assert.ok(fields.includes("metrics.exportIntervalSeconds"), "低于下限应告警")
+  assert.ok(fields.includes("metrics.maxConversationCardinality"), "负数应告警")
+  assert.ok(fields.includes("metrics.legacyMetrics"), "非布尔应告警")
+  assert.ok(fields.includes("metrics.stateScope"), "非法口径应告警")
+  for (const key of KNOWN_METRICS_KEYS.filter((k) => k !== "stateScope")) {
+    assert.equal(
+      issues.some((i) => i.field === `metrics.${key}` && /unknown config key/.test(i.message)),
+      false,
+      `${key} 是已知键`
+    )
+  }
+})
+
+test("validateConfig：metrics 不是对象时告警", () => {
+  const config = aomConfig()
+  ;(config as any).metrics = "fast"
+  const issue = validateConfig(config).find((i) => i.field === "metrics")
+  assert.ok(issue)
+  assert.match(issue.message, /expected object/)
+})
+
+test("validateConfig：AOM 开启但缺少 agent_resource_id 时告警（resource_id 是必填 Label）", () => {
+  const config = aomConfig()
+  delete config.otel.agent_resource_id
+  const issues = validateConfig(config)
+  const issue = issues.find((i) => i.field === "otel" && /AOM \(metrics\) is enabled but missing/.test(i.message))
+  assert.ok(issue, "应给出 AOM 缺失项告警")
+  assert.match(issue.message, /agent_resource_id/)
+})
+
+test("loadConfig：metrics 段与默认值浅合并", () => {
+  withConfigFile({ metrics: { exportIntervalSeconds: 30 } }, (configPath) => {
+    const config = loadConfig(configPath)
+    assert.equal(config.metrics.exportIntervalSeconds, 30)
+    assert.equal(config.metrics.maxConversationCardinality, 100, "未覆盖项取默认值")
+    assert.equal(config.metrics.legacyMetrics, false)
+    assert.equal(config.metrics.stateMetrics, true)
+    assert.equal(config.metrics.stateScope, "process")
+  })
+})
+
+test("resolveMetricsSettings：缺省与非法取值回退默认值", () => {
+  assert.deepEqual(resolveMetricsSettings(undefined), {
+    exportIntervalSeconds: 60,
+    maxConversationCardinality: 100,
+    maxUserCardinality: 100,
+    legacyMetrics: false,
+    stateMetrics: true,
+    stateScope: "process"
+  })
+  assert.deepEqual(
+    resolveMetricsSettings({
+      metrics: {
+        exportIntervalSeconds: "30",
+        maxConversationCardinality: 1.5,
+        maxUserCardinality: -3,
+        legacyMetrics: "true",
+        stateMetrics: 0,
+        stateScope: "container"
+      }
+    }),
+    resolveMetricsSettings(undefined)
+  )
+})
+
+test("键名环境变量：metrics 段可用同名环境变量覆盖", () => {
+  withConfigFile(
+    { metrics: { exportIntervalSeconds: 60, legacyMetrics: false, stateScope: "process" } },
+    (configPath) => {
+      withEnv(
+        {
+          exportIntervalSeconds: "30",
+          maxConversationCardinality: "0",
+          legacyMetrics: "true",
+          stateMetrics: "0",
+          stateScope: "system"
+        },
+        () => {
+          const settings = resolveMetricsSettings(loadConfig(configPath))
+          assert.equal(settings.exportIntervalSeconds, 30)
+          assert.equal(settings.maxConversationCardinality, 0)
+          assert.equal(settings.legacyMetrics, true)
+          assert.equal(settings.stateMetrics, false)
+          assert.equal(settings.stateScope, "system")
+        }
+      )
+      assert.equal(resolveMetricsSettings(loadConfig(configPath)).exportIntervalSeconds, 60, "环境变量优先级高于配置文件")
+    }
+  )
+})
+
+test("键名环境变量：metrics 段非法值被忽略并保留原配置", () => {
+  withConfigFile(
+    { metrics: { exportIntervalSeconds: 45, legacyMetrics: true, stateScope: "process" } },
+    (configPath) => {
+      withEnv({ exportIntervalSeconds: "5", legacyMetrics: "maybe", stateScope: "host" }, () => {
+        const settings = resolveMetricsSettings(loadConfig(configPath))
+        assert.equal(settings.exportIntervalSeconds, 45, "越界值不应覆盖")
+        assert.equal(settings.legacyMetrics, true, "非法布尔不应覆盖")
+        assert.equal(settings.stateScope, "process", "非法口径不应覆盖")
+      })
+    }
+  )
+})
+
+test("布尔归一化：metrics 段写成字符串 \"true\" 也按 true 处理", () => {
+  withConfigFile({ metrics: { legacyMetrics: "true", stateMetrics: "false" } }, (configPath) => {
+    const config = loadConfig(configPath)
+    assert.equal(config.metrics.legacyMetrics, true)
+    assert.equal(config.metrics.stateMetrics, false)
+  })
+})

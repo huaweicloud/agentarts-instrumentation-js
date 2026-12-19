@@ -98,14 +98,24 @@ bash 版加 `trap ... EXIT`。
 ## 残余风险（有意保留，需使用者知情）
 
 1. **会话内容默认外发**：`features.captureMessageContent` 默认 `true`，会上报用户
-   消息、助手回复、系统提示词、工具调用的参数与结果。这是产品设计选择，已在
-   README、`config.example.json` 与插件描述中显著提示，并支持关闭。
-2. **设备标识**：`user.id` 未配置时取主机名。建议显式设置 `user.id`。
-   （此前上报的 `agent.dsh.cwd` 工作目录已按要求移除，不再外发本地路径。）
-3. **凭据为明文文件**：未接入 Windows DPAPI / macOS Keychain 等系统密钥库。
-   当前用"文件权限收紧"控制访问面。
-4. **TLS 未做证书 pinning**：使用系统根证书校验（grpc-js 默认），未固定证书。
-   属常规做法；若部署环境要求 pinning 需另行实现。
+    消息、助手回复、系统提示词、工具调用的参数与结果。这是产品设计选择，已在
+    README、`config.example.json` 与插件描述中显著提示，并支持关闭。
+2. **设备标识与会话标识随指标外发**：开启指标上报（AOM）后，每条指标都带公共 Label
+    `user_id` 与 `conversation_id`（会话 ID），用于按用户 / 会话维度统计与 Token 排行；
+    两者是高基数 Label，采集侧设有基数上限（`metrics.maxConversationCardinality` /
+    `metrics.maxUserCardinality`，超限归并为 `other`）。该行为**不受**
+    `features.captureMessageContent` 影响：关闭内容采集后指标仍携带这两个标识。
+    `user.id` 未配置时取主机名，建议显式设置 `user.id`。指标不包含任何消息内容、
+    提示词或工具参数 / 结果文本。（此前上报的 `agent.dsh.cwd` 工作目录已按要求移除，
+    不再外发本地路径。）
+3. **进程资源指标**：状态类指标上报 DSH 进程的 CPU / 内存使用率，以及进程级实例标识
+    （`instance`，形如 `dsh-<pid>-<启动时间>`，仅由进程号与启动时间组成，不含主机名等设备信息）。
+4. **凭据为明文文件**：未接入 Windows DPAPI / macOS Keychain 等系统密钥库。
+    当前用"文件权限收紧"控制访问面。
+5. **TLS 未做证书 pinning**：使用系统根证书校验（grpc-js 默认），未固定证书。
+    属常规做法；若部署环境要求 pinning 需另行实现。
+6. **指标通道的必填项**：`agentarts_project_id` 既是 AOM 的 `projectid` 头，也是指标
+    必填 Label；缺失时指标通道不启用（插件日志提示缺失项），不会带空项目 ID 上报。
 
 ## 复现本次审查
 
