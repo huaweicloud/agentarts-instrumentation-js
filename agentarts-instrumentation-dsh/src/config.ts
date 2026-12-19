@@ -34,6 +34,7 @@ const DEFAULT_CONFIG = {
     exportIntervalSeconds: 60, // 上报周期（秒），规范建议 30 或 60
     maxConversationCardinality: 100, // conversation_id 基数上限，超限归并为 other（0 表示不限制）
     maxUserCardinality: 100, // user_id 基数上限，同上
+    maxSeriesPerWindow: 2000, // 单个上报周期内的序列总数上限，超限的新序列折叠到 other（0 表示不限制）
     legacyMetrics: false, // 过渡期双发旧的累计型指标（gen_ai.* / gen_ai_*）
     stateMetrics: true, // 上报状态类指标（活跃会话、实例数、CPU、内存）
     stateScope: "process" // CPU / 内存口径：process（DSH 进程）| system（整机）
@@ -63,6 +64,7 @@ export const KNOWN_METRICS_KEYS = [
   "exportIntervalSeconds",
   "maxConversationCardinality",
   "maxUserCardinality",
+  "maxSeriesPerWindow",
   "legacyMetrics",
   "stateMetrics",
   "stateScope"
@@ -74,7 +76,8 @@ export const METRICS_BOOLEAN_KEYS = ["legacyMetrics", "stateMetrics"] as const
 export const METRICS_INTEGER_RANGES: Readonly<Record<string, { min: number; max: number }>> = {
   exportIntervalSeconds: { min: 10, max: 3600 },
   maxConversationCardinality: { min: 0, max: 100_000 },
-  maxUserCardinality: { min: 0, max: 100_000 }
+  maxUserCardinality: { min: 0, max: 100_000 },
+  maxSeriesPerWindow: { min: 0, max: 200_000 }
 }
 /** CPU / 内存口径的合法取值 */
 export const METRICS_STATE_SCOPES = ["process", "system"] as const
@@ -102,6 +105,19 @@ const OTel_BOOLEAN_KEYS = [
   "agentarts_agentops_otel_agent_apm_enable",
   "agentarts_agentops_otel_agent_aom_enable"
 ] as const
+
+/** 会写进 gRPC metadata 的配置键：值里不允许出现控制字符（CR / LF 会破坏 header 边界） */
+export const HEADER_VALUE_KEYS = [
+  "agentarts_agentops_apm_token",
+  "agentarts_agentops_aom_access_code",
+  "agentarts_agentops_aom_prometheus_id",
+  "agentarts_project_id"
+] as const
+
+/** 去掉 header 值中的控制字符（保留首尾空白以外的可见字符），用于写入 gRPC metadata 之前 */
+export function sanitizeHeaderValue(value: unknown): string {
+  return String(value ?? "").replace(/[\u0000-\u001f\u007f]/g, "")
+}
 
 // 资源类型默认 agent（平台通用取值），可在配置中通过 otel.resource_type 覆盖；
 // 需要标识新产品时填 deepseekharness —— 便于新旧版本共存。
@@ -487,6 +503,7 @@ export interface MetricsSettings {
   exportIntervalSeconds: number
   maxConversationCardinality: number
   maxUserCardinality: number
+  maxSeriesPerWindow: number
   legacyMetrics: boolean
   stateMetrics: boolean
   stateScope: (typeof METRICS_STATE_SCOPES)[number]
@@ -515,6 +532,7 @@ export function resolveMetricsSettings(config: Record<string, any> | undefined):
     exportIntervalSeconds: integer("exportIntervalSeconds"),
     maxConversationCardinality: integer("maxConversationCardinality"),
     maxUserCardinality: integer("maxUserCardinality"),
+    maxSeriesPerWindow: integer("maxSeriesPerWindow"),
     legacyMetrics: bool("legacyMetrics"),
     stateMetrics: bool("stateMetrics"),
     stateScope: (METRICS_STATE_SCOPES as readonly string[]).includes(scope) ? scope : defaults.stateScope
@@ -716,6 +734,18 @@ export function validateConfig(config: Record<string, any>): ConfigIssue[] {
     const value = otel[key]
     if (value !== undefined && value !== null && typeof value !== "string") {
       issues.push({ field: `otel.${key}`, message: `expected string, got ${typeof value}` })
+    }
+  }
+
+  // 写入 gRPC metadata 的值不能含控制字符：CR / LF 会破坏 header 边界（请求注入）。
+  // 告警里不回显取值，避免凭据进入日志。
+  for (const key of HEADER_VALUE_KEYS) {
+    const value = otel[key]
+    if (typeof value === "string" && /[\u0000-\u001f\u007f]/.test(value)) {
+      issues.push({
+        field: `otel.${key}`,
+        message: "contains control characters (CR/LF); they will be stripped from the request header"
+      })
     }
   }
 

@@ -9,8 +9,8 @@ import type { Attributes, HrTime } from "@opentelemetry/api"
 import { AggregationTemporality, DataPointType } from "@opentelemetry/sdk-metrics"
 import type { CollectionResult, GaugeMetricData, MetricData, MetricProducer } from "@opentelemetry/sdk-metrics"
 import { emptyResource } from "@opentelemetry/resources"
+import { mergeSnapshots, nowHrTime } from "./aggregator.js"
 import type { BaseLabelSet, SeriesAccumulator, WindowSnapshot } from "./aggregator.js"
-import { nowHrTime } from "./aggregator.js"
 import type { StateMetricsSampler, StateSample } from "./state.js"
 import {
   CALL_DURATION_BUCKET_BOUNDARIES,
@@ -68,6 +68,8 @@ export interface GenaiMetricProducerOptions {
   scope?: { name: string; version?: string }
   /** 未提供时不上报状态类指标 */
   state?: StateMetricsSource
+  /** 状态类指标采样 / 构造失败时的回调（调用类指标不受影响，仍正常导出） */
+  onStateError?: (error: unknown) => void
 }
 
 const INT = ValueType.INT
@@ -309,32 +311,129 @@ export function groupGaugeMetrics(points: MetricPoint[], startTime: HrTime, endT
   return metrics
 }
 
-/** 周期增量 Gauge 的 MetricProducer：每次 collect 取走累加器的当前窗口 */
+/** 等待合并重发的窗口数上限：超过后整体丢弃并计数（连续长时间导出失败才会触发） */
+export const MAX_PENDING_WINDOWS = 50
+
+/**
+ * 周期增量 Gauge 的 MetricProducer：每次 collect 取走累加器的当前窗口。
+ *
+ * 导出失败窗口保留：导出器通过 settle() 告知某个窗口的最终导出结果；失败的窗口进入
+ * pending（最多一个合并后的快照），在下一次 collect 时与新窗口合并后一并导出。
+ * 语义是至少一次（at-least-once）：平台实际已入库但回调报告失败时，重发会造成重复计数。
+ */
 export class GenaiMetricProducer implements MetricProducer {
   private readonly scope: { name: string; version?: string }
   private readonly startedAt = nowHrTime()
+  /** 导出失败、等待合并重发的窗口（多个窗口合并为一个快照） */
+  private pending: WindowSnapshot | null = null
+  private pendingWindows = 0
+  private resentWindows = 0
+  private droppedWindows = 0
+  /** 最近一次交给导出器的窗口（导出器据此调用 settle） */
+  private issued: WindowSnapshot | null = null
+  /** 最近一次交给导出器的窗口里已经携带的「历史失败窗口」数（连续失败时逐次累加） */
+  private issuedCarry = 0
+  /** 最近一次丢弃待重发窗口的原因 */
+  private discardReason: string | null = null
 
   constructor(private readonly options: GenaiMetricProducerOptions) {
     this.scope = options.scope ?? { name: "agentarts-instrumentation-dsh" }
   }
 
+  /** 最近一次交给导出器的窗口；导出包装层在调用 export 时取走引用，结束时回传给 settle */
+  peekIssued(): WindowSnapshot | null {
+    return this.issued
+  }
+
+  /** 当前等待合并重发的窗口数 */
+  get pendingWindowCount(): number {
+    return this.pendingWindows
+  }
+
+  /** 已合并到后续窗口重发的窗口数 */
+  get resentWindowCount(): number {
+    return this.resentWindows
+  }
+
+  /** 重发仍失败或超过保留上限而丢弃的窗口数 */
+  get droppedWindowCount(): number {
+    return this.droppedWindows
+  }
+
+  /** 最近一次丢弃待重发窗口的原因 */
+  get lastDiscardReason(): string | null {
+    return this.discardReason
+  }
+
+  /** 丢弃全部待重发窗口（进程退出、无法再重发时调用），返回丢弃的窗口数 */
+  discardPending(reason: string): number {
+    const dropped = this.pendingWindows
+    if (dropped > 0) {
+      this.droppedWindows += dropped
+      this.discardReason = reason
+    }
+    this.pending = null
+    this.pendingWindows = 0
+    return dropped
+  }
+
+  /**
+   * 导出器回调某个窗口的最终结果。失败时把该窗口保留到下一次采集合并重发；
+   * 成功时不做任何事（已有的 pending 仍会并入下一窗口）。
+   *
+   * 待重发的窗口数按「原始窗口」计：一个已经携带了 N 个历史失败窗口的快照再次失败时，
+   * 待重发数记为 N + 1，这样连续失败会在 MAX_PENDING_WINDOWS 处触发丢弃，待重发内存有界。
+   */
+  settle(snapshot: WindowSnapshot | null, ok: boolean): void {
+    if (ok || snapshot === null) return
+    const carried = snapshot === this.issued ? this.issuedCarry : 0
+    this.pending = this.pending === null ? snapshot : mergeSnapshots(this.pending, snapshot)
+    this.pendingWindows += 1 + carried
+    if (this.pendingWindows > MAX_PENDING_WINDOWS) {
+      this.droppedWindows += this.pendingWindows
+      this.pending = null
+      this.pendingWindows = 0
+      this.discardReason = `more than ${MAX_PENDING_WINDOWS} failed windows pending`
+    }
+  }
+
+  /** 把待重发的窗口并入本次取走的窗口 */
+  private consumePending(taken: WindowSnapshot): WindowSnapshot {
+    this.issuedCarry = this.pendingWindows
+    if (this.pending === null) return taken
+    const merged = mergeSnapshots(this.pending, taken)
+    this.resentWindows += this.pendingWindows
+    this.pending = null
+    this.pendingWindows = 0
+    return merged
+  }
+
   async collect(): Promise<CollectionResult> {
     const endTime = nowHrTime()
+    // 本次交给导出器的窗口：构造失败时据此把已取走的数据留给下一次重发
+    let issued: WindowSnapshot | null = null
     try {
-      const snapshot = this.options.aggregator.takeWindow(endTime)
+      const snapshot = this.consumePending(this.options.aggregator.takeWindow(endTime))
+      issued = snapshot
+      this.issued = snapshot
       const metrics = buildWindowMetrics(snapshot, this.options.commonLabels, this.options.userId)
       const state = this.options.state
       if (state) {
-        metrics.push(
-          ...buildStateMetrics(
-            this.options.commonLabels,
-            this.options.userId,
-            state,
-            state.sampler.sample(),
-            this.startedAt,
-            endTime
+        try {
+          metrics.push(
+            ...buildStateMetrics(
+              this.options.commonLabels,
+              this.options.userId,
+              state,
+              state.sampler.sample(),
+              this.startedAt,
+              endTime
+            )
           )
-        )
+        } catch (error) {
+          // 状态类指标只是附加信息：采样或构造失败不能带走已取走的调用指标窗口
+          this.options.onStateError?.(error)
+        }
       }
       return {
         resourceMetrics: {
@@ -345,7 +444,8 @@ export class GenaiMetricProducer implements MetricProducer {
         errors: []
       }
     } catch (error) {
-      // 单次采集失败不能拖垮整条导出链路：返回空结果并上报错误
+      // 单次采集失败不能拖垮整条导出链路：返回空结果、上报错误，并保留已取走的窗口待重发
+      if (issued !== null) this.settle(issued, false)
       return {
         resourceMetrics: { resource: EMPTY_RESOURCE, scopeMetrics: [] },
         errors: [error]

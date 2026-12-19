@@ -5,7 +5,8 @@
 import * as os from "node:os"
 import * as path from "node:path"
 import { CONFIG_PATH, detectDshVersion, loadConfig, resolveOutputDir, resolveReportingState, validateConfig, watchConfig } from "./config.js"
-import { initLogger, log, logError, setDebugEnabled, setLogRetentionDays } from "./logger.js"
+import { initLogger, log, logError, redactEndpoint, setDebugEnabled, setLogRetentionDays, setRedactedValues } from "./logger.js"
+import { noteObserverError } from "./health.js"
 import { DshTraceCoordinator } from "./coordinator.js"
 import {
   beginRootSpan,
@@ -31,10 +32,27 @@ const ConfigSchema = {
   }
 }
 
+/**
+ * 同一进程内只允许一个探针实例上报。
+ *
+ * 配置文件是全局共享的，若两份插件副本（例如热重载时新旧模块重叠、或同一进程加载了两个
+ * profile 的插件）同时上报，平台会收到双倍的 span 与指标。当前实例在 globalThis 上登记
+ * 自己的「停止函数」；新实例启动时先调用旧实例的停止函数（如果还在），再接管。
+ */
+const PROBE_STOP_KEY = "__agentartsDshProbeStop__"
+type ProbeStopHandle = { version: string; stop: () => void }
+const stopRegistry = globalThis as unknown as { [PROBE_STOP_KEY]?: ProbeStopHandle }
+
 export default class DshMetricsPlugin {
   static inject = ["sessions"]
   static Config = ConfigSchema
   coordinator: DshTraceCoordinator | null = null
+  /** 本实例持有的上报管线令牌（关闭时只有持有者才能关闭） */
+  private pipelineToken: symbol | null = null
+  /** 已登记的资源清理函数（配置监听、事件订阅）；初始化中途失败时据此回收 */
+  private disposers: (() => void)[] = []
+  /** 幂等的卸载函数；takeover 时也会被新实例调用 */
+  private unload: (() => void) | null = null
 
   constructor(ctx: any, cordisConfig: { enabled?: boolean }) {
     const dsh = ctx
@@ -57,6 +75,39 @@ export default class DshMetricsPlugin {
       )
       return
     }
+    // 纵深防御：凭据一旦进入任何日志参数都会被替换为占位符
+    setRedactedValues([config.otel?.agentarts_agentops_apm_token, config.otel?.agentarts_agentops_aom_access_code])
+    try {
+      this.start(dsh, config, reporting.apmEnabled, reporting.aomEnabled)
+    } catch (error) {
+      // 探针初始化失败绝不能影响宿主：输出可操作的错误，回收已启动的资源，插件保持惰性
+      const message = `[agentarts-dsh] plugin initialization failed; collection is disabled for this session: ${
+        error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+      }`
+      dsh.logger.warn(message)
+      logError(message)
+      try {
+        if (this.unload) {
+          this.unload()
+        } else {
+          // 卸载函数尚未建立：逐项回收已登记的资源，再关闭可能已启动的上报管线
+          for (const dispose of this.disposers.reverse()) {
+            try {
+              dispose()
+            } catch {
+              // 单个清理失败不影响其余清理
+            }
+          }
+          void shutdownOtel(this.pipelineToken ?? undefined)
+        }
+      } catch (cleanupError) {
+        dsh.logger.warn(`[agentarts-dsh] cleanup after a failed initialization also failed: ${String(cleanupError)}`)
+      }
+    }
+  }
+
+  /** 初始化日志、上报管线、协调器与事件订阅（可能抛错，由构造函数兜底） */
+  private start(dsh: any, config: any, apmEnabled: boolean, aomEnabled: boolean) {
     const outputDir = resolveOutputDir(config)
     const logsDir = path.join(outputDir, "logs")
     initLogger(logsDir, config.features?.logRetentionDays ?? 14)
@@ -70,47 +121,10 @@ export default class DshMetricsPlugin {
       captureMessageContent: config.features.captureMessageContent,
       // 资源版本上报值：自动探测的 DSH 版本
       resourceVersion: detectDshVersion(),
-      apmEnabled: config.otel?.agentarts_agentops_otel_agent_apm_enable ?? false,
-      aomEnabled: config.otel?.agentarts_agentops_otel_agent_aom_enable ?? false
+      apmEnabled,
+      aomEnabled
     })
     // 启动校验：字段拼写/缺失/类型问题集中告警（仅告警，不阻止运行）
-    for (const issue of validateConfig(config)) {
-      const message = `[agentarts-dsh] config warning [${issue.field}]: ${issue.message}`
-      dsh.logger.warn(message)
-      logError(message)
-    }
-    // 只启用确定可用的通道：声明开启但缺字段的那一路不注册导出器
-    const userId = config["user.id"] || os.hostname()
-    initOtel(
-      {
-        ...config.otel,
-        agentarts_agentops_otel_agent_apm_enable: reporting.apmEnabled,
-        agentarts_agentops_otel_agent_aom_enable: reporting.aomEnabled,
-        metrics: config.metrics
-      },
-      { userId }
-    )
-    log("[agentarts-dsh] OTel initialized", {
-      apm: reporting.apmEnabled,
-      aom: reporting.aomEnabled,
-      metrics: config.metrics
-    })
-    this.coordinator = new DshTraceCoordinator(config, userId, dsh.logger)
-    this.coordinator.onTurnStart = (startTime, parentContext, subagentName, isSubagent) => {
-      return beginRootSpan(startTime, parentContext, subagentName, isSubagent)
-    }
-    this.coordinator.onTurnComplete = (events, handle) => {
-      if (events.length === 0) return undefined
-      log("[agentarts-dsh] reporting turn events:", events.length, handle ? "(pre-created root span)" : "")
-      return reportEvents(events, handle)
-    }
-    // 调用类指标：LLM / 工具 / 步骤 / turn 结束时即时累计（AOM 未开启时为空操作）
-    this.coordinator.onMetricEvent = recordCallMetric
-    // 状态类指标 agent_active_sessions：当前有 turn 进行中的会话数
-    setActiveSessionsSupplier(() => this.coordinator?.activeTurnCount() ?? 0)
-    for (const session of dsh.sessions.list()) this.coordinator.adoptSession(session)
-    // 热重载：轻量字段（features/agent_name）即时生效；otel/metrics/enabled/outputDir/user.id
-    // 变更只提示重启（OTel 管线与 userId 在构造期绑定，不支持热切换）。
     const reportIssues = (target: Record<string, any>) => {
       for (const issue of validateConfig(target)) {
         const message = `[agentarts-dsh] config warning [${issue.field}]: ${issue.message}`
@@ -118,34 +132,90 @@ export default class DshMetricsPlugin {
         logError(message)
       }
     }
+    reportIssues(config)
+    // 同进程冲突检测：若已有另一个探针实例在上报，先让它停止，避免双倍上报
+    const previous = stopRegistry[PROBE_STOP_KEY]
+    if (previous) {
+      dsh.logger.warn(
+        `[agentarts-dsh] another AgentArts DSH probe instance (version ${previous.version}) is already reporting in this process; stopping it to avoid duplicate reporting`
+      )
+      logError("[agentarts-dsh] stopped another active AgentArts DSH probe instance in this process before taking over")
+      try {
+        previous.stop()
+      } catch (error) {
+        dsh.logger.warn(`[agentarts-dsh] failed to stop the previous probe instance cleanly: ${String(error)}`)
+      }
+    }
+    // 只启用确定可用的通道：声明开启但缺字段的那一路不注册导出器
+    const userId = config["user.id"] || os.hostname()
+    this.pipelineToken = initOtel(
+      {
+        ...config.otel,
+        agentarts_agentops_otel_agent_apm_enable: apmEnabled,
+        agentarts_agentops_otel_agent_aom_enable: aomEnabled,
+        metrics: config.metrics
+      },
+      { userId, healthFilePath: path.join(outputDir, "health.json") }
+    )
+    log("[agentarts-dsh] OTel initialized", {
+      apm: apmEnabled,
+      aom: aomEnabled,
+      metrics: config.metrics
+    })
+    const coordinator = new DshTraceCoordinator(config, userId, dsh.logger)
+    coordinator.onTurnStart = (startTime, parentContext, subagentName, isSubagent) => {
+      return beginRootSpan(startTime, parentContext, subagentName, isSubagent)
+    }
+    coordinator.onTurnComplete = (events, handle) => {
+      if (events.length === 0) return undefined
+      log("[agentarts-dsh] reporting turn events:", events.length, handle ? "(pre-created root span)" : "")
+      return reportEvents(events, handle)
+    }
+    // 调用类指标：LLM / 工具 / 步骤 / turn 结束时即时累计（AOM 未开启时为空操作）
+    coordinator.onMetricEvent = recordCallMetric
+    // 观测面自身异常计入健康计数（health.json）
+    coordinator.onObserverError = (message) => noteObserverError(new Error(message))
+    this.coordinator = coordinator
+    // 状态类指标 agent_active_sessions：当前有 turn 进行中的会话数
+    setActiveSessionsSupplier(() => this.coordinator?.activeTurnCount() ?? 0)
+    for (const session of dsh.sessions.list()) coordinator.adoptSession(session)
+    // 热重载：轻量字段（features/agent_name）即时生效；otel/metrics/enabled/outputDir/user.id
+    // 变更只提示重启（OTel 管线与 userId 在构造期绑定，不支持热切换）。
     const stopConfigWatch = watchConfig(
       CONFIG_PATH,
       (next) => {
-        const restartReasons: string[] = []
-        if (JSON.stringify(config.otel ?? null) !== JSON.stringify(next.otel ?? null)) {
-          restartReasons.push("otel (reporting settings)")
-        }
-        if (JSON.stringify(config.metrics ?? null) !== JSON.stringify(next.metrics ?? null)) {
-          restartReasons.push("metrics (metric export settings)")
-        }
-        if (config.enabled !== next.enabled) restartReasons.push("enabled")
-        if (config.outputDir !== next.outputDir) restartReasons.push("outputDir")
-        if (config["user.id"] !== next["user.id"]) restartReasons.push("user.id")
-        // 原地更新共享 config 对象（coordinator 持有同一引用，features 开关即时生效）
-        config.features.debug = next.features.debug
-        config.features.captureMessageContent = next.features.captureMessageContent
-        config.features.linkSubagentTrace = next.features.linkSubagentTrace
-        config.features.logRetentionDays = next.features.logRetentionDays
-        config.agent_name = next.agent_name
-        setDebugEnabled(next.features.debug)
-        setCaptureContentEnabled(next.features.captureMessageContent)
-        setAgentName(next.agent_name)
-        setLogRetentionDays(next.features.logRetentionDays)
-        reportIssues(next)
-        log("[agentarts-dsh] config reloaded (hot-applied: features, agent_name)")
-        dsh.logger.info("[agentarts-dsh] config reloaded; features and agent_name applied without restart")
-        if (restartReasons.length > 0) {
-          const message = `[agentarts-dsh] config change requires a DSH restart to take effect: ${restartReasons.join(", ")}`
+        // 回调运行在定时器里：任何异常都不能变成未捕获异常拖垮宿主进程
+        try {
+          const restartReasons: string[] = []
+          if (JSON.stringify(config.otel ?? null) !== JSON.stringify(next.otel ?? null)) {
+            restartReasons.push("otel (reporting settings)")
+          }
+          if (JSON.stringify(config.metrics ?? null) !== JSON.stringify(next.metrics ?? null)) {
+            restartReasons.push("metrics (metric export settings)")
+          }
+          if (config.enabled !== next.enabled) restartReasons.push("enabled")
+          if (config.outputDir !== next.outputDir) restartReasons.push("outputDir")
+          if (config["user.id"] !== next["user.id"]) restartReasons.push("user.id")
+          // 原地更新共享 config 对象（coordinator 持有同一引用，features 开关即时生效）
+          config.features.debug = next.features.debug
+          config.features.captureMessageContent = next.features.captureMessageContent
+          config.features.linkSubagentTrace = next.features.linkSubagentTrace
+          config.features.logRetentionDays = next.features.logRetentionDays
+          config.agent_name = next.agent_name
+          setDebugEnabled(next.features.debug)
+          setCaptureContentEnabled(next.features.captureMessageContent)
+          setAgentName(next.agent_name)
+          setLogRetentionDays(next.features.logRetentionDays)
+          reportIssues(next)
+          log("[agentarts-dsh] config reloaded (hot-applied: features, agent_name)")
+          dsh.logger.info("[agentarts-dsh] config reloaded; features and agent_name applied without restart")
+          if (restartReasons.length > 0) {
+            const message = `[agentarts-dsh] config change requires a DSH restart to take effect: ${restartReasons.join(", ")}`
+            dsh.logger.warn(message)
+            logError(message)
+          }
+        } catch (error) {
+          const message = `[agentarts-dsh] failed to apply the reloaded config; keeping current settings: ${String(error)}`
           dsh.logger.warn(message)
           logError(message)
         }
@@ -156,7 +226,8 @@ export default class DshMetricsPlugin {
         logError(message)
       }
     )
-    const disposers = [
+    const disposers = this.disposers
+    disposers.push(
       stopConfigWatch,
       dsh.on("session/created", (session: any) => {
         try {
@@ -174,24 +245,34 @@ export default class DshMetricsPlugin {
         }
       }),
       dsh.on("llm/stream", (options: any, next: () => AsyncIterable<any>) => this.coordinator!.interceptLlm(options, next))
-    ]
+    )
+    /** 卸载：解除监听、收尾进行中的 span、flush 并关闭上报管线；可安全重复调用 */
+    let unloaded = false
+    const unload = async () => {
+      if (unloaded) return
+      unloaded = true
+      for (const dispose of disposers.reverse()) dispose()
+      if (stopRegistry[PROBE_STOP_KEY]?.stop === unload) delete stopRegistry[PROBE_STOP_KEY]
+      try {
+        this.coordinator?.closeAll()
+      } catch (error) {
+        dsh.logger.warn(`[agentarts-dsh] failed to close live spans: ${String(error)}`)
+      }
+      await shutdownOtel(this.pipelineToken ?? undefined)
+      log("[agentarts-dsh] plugin unloaded")
+    }
+    this.unload = () => {
+      void unload()
+    }
+    stopRegistry[PROBE_STOP_KEY] = { version: PROBE_VERSION, stop: this.unload }
     dsh.effect(
-      () => async () => {
-        for (const dispose of disposers.reverse()) dispose()
-        try {
-          this.coordinator?.closeAll()
-        } catch (error) {
-          dsh.logger.warn(`[agentarts-dsh] failed to close live spans: ${String(error)}`)
-        }
-        await shutdownOtel()
-        log("[agentarts-dsh] plugin unloaded")
-      },
+      () => unload,
       "agentarts-dsh: detach listeners and shutdown OTLP"
     )
     const traceEndpoint = config.otel?.agentarts_agentops_apm_exporter_endpoint ?? "(not configured)"
     const metricEndpoint = config.otel?.agentarts_agentops_aom_exporter_endpoint ?? "(not configured)"
     dsh.logger.info(
-      `[agentarts-dsh] loaded; traces=${traceEndpoint}; metrics=${metricEndpoint}; content=${
+      `[agentarts-dsh] loaded; traces=${redactEndpoint(traceEndpoint)}; metrics=${redactEndpoint(metricEndpoint)}; content=${
         config.features.captureMessageContent ? "enabled" : "disabled"
       }`
     )

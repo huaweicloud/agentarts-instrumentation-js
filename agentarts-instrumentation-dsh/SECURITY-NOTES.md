@@ -89,6 +89,12 @@ bash 版加 `trap ... EXIT`。
   `GLOBAL_OPENTELEMETRY_API_KEY = Symbol.for(...)`，与凭据无关）
 - git 全量历史中无凭据、无私钥、无 `.env` 等敏感文件
 - 运行日志不含 token / access code（已用真实值比对）
+- **日志脱敏兜底**：插件启动时把 APM token 与 AOM 接入码登记为敏感值，文件日志的任何参数
+  （字符串、对象、Error 堆栈）在写入前都会把敏感值替换为 `***`；上报地址中的 userinfo
+  （`https://user:pass@host`）在日志里只保留 `***@host`。即使将来新增日志不小心带上凭据，也不会落盘。
+  有单元测试断言凭据不出现在日志文件中（`src/test/logger.test.ts`）
+- **gRPC header 输入校验**：写入 metadata 的凭据与 ID 会去掉控制字符（CR / LF），防止 header 边界被破坏；
+  配置里出现这类字符时启动告警提示，告警信息不回显凭据。metadata 键全部小写，符合 gRPC 要求
 - 构建产物中无构建机绝对路径、用户名、主机名
 - 插件运行期不使用 `eval` / `new Function` / `child_process`
 - 凭据仅用于 gRPC metadata（`authentication`、`authorization: Bearer`），

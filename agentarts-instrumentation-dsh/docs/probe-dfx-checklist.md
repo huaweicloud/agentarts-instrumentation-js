@@ -1,0 +1,265 @@
+# DSH 探针 DFX Checklist
+
+> 参考通用的[框架探针 DFX 必做 Checklist 与设计参考](https://github.com/huaweicloud/agentarts-instrumentation-python/blob/jiuwen-metrics/openjiuwen/docs/probe-dfx-checklist.md)，
+> 按 DSH 插件的形态逐项落地与评估。评估对象是 `agentarts-instrumentation-dsh`（分支 `feat/dsh-genai-metrics`）。
+>
+> 术语：DFX = Design for X，涵盖可靠性、可观测性、安全、性能、兼容性、可测试性、可维护性、可运维性。
+> 优先级：**P0** 必做项，缺失时不应发布；**P1** 推荐的工程化增强项；**P2** 可选项。
+
+状态图例：✅ 已满足　⚠️ 部分满足（已注明缺口）　❌ 未满足　➖ 不适用于本探针形态
+
+## 0. 探针形态与评估口径
+
+DSH 探针不是 import hook / javaagent 式的自动插桩，而是运行在 DSH 宿主进程内的 cordis 插件：
+订阅宿主事件（`session/created|event|disposed`、`llm/stream`）得到会话、turn、step、LLM 与工具调用的生命周期，
+在内存中聚合成 span 与周期增量指标，经 OTLP gRPC 直连 AgentArts APM / AOM。因此：
+
+- 「注入」相关条目按**插件加载与事件订阅**的语义评估，不存在 patch 宿主模块、改写 loader 的步骤；
+- 「业务线程」指 DSH 的事件回调线程：探针在回调里只做内存级工作，网络导出全部发生在 SDK 的后台定时器上；
+- DSH 宿主本身没有 OTLP 导出能力，探针使用私有的 `TracerProvider` / `MeterProvider`，不注册全局 provider。
+
+## 1. 核心设计原则（DSH 落地）
+
+1. **观测面不侵入业务面**：事件回调里只做事件记录、内存聚合与 span 对象创建；导出、重试、序列化都在
+   `BatchSpanProcessor` 与指标 reader 的后台定时器上进行；文件日志是异步追加，没有同步网络 I/O，也没有锁。
+2. **失败必须降级且有界**：导出队列 2048 条、单批 64 条 / 3 MiB、指标单批 5000 个数据点、重试 3 次、
+   退避 2s / 8s、关闭等待 35s、单窗口序列 2000 条、Label 取值 128 字节、待重发窗口 50 个——每一项都有硬上限和计数。
+3. **配置与语义尽早校验**：启动时 `validateConfig` 汇总告警（拼错键给建议、必填项缺失、取值越界、凭据含控制字符）；
+   声明开启但缺必填项的通道不注册导出器，并在 DSH 主日志说明缺什么；非法数值回退默认值而不是带病运行。
+4. **自观测是一等公民**：`health.ts` 维护两条通道的入队 / 导出 / 失败 / 重试 / 丢弃 / 队列深度与最近一次成功、失败时间及原因，
+   经 `health.json`、每次指标导出的摘要行、关闭时的摘要行暴露，回答「开没开、发了多少、丢了多少、为什么」。
+5. **凭据最小暴露**：凭据只进入 gRPC metadata；登记为敏感值后任何日志参数都会被替换为 `***`；
+   端点 userinfo 在日志里脱敏；告警信息不回显凭据；内容采集有总开关且支持热关闭。
+6. **可回归、可回滚**：`dsh plugin add / remove` 即安装 / 卸载；插件卸载（含热重载）时解除监听、flush 并关闭管线；
+   193 个单元测试覆盖配置、导出、聚合、协调器与各项 DFX 保护。
+
+## 2. 参考架构（DSH 版：数据面 / 控制面）
+
+```text
+DSH 宿主进程
+├─ 插件入口 plugin.ts（cordis 插件，按需加载）
+│    ├─ 无可用配置 → 完全惰性（不建日志、不订阅事件、不拦截 llm/stream）
+│    ├─ 配置加载 config.ts：JSONC + 同名环境变量 + ${VAR} 占位符 + 布尔归一化，启动校验告警
+│    ├─ 同进程冲突检测：已有探针实例在上报 → 先让它停止，再接管（避免双倍上报）
+│    └─ 初始化失败 → 回收已启动资源、保持惰性，DSH 主日志给出原因
+├─ 数据面（宿主事件回调）
+│    ├─ coordinator.ts：session / turn / step / LLM / tool 生命周期 → EventRecord；映射失败回退（不丢事件）
+│    ├─ otel-reporter.ts：EventRecord → invoke_agent / react step / chat / execute_tool span
+│    └─ metrics/aggregator.ts：调用结束时即时累计（周期增量，双缓冲窗口，基数 / 序列 / 字节上限）
+├─ 导出面（SDK 后台定时器）
+│    ├─ TracePipeline：BatchSpanProcessor（队列 2048）→ 按 64 条 / 3 MiB 分批 → 有界重试 → 丢弃可观测
+│    └─ MetricsPipeline：PeriodicExportingMetricReader → GenaiMetricProducer → 按数据点分批 → 有界重试
+│                                                             └─ 失败窗口保留，合并进下一窗口重发
+└─ 控制面 / 观测面
+     ├─ health.ts：通道计数 + observer 异常 + 指标管道计数 → health.json / 日志摘要 / getHealth()
+     ├─ logger.ts：按日切分日志、按天保留、凭据脱敏、告警限频
+     └─ ShutdownCoordinator：解除监听 → 收尾进行中的 span → 两通道并行 flush + shutdown（各自 35s 上限）
+```
+
+## 3. DFX Checklist（逐项结论）
+
+### A. 注入与宿主兼容性
+
+| 项 | 优先级 | 状态 | 说明与证据 |
+|---|---|---|---|
+| 延迟注入 | P0 | ✅ | cordis 按需加载插件；无可用配置时在创建日志、协调器与事件订阅之前直接返回，对未接入的 profile 零开销（`src/plugin.ts` 构造函数、`resolveReportingState`） |
+| 幂等 | P0 | ✅ | 同一模块内重复 `initOtel` 会先分离并关闭旧管线再重建，归属令牌保证旧实例的卸载不会关掉新管线；`shutdownOtel`、卸载函数、`adoptSession` 均幂等；`turn.ended` 防止重复上报；context manager 以 globalThis 标记防止重复注册（`src/otel-reporter.ts` `initOtel` / `shutdownOtel` / `ensureContextManager`） |
+| 冲突检测 | P0 | ✅ | DSH 宿主无原生 OTLP 导出；探针只用私有 provider，不会与宿主或第三方 OTel 叠加；同一进程出现第二个探针实例时，新实例先调用旧实例登记的停止函数再接管（`src/plugin.ts` `PROBE_STOP_KEY`） |
+| 多进程 / 沙箱传播 | P0 | ✅ / ➖ | LLM 调用全部经过宿主 `llm/stream`，工具子进程不产生 LLM 调用，无需重新布防；子 agent 会话在同一进程内经 `parentSession` 识别；配置可完全由同名环境变量提供，不依赖父进程内存（`src/config.ts` `applyDirectEnvOverrides`） |
+| 失败不影响宿主 | P0 | ✅ | 构造函数整体兜底：初始化异常时回收已登记的监听与管线、插件保持惰性并输出原因；每个事件回调、LLM chunk、span 构建、指标记录各自捕获异常；LLM 流自身的错误原样抛回宿主，不吞错（`src/plugin.ts`、`src/coordinator.ts` `onSessionEvent`） |
+| 兼容性矩阵 | P0 | ⚠️ | `engines.dsh >= 0.2.1-rc.2`、`engines.node >= 24.9.0` 已声明，接入指导列出支持的操作系统；但仓库 CI 仍是占位脚本，没有按 DSH / Node 版本做矩阵验证 |
+| 热重载 / 诊断命令 | P1 | ✅ | `features.*` 与 `agent_name` 热生效，其余变更提示重启；配置脚本有 `status` 子命令（不打印凭据）；`health.json` 可随时查看探针状态 |
+
+### B. 业务无侵扰 / 故障隔离
+
+| 项 | 优先级 | 状态 | 说明与证据 |
+|---|---|---|---|
+| 业务路径零网络 | P0 | ✅ | 事件回调只做内存聚合；导出发生在 SDK 定时器上；日志为异步追加；没有会在回调里等待的锁。每条 span 的明细日志已降为 debug 级别 |
+| 全回调异常隔离 | P0 | ✅ | 投影、span 构建、指标派生、flush、shutdown 每层独立捕获；状态类指标采样失败只丢状态指标，已取走的调用指标窗口照常导出；配置热重载回调运行在定时器里，也有兜底（`src/metrics/producer.ts` `collect`、`src/plugin.ts` `watchConfig` 回调） |
+| 投影失败回退 | P0 | ✅ | 映射函数对畸形输入设防：`content` 不是数组、缺少 `source` 等情况返回空结果而不是抛错，`tool.result` 事件照常生成，工具不会被误判为被 harness 中断的失败；异常计入 `observer.errors`（`src/mapping.ts`、`src/coordinator.ts` `endTool`） |
+| 不污染全局状态 | P0 | ✅ | 私有 `TracerProvider` / `MeterProvider`，从不调用全局注册；context manager 只在尚未注册时注册；OTel diag logger 只作用于 bundle 内的 API 副本 |
+| 构造 / 关闭清理 | P0 | ✅ | APM 与 AOM 初始化各自捕获异常，一路失败不影响另一路；关闭时两通道并行、各自带超时、`allSettled` 汇合；构造失败时逐项回收已登记的资源 |
+| 避免无限等待 | P0 | ✅ | 关闭等待 35s（两条通道各自竞速）；`BatchSpanProcessor` 与指标 reader 的导出超时已与探针的重试总时长（3 × 30s + 10s 退避）对齐，SDK 不会在重试尚未结束时误报超时；重试定时器 `unref`，不拖住进程退出（`EXPORT_TOTAL_DEADLINE_MS`） |
+| 延迟 / CPU 开销基准 | P1 | ❌ | 没有事件处理开销的基准回归 |
+
+### C. 可靠性与容量
+
+| 项 | 优先级 | 状态 | 说明与证据 |
+|---|---|---|---|
+| 有界队列 | P0 | ✅ | trace：队列 2048 条，单批 64 条 / 3 MiB；metrics：单批 5000 个数据点。队列满时 SDK 丢弃新 span，探针按「入队 − 已导出 − 队列深度」推导丢弃量写入 `health.json`，SDK 的 WARN 也会进入日志 |
+| 有限重试 | P0 | ✅ | 每批最多 3 次，退避 2s / 8s，单次超时 30s；耗尽后 `export FAILED` 日志含端点、错误码与错误信息，便于排查端点 / 凭据 / 网络（`exportWithRetry`） |
+| 重试恢复可观察 | P0 | ✅ | 重试与最终成功都有日志并带 `attempt`；`health.json` 记录累计重试次数与最近一次失败原因 |
+| Metrics 失败窗口保留 | P0 | ✅ | 导出失败的窗口进入待重发队列，下一次采集时与新窗口合并重发（至少一次语义：平台已入库但回调报告失败时可能重复计数）；最多保留 50 个原始窗口，超过后丢弃并计数；关闭时仍未能重发的窗口明确记录为丢弃（`GenaiMetricProducer.settle`） |
+| 高基数防护 | P0 | ✅ | `conversation_id` / `user_id` 各有基数上限（默认 100，超限归并 `other`，长期不活跃的取值被淘汰）；单窗口序列总数上限（默认 2000，超限折叠到 `other`）；Label 取值 128 字节上限（超长截断并加省略号）；三类折叠 / 截断都有计数 |
+| 优雅关闭与 flush | P0 | ✅ | 卸载时收尾进行中的 span，两通道各自完成最后一次导出；超时与失败都有日志；`health.json` 写入最终快照 |
+| 进程异常退出语义 | P0 | ⚠️ | 已声明：插件卸载（含热重载）会 flush；进程被强杀或崩溃时，丢失导出队列中尚未导出的 span（最多 2048 条）、当前指标窗口（最多一个周期）与待重发窗口。不做磁盘 spool（有意取舍）。Ctrl+C 是否触发插件卸载取决于 DSH 宿主 |
+| 过载降级 | P1 | ❌ | 没有采样或按优先级丢弃 |
+
+### D. 可观测性 / 自监控
+
+| 项 | 优先级 | 状态 | 说明与证据 |
+|---|---|---|---|
+| 启动摘要 | P0 | ✅ | `OTel init config` 与 `APM (Traces) initialized` / `AOM (Metrics) initialized` 输出通道开关、脱敏后的端点、协议、导出超时、重试次数与退避、导出周期、队列与批次上限、基数上限；不输出凭据 |
+| 禁用原因明确 | P0 | ✅ | `collection is disabled` / `not configured, plugin stays idle (incomplete: APM (endpoint + token), ...)`；`validateConfig` 对拼错键、缺失项、越界值、含控制字符的凭据逐项告警；通道初始化失败有独立日志 |
+| 健康计数 | P0 | ✅ | `src/health.ts`：trace 与 metrics 各有 `enqueued / exported / exportOk / exportFail / retries / dropped / queueDepth / lastSuccessTs / lastFailureTs / lastError`；metrics 另有 `pendingWindows / resentWindows / foldedOther / seriesCapFolded / labelsTruncated`；observer 有 `errors / lastError / suppressedLogs` |
+| 关键节点汇总日志 | P0 | ✅ | 每次指标导出的 `exporting` 行附带一行健康摘要；关闭时输出 `OTel shutdown complete; health: ...`；导出最终失败、待重发窗口被丢弃都有明确日志 |
+| 告警限频 | P0 | ✅ | 协调器的告警按事件类型限频（60 秒窗口只输出第一条，窗口结束后的第一条注明抑制条数），DSH 主日志与文件日志同步限频；上报层的异常按位置限频；被抑制条数计入 `observer.suppressedLogs` |
+| 可查询接口 | P0 | ✅ | 进程内 `getHealth()`；运行期间每次导出后更新 `<outputDir>/health.json`，不必翻日志即可判断通道状态 |
+| 诊断审计模式 | P1 | ✅ | `features.debug` 输出每个数据点的 Label 与取值、step 事件时间戳、span 创建明细 |
+
+### E. 安全与隐私
+
+| 项 | 优先级 | 状态 | 说明与证据 |
+|---|---|---|---|
+| 凭据来源 | P0 | ✅ | `config.json`（配置脚本写入后收紧权限：Windows 移除继承仅保留当前用户 / SYSTEM / Administrators，Linux / macOS `600`）、同名环境变量、`${VAR}` 占位符；仓库内无硬编码凭据（`SECURITY-NOTES.md`） |
+| 日志脱敏 | P0 | ✅ | APM token 与 AOM 接入码登记为敏感值，文件日志的任何参数在写入前替换为 `***`；端点中的 userinfo 只保留 `***@host`；告警信息不回显凭据；有单元测试断言凭据不出现在日志文件中（`src/logger.ts` `setRedactedValues` / `redactEndpoint`） |
+| 输入校验 | P0 | ✅ | 写入 gRPC metadata 的值去掉 CR / LF 等控制字符，配置里出现时启动告警；metadata 键全部小写；导出批量 / 字节预算等数值环境变量非法时回退默认值并记录 |
+| 传输安全 | P0 | ⚠️ | 域名形式的端点默认补 `https://`；IP 或非 443 端口的端点默认补 `http://`（内网 gRPC 约定，需走 TLS 时显式写 `https://`）；没有跳过证书校验的选项 |
+| PII 控制 | P0 | ⚠️ | `features.captureMessageContent` 总开关（默认开启、热生效），关闭后 `skill` 工具仍只上报技能名；没有字段级的截断 / 脱敏策略，超大工具结果会原样进入 span（见第 8 节） |
+| 最小权限 | P0 | ✅ | 凭据只用于 gRPC metadata，不进入任何 span 属性；配置脚本的中间文件在失败路径也会清理（`try/finally` / `trap`）；含明文凭据的备份最多保留 5 份并同样收紧权限 |
+| 制品签名 / SBOM | P1 | ❌ | 没有制品签名或 SBOM；依赖漏洞曾用 `npm audit` 清零（`SECURITY-NOTES.md`） |
+
+### F. 性能与资源
+
+| 项 | 优先级 | 状态 | 说明与证据 |
+|---|---|---|---|
+| 异步导出 | P0 | ✅ | trace 批处理 + 后台导出；指标按窗口聚合，每个周期导出一次，不逐事件上报 |
+| 内存封顶 | P0 | ⚠️ | 导出队列条数、单批字节、单窗口序列数、Label 字节、待重发窗口数都有硬上限。缺口：单个 span 的属性长度没有上限，内容采集开启时超大工具结果会完整进入 span |
+| 日志上限 | P0 | ✅ | 错误与告警限频；每条 span 的明细日志只在 debug 级别输出；日志按天切分并按 `logRetentionDays` 清理 |
+| 不做无谓深拷贝 | P0 | ✅ | 只在导出前按 JSON 估算字节做分批，事件回调里没有序列化 |
+| 基准测试门禁 | P1 | ❌ | 没有延迟、CPU、内存、启动与关闭时长的基线 |
+
+### G. 可运维 / 可部署
+
+| 项 | 优先级 | 状态 | 说明与证据 |
+|---|---|---|---|
+| 一键安装 / 卸载 / 回滚 | P0 | ✅ | `dsh plugin --profile <p> add / remove` 或插件市场；加载后输出 `plugin starting` / `plugin loaded successfully` / 通道 `initialized` 自检日志 |
+| 配置文档与示例 | P0 | ✅ | `config.example.json`（带注释的 JSONC）、`docs/接入指导.md`（参数表、环境变量、容器部署、常见问题、`health.json` 说明）、`docs/指标上报说明.md` |
+| 启动健康自检 | P0 | ✅ | 日志可确认插件已加载、通道已初始化、首轮导出成功；`health.json` 持续反映通道状态 |
+| 纯净环境端到端回归 | P0 | ❌ | 只有 `dist/plugin.mjs` 的加载冒烟测试，没有「全新进程安装 → 发真实请求 → 平台入库验证」的自动化脚本 |
+| 升级兼容 / 发布自动化 | P1 | ⚠️ | `scripts/release.mjs` 提供构建 → 产物漂移校验 → 测试 → 打包清单校验 → 市场索引的发布流水线；仓库 CI 仍是占位脚本 |
+
+### H. 可测试性
+
+| 项 | 优先级 | 状态 | 说明与证据 |
+|---|---|---|---|
+| 单元测试覆盖 | P0 | ✅ | 193 个用例（`node --test`）：配置加载与校验、环境变量、导出重试与分批、聚合与基数、producer、协调器口径、映射、脱敏、限频、失败窗口保留、投影回退、健康计数 |
+| 故障注入测试 | P0 | ⚠️ | 已覆盖：导出失败 / 重试耗尽 / 重试后成功、状态指标采样抛错、采集构造失败、畸形事件负载。缺口：阻塞型 exporter、shutdown 抛异常、导出超时的注入用例 |
+| 契约测试 | P0 | ✅ | 指标名、公共 Label、`le` 边界、`error_type` 受控枚举与失败码映射、span 公共属性都有断言 |
+| 安全测试 | P0 | ✅ | 断言 token / access code 不出现在日志文件、告警不回显凭据、CR / LF 被清理、端点 userinfo 脱敏 |
+| 端到端测试 | P0 | ❌ | 没有在纯净进程 / 容器里验证 trace + metrics 入库的自动化测试 |
+| 混沌 / 长稳 | P1 | ❌ | 没有断网、DNS 抖动、5xx、token 过期、SIGKILL 与内存 soak 测试 |
+| 多版本 CI 矩阵 | P1 | ❌ | CI 为占位脚本 |
+
+### I. 可维护性 / 可扩展性
+
+| 项 | 优先级 | 状态 | 说明与证据 |
+|---|---|---|---|
+| 分层解耦 | P0 | ✅ | 入口（plugin）→ 协调器（事件聚合）→ 映射（纯函数）→ 上报层（span / 导出）→ 指标层（聚合 / 产出 / 采样）→ 自监控（health），层间通过回调注入，协调器与指标层不依赖 OTel SDK |
+| 注册机制 | P0 | ⚠️ | 协调器通过 `onTurnStart / onTurnComplete / onMetricEvent / onObserverError` 回调扩展；单框架探针没有框架适配注册表的需求 |
+| 语义常量集中 | P0 | ✅ | 指标名、Label、桶边界集中在 `src/metrics/types.ts`，失败码映射集中在 `src/metrics/error-type.ts`，配置键集中在 `src/config.ts` |
+| 文档同步 | P0 | ✅ | README、接入指导、指标上报说明、SECURITY-NOTES 与代码同步；本文档记录 DFX 现状 |
+| 版本化契约 / CHANGELOG | P1 | ❌ | 没有 CHANGELOG 与指标契约的版本化策略 |
+
+## 4. DSH 宿主接入适配要点
+
+| 要点 | DSH 探针的处理 |
+|---|---|
+| 加载时机 | 作为 cordis 插件由宿主按需加载；配置不全时保持惰性，不订阅任何事件 |
+| 事件入口 | `session/event`（turn / step / tool 生命周期）与 `llm/stream`（LLM 流式调用）；只处理带 `sessionId` 且无 `purpose` 的 LLM 调用 |
+| 子 agent | 子会话经 `header.parentSession` 识别，`linkSubagentTrace` 开启时以父 turn 的 root span 为 parent；父 turn 结束后才启动的子 agent 形成独立 trace，但仍带 `dsh.session.parent_id` |
+| 上下文传播 | 自定义 `MetricProducer` 直接构造数据点，不经过 SDK 仪表存储，避开单仪表 2000 个 Label 集合的上限与历史序列重发 |
+| 热重载 | `features.*` 与 `agent_name` 即时生效；`otel` / `metrics` / `enabled` / `outputDir` / `user.id` 变更提示重启 |
+| 进程模型 | 每个 DSH 进程各自上报，状态类指标带 `instance`（`dsh-<pid>-<启动时间>`）区分；同一进程只允许一个探针实例上报 |
+
+## 5. 发布前 Definition of Done（验收 10 问）
+
+| # | 问题 | DSH 探针的回答 |
+|---|---|---|
+| 1 | 全新环境一条命令能安装、生效、卸载 / 回滚吗？ | 能：`dsh plugin add` 安装，配置脚本或环境变量写入接入信息后重启生效，`dsh plugin remove` 卸载；回滚即安装旧版本产物 |
+| 2 | 断网 10 分钟，宿主延迟 / 内存是否仍然有界，丢弃量是否可见？ | 是：导出在后台定时器上进行，重试有界；trace 队列 2048 条封顶，溢出量见 `health.json` 的 `trace.dropped`；指标窗口合并重发，最多保留 50 个 |
+| 3 | trace / metrics 各自丢了什么、丢了多少、为什么丢，能否从日志或 `health()` 得到？ | 能：`getHealth()` / `health.json` 的 `dropped`、`exportFail`、`lastError`；日志有 `export FAILED` 与待重发窗口丢弃记录 |
+| 4 | 启动摘要能否回答「开没开、连哪里、参数是什么、为什么没开」？ | 能：通道开关、脱敏端点、协议、超时、重试、周期、上限；未开启时说明缺少哪些必填项 |
+| 5 | 投影 / 派生 / observer 异常是否绝不影响宿主与另一通道？ | 是：每层独立捕获；映射失败回退而不丢事件；状态指标失败不影响调用指标；一路通道初始化失败不影响另一路 |
+| 6 | flush / shutdown 是否有明确预算，最后一窗能否尽力导出，慢链路是否不会拖死停机？ | 是：两通道各 35s 上限并行关闭；指标 reader 关闭时做最后一次采集导出；未能重发的窗口明确记录丢弃 |
+| 7 | 配置错误是否构造期直接报错？ | 以告警形式在加载时集中输出（拼错键给建议、缺必填项、越界、凭据含控制字符）；缺必填项的通道不启用并说明原因；非法数值回退默认值 |
+| 8 | token / header / PII 是否确认不进入日志？敏感字段是否可裁剪？ | token / access code 不进入日志且有强制脱敏与测试；内容采集可整体关闭；字段级裁剪尚未提供 |
+| 9 | 高基数 / 超长 label 场景内存是否封顶并有丢弃计数？ | 是：基数上限、单窗口序列上限、Label 字节上限，`foldedOther / seriesCapFolded / labelsTruncated` 计数 |
+| 10 | 是否在纯净 Docker / 临时进程中完成过 trace + metrics 双通道平台入库验证？ | 手工验证过（接入指导的验证步骤）；尚无自动化的纯净环境回归脚本 |
+
+## 6. 常见反模式对照
+
+| 反模式 | DSH 探针的现状 |
+|---|---|
+| 业务线程里同步发送 OTLP 或等待导出锁 | 没有：事件回调只做内存聚合 |
+| 无界队列、无界 pending、无界 series、无上限重试 | 全部有界：2048 条队列、50 个待重发窗口、2000 条序列、3 次重试 |
+| 探针异常抛给宿主，或转换失败导致整批丢失 | 没有：回调全部捕获；映射失败只丢内容属性，事件与 span 照常生成 |
+| 每个 span 打一条 warning 堆栈 | 没有：异常日志按类别限频，每条 span 的明细日志只在 debug 级别 |
+| 替换宿主 / 全局 provider，或与宿主原生 OTLP 叠加 | 没有：私有 provider；同进程双实例由接管机制消除 |
+| token 出现在日志 / 启动摘要 / 异常栈 | 没有：启动摘要不含凭据，日志强制脱敏 |
+| 关闭时无预算 join 或忽略 shutdown 异常 | 没有：各通道 35s 竞速、异常记录、`allSettled` 汇合 |
+| 只有静默丢弃，没有计数 / 告警 / 汇总 | 没有：丢弃量、失败次数、原因进入 `health.json` 与日志摘要 |
+
+## 7. 本仓库参考实现对照
+
+- 初始化隔离、同进程冲突接管、卸载清理：[plugin.ts](../src/plugin.ts)
+- 配置加载、环境变量、启动校验、凭据输入校验：[config.ts](../src/config.ts)
+- 事件聚合与投影失败回退：[coordinator.ts](../src/coordinator.ts)、[mapping.ts](../src/mapping.ts)
+- 导出重试、按大小分批、导出超时对齐、关闭协调：[otel-reporter.ts](../src/otel-reporter.ts)
+- 周期增量聚合、基数 / 序列 / 字节上限、失败窗口合并：[aggregator.ts](../src/metrics/aggregator.ts)、[producer.ts](../src/metrics/producer.ts)
+- 自监控计数与健康快照：[health.ts](../src/health.ts)
+- 日志脱敏与告警限频：[logger.ts](../src/logger.ts)
+- 指标契约常量与失败码映射：[types.ts](../src/metrics/types.ts)、[error-type.ts](../src/metrics/error-type.ts)
+- 安全审查记录：[SECURITY-NOTES.md](../SECURITY-NOTES.md)
+- DFX 相关测试：[health.test.ts](../src/test/health.test.ts)、[logger.test.ts](../src/test/logger.test.ts)、
+  [projection-fallback.test.ts](../src/test/projection-fallback.test.ts)、
+  [metrics-producer.test.ts](../src/test/metrics-producer.test.ts)、[config-metrics.test.ts](../src/test/config-metrics.test.ts)
+
+## 8. 仍待补齐的项
+
+按优先级排列，均为本文档评估中尚未满足的条目：
+
+**P0**
+
+1. **纯净环境端到端回归脚本**：在全新临时进程（或容器）中安装插件、用本地 OTLP 模拟端点发真实请求，验证 trace 与 metrics
+   两条通道的数据结构；发布前自动执行。
+2. **故障注入测试补全**：阻塞型 exporter、`shutdown` 抛异常、导出超时三类用例。
+3. **span 属性长度上限**：`features.captureMessageContent` 开启时，对 `gen_ai.tool.call.result`、输入 / 输出消息等内容属性
+   做可配置的截断（默认不限），避免超大工具结果把单个 span 推到服务端接收上限。
+4. **进程退出语义确认**：确认 DSH 在 Ctrl+C / SIGTERM 下是否触发插件卸载；若不触发，评估在退出前主动 flush 的方式。
+
+**P1**
+
+5. **CI**：把 `.github/workflows/ci.yml` 的占位脚本替换为真实的 `npm ci` → 构建 → 测试，并按 DSH / Node 版本做矩阵。
+6. **基准回归**：事件处理开销（p99 增量、CPU 占比）、启动与关闭时长基线。
+7. **混沌与长稳**：断网、DNS 抖动、5xx、token 过期、SIGKILL 与内存 soak。
+8. **过载降级**：按优先级丢弃（例如先丢低价值 span）或采样开关。
+9. **字段级 PII 策略**：在总开关之外提供 drop / truncate / redact 规则。
+10. **制品签名 / SBOM、CHANGELOG 与指标契约版本化**。
+
+## 9. 本次改动与验证
+
+本次按上述 checklist 补齐了以下 P0 项（均有单元测试）：
+
+| 补齐项 | 实现 |
+|---|---|
+| 健康计数、汇总日志、可查询接口 | 新增 `src/health.ts`；`health.json` 与 `getHealth()` |
+| 凭据强制脱敏、端点脱敏、告警限频 | `src/logger.ts`；协调器与上报层接入 |
+| 指标失败窗口保留重发 | `GenaiMetricProducer.settle` 与 `mergeSnapshots` |
+| 单窗口序列总数上限、Label 字节上限 | `CallMetricsAggregator`（新配置键 `metrics.maxSeriesPerWindow`） |
+| 初始化失败隔离、重复初始化保护、同进程冲突接管 | `src/plugin.ts`、`initOtel` / `shutdownOtel` 的归属令牌 |
+| 投影失败回退 | `src/mapping.ts` 对畸形输入设防 |
+| 状态指标异常隔离 | `GenaiMetricProducer.collect` |
+| 导出超时与重试总时长对齐、重试定时器 unref | `EXPORT_TOTAL_DEADLINE_MS` |
+| gRPC header 的 CR / LF 校验 | `sanitizeHeaderValue`、`validateConfig` |
+| 日志降级 | 每条 span 的明细日志改为 debug 级别 |
+
+验证方式：
+
+```sh
+cd agentarts-instrumentation-dsh
+npm run build   # tsc + esbuild，重新生成 dist/plugin.mjs
+npm test        # node --test dist/test/*.test.js
+```
+
+本次提交：`tsc` 与 esbuild 构建通过，`dist/plugin.mjs` 已重新构建；全量 193 个测试通过（此前 167 个）。

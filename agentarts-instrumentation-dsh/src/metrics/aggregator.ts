@@ -4,6 +4,8 @@
 //   保证每个事件只被计入一个周期。
 // - 空闲周期对「基础 Label 集合」补 0，用于区分「无数据」与「调用量为零」。
 // - conversation_id / user_id 设基数上限，超限归并为 other，避免时间序列数随会话量膨胀。
+// - 另有两道硬上限：单窗口序列总数上限（maxSeriesPerWindow）与 Label 取值的字节上限
+//   （maxLabelValueBytes），保证任何输入下窗口内存都有界。
 import type { HrTime } from "@opentelemetry/api"
 import {
   CALL_DURATION_BUCKET_BOUNDARIES,
@@ -23,6 +25,40 @@ export function millisToHrTime(ms: number): HrTime {
 /** 当前时刻的 HrTime */
 export function nowHrTime(): HrTime {
   return millisToHrTime(Date.now())
+}
+
+/** 比较两个 HrTime 的先后：a 早于 b 返回负数 */
+function compareHrTime(a: HrTime, b: HrTime): number {
+  return a[0] !== b[0] ? a[0] - b[0] : a[1] - b[1]
+}
+
+/** Label 取值截断后的后缀（省略号，3 字节） */
+const TRUNCATION_SUFFIX = "…"
+
+/** 返回 value 的前缀中能放进 budget 字节的字符数 */
+function prefixLengthWithin(value: string, budget: number): number {
+  let bytes = 0
+  let index = 0
+  while (index < value.length) {
+    const code = value.codePointAt(index)!
+    const charLength = code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4
+    if (bytes + charLength > budget) break
+    bytes += charLength
+    index += code >= 0x10000 ? 2 : 1
+  }
+  return index
+}
+
+/**
+ * 按 UTF-8 字节数截断字符串。
+ *
+ * maxBytes <= 0 表示不限制；超限时结果仍不超过 maxBytes 字节：保留完整的字符
+ * （不会截断在多字节字符中间），并为省略号预留位置，便于在平台上辨认出被截断的取值。
+ */
+export function truncateUtf8(value: string, maxBytes: number): string {
+  if (maxBytes <= 0 || value === "") return value
+  if (prefixLengthWithin(value, maxBytes) >= value.length) return value
+  return value.slice(0, prefixLengthWithin(value, Math.max(0, maxBytes - 3))) + TRUNCATION_SUFFIX
 }
 
 /**
@@ -73,7 +109,7 @@ export class CardinalityLimiter {
     return this.lastSeen.size
   }
 
-  /** 因容量已满而归并的次数（调试用） */
+  /** 因容量已满而归并的次数 */
   get overflowed() {
     return this.overflowCount
   }
@@ -134,7 +170,26 @@ export interface AggregatorOptions {
   maxConversationCardinality?: number
   /** user_id 的基数上限（<= 0 表示不限制） */
   maxUserCardinality?: number
+  /** 单个窗口内允许的序列总数上限（<= 0 表示不限制）；超限的新序列折叠到 other */
+  maxSeriesPerWindow?: number
+  /** Label 取值的 UTF-8 字节上限（<= 0 表示不限制） */
+  maxLabelValueBytes?: number
 }
+
+/** 累加器的运行计数（供健康快照使用） */
+export interface AggregatorStats {
+  /** 因 conversation_id / user_id 基数上限归并为 other 的次数 */
+  foldedOther: number
+  /** 因单窗口序列总数上限而折叠的次数 */
+  seriesCapFolded: number
+  /** 因超过字节上限而截断的 Label 取值个数 */
+  labelsTruncated: number
+}
+
+/** 单窗口序列总数上限的默认值 */
+export const DEFAULT_MAX_SERIES_PER_WINDOW = 2000
+/** Label 取值字节上限的默认值 */
+export const DEFAULT_MAX_LABEL_VALUE_BYTES = 128
 
 function seriesKey(identity: SeriesIdentity) {
   return `${identity.spanKind}\u0000${identity.modelName}\u0000${identity.conversationId}\u0000${identity.userId}`
@@ -164,6 +219,62 @@ function safeNumber(value: number | undefined): number {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0
 }
 
+function addArrays(target: number[], source: readonly number[]) {
+  for (let i = 0; i < target.length; i++) target[i] += source[i] ?? 0
+}
+
+/** 把 source 的累计值累加到 target（两条序列身份相同） */
+function addSeries(target: SeriesAccumulator, source: SeriesAccumulator) {
+  target.count += source.count
+  for (const [errorType, count] of source.errors) target.errors.set(errorType, (target.errors.get(errorType) ?? 0) + count)
+  target.durationSum += source.durationSum
+  addArrays(target.durationBuckets, source.durationBuckets)
+  target.ttftCount += source.ttftCount
+  target.ttftSum += source.ttftSum
+  addArrays(target.ttftBuckets, source.ttftBuckets)
+  target.inputTokens += source.inputTokens
+  target.outputTokens += source.outputTokens
+}
+
+/**
+ * 合并两个窗口快照（earlier 在前、later 在后）：身份相同的序列累加，
+ * 时间范围取两者的并集，基础 Label 集合取并集。
+ *
+ * 用于导出失败后的窗口重发：失败的窗口合并进下一个窗口一起导出（至少一次语义）。
+ */
+export function mergeSnapshots(earlier: WindowSnapshot, later: WindowSnapshot): WindowSnapshot {
+  const merged = new Map<string, SeriesAccumulator>()
+  for (const series of earlier.series) {
+    const copy = newSeries(series)
+    addSeries(copy, series)
+    merged.set(seriesKey(series), copy)
+  }
+  for (const series of later.series) {
+    const key = seriesKey(series)
+    const existing = merged.get(key)
+    if (existing === undefined) {
+      const copy = newSeries(series)
+      addSeries(copy, series)
+      merged.set(key, copy)
+    } else {
+      addSeries(existing, series)
+    }
+  }
+  const baseLabelSets = new Map<string, BaseLabelSet>()
+  for (const snapshot of [earlier, later]) {
+    for (const base of snapshot.baseLabelSets) {
+      const key = baseKey(base.spanKind, base.modelName)
+      if (!baseLabelSets.has(key)) baseLabelSets.set(key, { ...base })
+    }
+  }
+  return {
+    startTime: compareHrTime(earlier.startTime, later.startTime) <= 0 ? earlier.startTime : later.startTime,
+    endTime: compareHrTime(earlier.endTime, later.endTime) >= 0 ? earlier.endTime : later.endTime,
+    series: [...merged.values()],
+    baseLabelSets: [...baseLabelSets.values()]
+  }
+}
+
 export class CallMetricsAggregator {
   private window = new Map<string, SeriesAccumulator>()
   private readonly baseLabelSets = new Map<string, BaseLabelSet>()
@@ -172,6 +283,10 @@ export class CallMetricsAggregator {
   private readonly userLimiter: CardinalityLimiter
   /** 当前窗口序号：每次 takeWindow 递增 */
   private windowIndex = 0
+  private readonly maxSeriesPerWindow: number
+  private readonly maxLabelValueBytes: number
+  private seriesCapFolded = 0
+  private labelsTruncated = 0
 
   constructor(
     private readonly options: AggregatorOptions = {},
@@ -180,6 +295,8 @@ export class CallMetricsAggregator {
     this.windowStart = startTime
     this.conversationLimiter = new CardinalityLimiter(options.maxConversationCardinality ?? 100)
     this.userLimiter = new CardinalityLimiter(options.maxUserCardinality ?? 100)
+    this.maxSeriesPerWindow = options.maxSeriesPerWindow ?? DEFAULT_MAX_SERIES_PER_WINDOW
+    this.maxLabelValueBytes = options.maxLabelValueBytes ?? DEFAULT_MAX_LABEL_VALUE_BYTES
     // DSH 一定能产出的调用类型在启动时即登记心跳；LLM 按模型在实际用到时登记，
     // 避免出现一条「空模型名」的心跳序列。DSH 没有记忆读写，不登记 MEMORY。
     for (const spanKind of ["AGENT", "TOOL", "STEP"] as const) this.registerBaseLabelSet(spanKind, "")
@@ -191,18 +308,41 @@ export class CallMetricsAggregator {
     if (!this.baseLabelSets.has(key)) this.baseLabelSets.set(key, { spanKind, modelName })
   }
 
+  /** 运行计数（基数折叠、序列上限折叠、Label 截断） */
+  get stats(): AggregatorStats {
+    return {
+      foldedOther: this.conversationLimiter.overflowed + this.userLimiter.overflowed,
+      seriesCapFolded: this.seriesCapFolded,
+      labelsTruncated: this.labelsTruncated
+    }
+  }
+
+  /** 按 UTF-8 字节上限截断 Label 取值，并记录截断次数 */
+  private truncateLabel(value: string): string {
+    const truncated = truncateUtf8(value, this.maxLabelValueBytes)
+    if (truncated !== value) this.labelsTruncated += 1
+    return truncated
+  }
+
   /** 记录一次调用（由 coordinator 在调用结束时调用） */
   record(event: CallMetricEvent): void {
     const spanKind = event.spanKind
-    const modelName = spanKind === "LLM" ? String(event.modelName ?? "") : ""
+    const modelName = spanKind === "LLM" ? this.truncateLabel(String(event.modelName ?? "")) : ""
     const identity: SeriesIdentity = {
       spanKind,
       modelName,
-      conversationId: this.conversationLimiter.resolve(String(event.conversationId ?? ""), this.windowIndex),
-      userId: this.userLimiter.resolve(String(event.userId ?? ""), this.windowIndex)
+      conversationId: this.conversationLimiter.resolve(this.truncateLabel(String(event.conversationId ?? "")), this.windowIndex),
+      userId: this.userLimiter.resolve(this.truncateLabel(String(event.userId ?? "")), this.windowIndex)
     }
-    const key = seriesKey(identity)
+    let key = seriesKey(identity)
     let series = this.window.get(key)
+    if (series === undefined && this.maxSeriesPerWindow > 0 && this.window.size >= this.maxSeriesPerWindow) {
+      // 单窗口序列总数已到上限：新序列折叠到 other/other，不再占用新的序列位置
+      this.seriesCapFolded += 1
+      Object.assign(identity, { conversationId: CARDINALITY_OVERFLOW_VALUE, userId: CARDINALITY_OVERFLOW_VALUE })
+      key = seriesKey(identity)
+      series = this.window.get(key)
+    }
     if (series === undefined) {
       series = newSeries(identity)
       this.window.set(key, series)

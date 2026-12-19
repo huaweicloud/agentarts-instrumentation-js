@@ -13,7 +13,7 @@ import {
 import type { DataPoint, MetricData, ResourceMetrics } from "@opentelemetry/sdk-metrics"
 import { resourceFromAttributes } from "@opentelemetry/resources"
 import { CallMetricsAggregator, millisToHrTime } from "../metrics/aggregator.js"
-import { GenaiMetricProducer, buildStateMetrics, buildWindowMetrics } from "../metrics/producer.js"
+import { GenaiMetricProducer, MAX_PENDING_WINDOWS, buildStateMetrics, buildWindowMetrics } from "../metrics/producer.js"
 import { StateMetricsSampler } from "../metrics/state.js"
 import {
   CALL_DURATION_BUCKET_BOUNDARIES,
@@ -405,4 +405,120 @@ test("splitResourceMetricsByDataPoints：超过预算时按数据点切分，单
     "顺序保持"
   )
   assert.equal(chunks[0].resource.attributes["service.name"], "x", "每批保留资源")
+})
+
+const scopeMetricsOf = (result: Awaited<ReturnType<GenaiMetricProducer["collect"]>>) =>
+  result.resourceMetrics.scopeMetrics[0]?.metrics ?? []
+
+test("失败窗口保留：导出失败的窗口合并进下一窗口重发（至少一次语义），成功后不再保留", async () => {
+  const aggregator = new CallMetricsAggregator({}, millisToHrTime(0))
+  const producer = new GenaiMetricProducer({ commonLabels: common, userId: "u1", aggregator })
+
+  aggregator.record(llmEvent())
+  const first = scopeMetricsOf(await producer.collect())
+  assert.equal(value(first, METRIC_NAMES.callCount, { conversation_id: "conv-1" }), 1)
+  // 导出器报告这一窗口最终失败 → 窗口被保留
+  producer.settle(producer.peekIssued(), false)
+  assert.equal(producer.pendingWindowCount, 1)
+  assert.equal(producer.droppedWindowCount, 0)
+
+  // 下一窗口新增 2 次调用：与保留的窗口合并后一起导出
+  aggregator.record(llmEvent())
+  aggregator.record(llmEvent())
+  const second = scopeMetricsOf(await producer.collect())
+  assert.equal(value(second, METRIC_NAMES.callCount, { conversation_id: "conv-1" }), 3, "重发的 1 次 + 新增的 2 次")
+  assert.equal(value(second, METRIC_NAMES.tokenUsage, { conversation_id: "conv-1", usage_type: "input" }), 30)
+  assert.equal(producer.pendingWindowCount, 0)
+  assert.equal(producer.resentWindowCount, 1)
+
+  // 合并窗口的时间范围覆盖被保留窗口的起点
+  const window = scopeMetricsOf(await producer.collect())
+  producer.settle(producer.peekIssued(), true)
+  assert.equal(producer.pendingWindowCount, 0, "成功导出不保留窗口")
+  assert.equal(points(window, METRIC_NAMES.callCount, { conversation_id: "conv-1" }).length, 0, "空闲周期只剩心跳序列")
+
+  // settle(null) 与重复 settle(true) 都是空操作
+  producer.settle(null, false)
+  producer.settle(producer.peekIssued(), true)
+  assert.equal(producer.pendingWindowCount, 0)
+})
+
+test("失败窗口保留：连续失败的窗口合并为一个待重发快照，超过上限后丢弃并计数", async () => {
+  const aggregator = new CallMetricsAggregator({}, millisToHrTime(0))
+  const producer = new GenaiMetricProducer({ commonLabels: common, userId: "u1", aggregator })
+  for (let i = 0; i < MAX_PENDING_WINDOWS; i++) {
+    aggregator.record(llmEvent())
+    await producer.collect()
+    producer.settle(producer.peekIssued(), false)
+  }
+  assert.equal(producer.pendingWindowCount, MAX_PENDING_WINDOWS)
+  assert.equal(producer.droppedWindowCount, 0)
+  aggregator.record(llmEvent())
+  await producer.collect()
+  producer.settle(producer.peekIssued(), false)
+  assert.equal(producer.pendingWindowCount, 0, "超过上限后整体丢弃，待重发内存有界")
+  assert.equal(producer.droppedWindowCount, MAX_PENDING_WINDOWS + 1)
+  assert.match(producer.lastDiscardReason ?? "", /more than/)
+
+  // 丢弃后下一窗口只统计自己的增量；再次失败时待重发链从 1 重新开始
+  aggregator.record(llmEvent())
+  const metrics = scopeMetricsOf(await producer.collect())
+  assert.equal(value(metrics, METRIC_NAMES.callCount, { conversation_id: "conv-1" }), 1)
+  producer.settle(producer.peekIssued(), false)
+  assert.equal(producer.pendingWindowCount, 1, "被丢弃的窗口不再进入新的待重发链")
+  assert.ok(producer.resentWindowCount > 0, "此前每个周期都尝试过合并重发")
+})
+
+test("失败窗口保留：进程退出时 discardPending 丢弃待重发窗口并返回数量", async () => {
+  const aggregator = new CallMetricsAggregator({}, millisToHrTime(0))
+  const producer = new GenaiMetricProducer({ commonLabels: common, userId: "u1", aggregator })
+  aggregator.record(llmEvent())
+  await producer.collect()
+  producer.settle(producer.peekIssued(), false)
+  assert.equal(producer.discardPending("shutdown"), 1)
+  assert.equal(producer.pendingWindowCount, 0)
+  assert.equal(producer.droppedWindowCount, 1)
+  assert.equal(producer.lastDiscardReason, "shutdown")
+  assert.equal(producer.discardPending("shutdown"), 0, "重复调用返回 0")
+})
+
+test("状态指标隔离：采样抛错只丢状态类指标，调用指标照常导出并回调 onStateError", async () => {
+  const aggregator = new CallMetricsAggregator({}, millisToHrTime(0))
+  const stateErrors: unknown[] = []
+  /** 采样必然失败的采样器：模拟 os.cpus() 等系统 API 抛错 */
+  class FailingSampler extends StateMetricsSampler {
+    sample(): never {
+      throw new Error("os.cpus() failed")
+    }
+  }
+  const producer = new GenaiMetricProducer({
+    commonLabels: common,
+    userId: "u1",
+    aggregator,
+    state: { sampler: new FailingSampler("process"), activeSessions: () => 1 },
+    onStateError: (error) => stateErrors.push(error)
+  })
+  aggregator.record(llmEvent())
+  const result = await producer.collect()
+  assert.deepEqual(result.errors, [], "调用指标本身没有错误")
+  const metrics = scopeMetricsOf(result)
+  assert.equal(value(metrics, METRIC_NAMES.callCount, { conversation_id: "conv-1" }), 1, "调用指标不受影响")
+  assert.equal(metrics.some((m) => m.descriptor.name === METRIC_NAMES.activeSessions), false, "状态类指标被跳过")
+  assert.equal(stateErrors.length, 1)
+  assert.match(String(stateErrors[0]), /os\.cpus\(\) failed/)
+})
+
+test("采集失败不丢数据：构造指标抛错时返回错误并保留已取走的窗口，下一窗口补发", async () => {
+  const aggregator = new CallMetricsAggregator({}, millisToHrTime(0))
+  const broken = new GenaiMetricProducer({ commonLabels: null as unknown as CommonLabels, userId: "u1", aggregator })
+  aggregator.record(llmEvent())
+  const failed = await broken.collect()
+  assert.equal(failed.errors.length, 1)
+  assert.equal(failed.resourceMetrics.scopeMetrics.length, 0, "本次不导出半成品")
+  assert.equal(broken.pendingWindowCount, 1, "已取走的窗口被保留")
+  // 修好后的下一窗口把保留的窗口一起带出
+  const healthy = new GenaiMetricProducer({ commonLabels: common, userId: "u1", aggregator })
+  aggregator.record(llmEvent())
+  const metrics = scopeMetricsOf(await healthy.collect())
+  assert.equal(value(metrics, METRIC_NAMES.callCount, { conversation_id: "conv-1" }), 1, "新 producer 不共享旧 producer 的 pending")
 })

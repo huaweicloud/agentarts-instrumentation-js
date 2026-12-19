@@ -4,7 +4,14 @@ import assert from "node:assert/strict"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { KNOWN_METRICS_KEYS, KNOWN_ROOT_KEYS, loadConfig, resolveMetricsSettings, validateConfig } from "../config.js"
+import {
+  KNOWN_METRICS_KEYS,
+  KNOWN_ROOT_KEYS,
+  loadConfig,
+  resolveMetricsSettings,
+  sanitizeHeaderValue,
+  validateConfig
+} from "../config.js"
 
 function withEnv(values: Record<string, string | undefined>, fn: () => void) {
   const saved: Record<string, string | undefined> = {}
@@ -55,6 +62,7 @@ test("validateConfig：默认与合法的 metrics 段都不告警", () => {
     exportIntervalSeconds: 30,
     maxConversationCardinality: 0,
     maxUserCardinality: 5000,
+    maxSeriesPerWindow: 0,
     legacyMetrics: true,
     stateMetrics: false,
     stateScope: "system"
@@ -68,6 +76,7 @@ test("validateConfig：metrics 段的未知键、类型错误与越界取值都�
     exportIntervalSecond: 60,
     exportIntervalSeconds: 5,
     maxConversationCardinality: -1,
+    maxSeriesPerWindow: -1,
     legacyMetrics: "yes",
     stateScope: "host"
   }
@@ -80,6 +89,7 @@ test("validateConfig：metrics 段的未知键、类型错误与越界取值都�
   )
   assert.ok(fields.includes("metrics.exportIntervalSeconds"), "低于下限应告警")
   assert.ok(fields.includes("metrics.maxConversationCardinality"), "负数应告警")
+  assert.ok(fields.includes("metrics.maxSeriesPerWindow"), "序列上限为负应告警")
   assert.ok(fields.includes("metrics.legacyMetrics"), "非布尔应告警")
   assert.ok(fields.includes("metrics.stateScope"), "非法口径应告警")
   for (const key of KNOWN_METRICS_KEYS.filter((k) => k !== "stateScope")) {
@@ -124,6 +134,7 @@ test("resolveMetricsSettings：缺省与非法取值回退默认值", () => {
     exportIntervalSeconds: 60,
     maxConversationCardinality: 100,
     maxUserCardinality: 100,
+    maxSeriesPerWindow: 2000,
     legacyMetrics: false,
     stateMetrics: true,
     stateScope: "process"
@@ -134,6 +145,7 @@ test("resolveMetricsSettings：缺省与非法取值回退默认值", () => {
         exportIntervalSeconds: "30",
         maxConversationCardinality: 1.5,
         maxUserCardinality: -3,
+        maxSeriesPerWindow: 2.5,
         legacyMetrics: "true",
         stateMetrics: 0,
         stateScope: "container"
@@ -141,6 +153,8 @@ test("resolveMetricsSettings：缺省与非法取值回退默认值", () => {
     }),
     resolveMetricsSettings(undefined)
   )
+  // 0 表示不限制，是合法取值
+  assert.equal(resolveMetricsSettings({ metrics: { maxSeriesPerWindow: 0 } }).maxSeriesPerWindow, 0)
 })
 
 test("键名环境变量：metrics 段可用同名环境变量覆盖", () => {
@@ -151,6 +165,7 @@ test("键名环境变量：metrics 段可用同名环境变量覆盖", () => {
         {
           exportIntervalSeconds: "30",
           maxConversationCardinality: "0",
+          maxSeriesPerWindow: "500",
           legacyMetrics: "true",
           stateMetrics: "0",
           stateScope: "system"
@@ -159,6 +174,7 @@ test("键名环境变量：metrics 段可用同名环境变量覆盖", () => {
           const settings = resolveMetricsSettings(loadConfig(configPath))
           assert.equal(settings.exportIntervalSeconds, 30)
           assert.equal(settings.maxConversationCardinality, 0)
+          assert.equal(settings.maxSeriesPerWindow, 500)
           assert.equal(settings.legacyMetrics, true)
           assert.equal(settings.stateMetrics, false)
           assert.equal(settings.stateScope, "system")
@@ -189,4 +205,32 @@ test("布尔归一化：metrics 段写成字符串 \"true\" 也按 true 处理",
     assert.equal(config.metrics.legacyMetrics, true)
     assert.equal(config.metrics.stateMetrics, false)
   })
+})
+
+test("输入校验：写入 gRPC header 的凭据含控制字符时告警，且告警不回显凭据", () => {
+  const config = aomConfig()
+  const secret = `tok-en-12345\r\nx-injected: 1`
+  config.otel.agentarts_agentops_apm_token = secret
+  config.otel.agentarts_agentops_aom_access_code = "code\u0007"
+  const issues = validateConfig(config).filter((i) => /control characters/.test(i.message))
+  assert.deepEqual(
+    issues.map((i) => i.field).sort(),
+    ["otel.agentarts_agentops_aom_access_code", "otel.agentarts_agentops_apm_token"]
+  )
+  for (const issue of issues) {
+    assert.equal(issue.message.includes("x-injected"), false, "告警信息不能回显凭据内容")
+    assert.equal(issue.message.includes("tok-en"), false)
+  }
+  // 不含控制字符的凭据不告警
+  const clean = aomConfig()
+  clean.otel.agentarts_agentops_apm_token = "abc-DEF_123"
+  assert.equal(validateConfig(clean).some((i) => /control characters/.test(i.message)), false)
+})
+
+test("sanitizeHeaderValue：去掉 CR / LF 与其他控制字符，保留可见字符", () => {
+  assert.equal(sanitizeHeaderValue("tok\r\nx-injected: 1"), "tokx-injected: 1")
+  assert.equal(sanitizeHeaderValue("code\u0007\u001f"), "code")
+  assert.equal(sanitizeHeaderValue("abc-DEF_123"), "abc-DEF_123")
+  assert.equal(sanitizeHeaderValue(undefined), "")
+  assert.equal(sanitizeHeaderValue(null), "")
 })

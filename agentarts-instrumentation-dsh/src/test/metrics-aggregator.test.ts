@@ -1,7 +1,15 @@
 // 指标聚合模块单元测试：桶边界与 le 格式、周期增量与重置、空闲补 0、基数上限、error_type 映射。
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { CallMetricsAggregator, CardinalityLimiter, millisToHrTime } from "../metrics/aggregator.js"
+import {
+  DEFAULT_MAX_LABEL_VALUE_BYTES,
+  DEFAULT_MAX_SERIES_PER_WINDOW,
+  CallMetricsAggregator,
+  CardinalityLimiter,
+  mergeSnapshots,
+  millisToHrTime,
+  truncateUtf8
+} from "../metrics/aggregator.js"
 import { classifyErrorType, ERROR_CODE_MAPPING } from "../metrics/error-type.js"
 import {
   CALL_DURATION_BUCKET_BOUNDARIES,
@@ -209,8 +217,9 @@ test("基数上限：旧会话连续多个周期不活跃后被淘汰，新会�
 test("error_type：DSH LLM_FAILURE_CODES 全量码都有明确分类，且取值都在受控枚举内", () => {
   // 来源：@deepseek-ai/dsh-llm/src/error.ts（LLM_FAILURE_CODES）
   const dshCodes = [
-    "ABORTED", "ACCOUNT_QUOTA", "ACCOUNT_SIGN_IN_REQUIRED", "ACCOUNT_TOKEN_INVALID", "AUTH",
-    "CLIENT_UPGRADE_REQUIRED", "CONTENT_REFUSED", "CONTEXT_WINDOW_EXCEEDED", "DISCOVERY_FAILED",
+    "ABORTED", "ACCOUNT_QUOTA", "ACCOUNT_SIGN_IN_REQUIRED",
+    "ACCOUNT_TOKEN_INVALID", "AUTH", "CLIENT_UPGRADE_REQUIRED", "CONTENT_REFUSED",
+    "CONTEXT_WINDOW_EXCEEDED", "DISCOVERY_FAILED",
     "DISCOVERY_UNSUPPORTED", "DUPLICATE_ADAPTER", "DUPLICATE_DIRECTORY", "DUPLICATE_DISCOVERY",
     "EMPTY_RESPONSE", "FILES_API", "IMAGE_OFFLOAD_REQUIRED", "INVALID_ADAPTER", "INVALID_CATALOG",
     "INVALID_CONFIG", "INVALID_CREDENTIAL", "INVALID_DIRECTORY", "INVALID_DISCOVERY",
@@ -292,4 +301,108 @@ test("error_type：工具与记忆失败按调用类型归类，未识别码与�
   )
   assert.equal(classifyErrorType("TOOL", "PLUGIN_UNLOADED"), "internal_error")
   assert.equal(classifyErrorType("MEMORY", "INTERRUPTED"), "internal_error", "harness 中断码不区分调用类型")
+})
+
+test("truncateUtf8：按 UTF-8 字节截断，结果不超过上限且不截断多字节字符", () => {
+  const bytes = (text: string) => Buffer.byteLength(text, "utf8")
+  assert.equal(truncateUtf8("abcdef", 0), "abcdef", "<= 0 表示不限制")
+  assert.equal(truncateUtf8("", 10), "")
+  assert.equal(truncateUtf8("abcdef", 6), "abcdef", "恰好放得下时原样返回")
+  assert.equal(truncateUtf8("abcdef", 5), "ab…", "为省略号预留 3 字节")
+  assert.equal(bytes(truncateUtf8("abcdef", 5)), 5)
+  assert.equal(truncateUtf8("中文", 6), "中文")
+  assert.equal(truncateUtf8("中文字", 7), "中…")
+  assert.equal(bytes(truncateUtf8("中文字", 7)), 6)
+  assert.equal(truncateUtf8("😀😀", 4), "…", "放不下一个完整字符时只剩省略号")
+  const long = "a".repeat(500)
+  assert.equal(bytes(truncateUtf8(long, DEFAULT_MAX_LABEL_VALUE_BYTES)), DEFAULT_MAX_LABEL_VALUE_BYTES)
+  assert.ok(truncateUtf8(long, DEFAULT_MAX_LABEL_VALUE_BYTES).endsWith("…"))
+})
+
+test("Label 字节上限：超长的 conversation_id / user_id / model_name 被截断并计数，正常长度不受影响", () => {
+  const aggregator = new CallMetricsAggregator({}, millisToHrTime(0))
+  const longId = "c".repeat(300)
+  aggregator.record(base({ conversationId: longId, userId: "u".repeat(300), modelName: "m".repeat(300) }))
+  aggregator.record(base({ conversationId: "c-normal" }))
+  const snapshot = aggregator.takeWindow(millisToHrTime(1_000))
+  const truncated = snapshot.series.find((s) => s.conversationId !== "c-normal")!
+  assert.equal(Buffer.byteLength(truncated.conversationId, "utf8"), DEFAULT_MAX_LABEL_VALUE_BYTES)
+  assert.ok(truncated.conversationId.endsWith("…"))
+  assert.equal(Buffer.byteLength(truncated.userId, "utf8"), DEFAULT_MAX_LABEL_VALUE_BYTES)
+  assert.equal(Buffer.byteLength(truncated.modelName, "utf8"), DEFAULT_MAX_LABEL_VALUE_BYTES)
+  const normal = snapshot.series.find((s) => s.conversationId === "c-normal")!
+  assert.equal(normal.conversationId, "c-normal")
+  assert.equal(normal.modelName, "m1", "默认 128 字节上限不影响正常的模型名")
+  assert.deepEqual(aggregator.stats, { foldedOther: 0, seriesCapFolded: 0, labelsTruncated: 3 })
+  // 上限可配置；0 表示不限制
+  const unlimited = new CallMetricsAggregator({ maxLabelValueBytes: 0 }, millisToHrTime(0))
+  unlimited.record(base({ conversationId: longId }))
+  assert.equal(unlimited.takeWindow(millisToHrTime(1_000)).series[0].conversationId, longId)
+  assert.equal(unlimited.stats.labelsTruncated, 0)
+})
+
+test("单窗口序列总数上限：超限的新序列折叠到 other/other，窗口内序列数有界", () => {
+  const aggregator = new CallMetricsAggregator({ maxSeriesPerWindow: 2 }, millisToHrTime(0))
+  for (const conversationId of ["c1", "c2", "c3", "c4"]) aggregator.record(base({ conversationId }))
+  const snapshot = aggregator.takeWindow(millisToHrTime(1_000))
+  assert.equal(snapshot.series.length, 3, "两条真实序列 + 一条折叠序列")
+  assert.deepEqual(snapshot.series.map((s) => s.conversationId).sort(), ["c1", "c2", "other"])
+  const folded = snapshot.series.find((s) => s.conversationId === "other")!
+  assert.equal(folded.userId, "other")
+  assert.equal(folded.count, 2, "c3 与 c4 都计入折叠序列")
+  assert.equal(aggregator.stats.seriesCapFolded, 2)
+  // 新窗口重新计数
+  aggregator.record(base({ conversationId: "c5" }))
+  assert.equal(aggregator.takeWindow(millisToHrTime(2_000)).series[0].conversationId, "c5")
+  // 默认上限与 0（不限制）
+  assert.equal(DEFAULT_MAX_SERIES_PER_WINDOW, 2000)
+  const unlimited = new CallMetricsAggregator({ maxSeriesPerWindow: 0 }, millisToHrTime(0))
+  for (let i = 0; i < 5; i++) unlimited.record(base({ conversationId: `c${i}` }))
+  assert.equal(unlimited.takeWindow(millisToHrTime(1_000)).series.length, 5)
+})
+
+test("mergeSnapshots：身份相同的序列累加，时间范围与基础 Label 集合取并集，不修改入参", () => {
+  const first = new CallMetricsAggregator({}, millisToHrTime(0))
+  first.record(base({ durationSeconds: 1 }))
+  first.record(base({ errorType: "timeout" }))
+  first.record(base({ spanKind: "TOOL", modelName: undefined, conversationId: "tool-conv" }))
+  const a = first.takeWindow(millisToHrTime(60_000))
+  const second = new CallMetricsAggregator({}, millisToHrTime(60_000))
+  second.record(base({ durationSeconds: 3, errorType: "rate_limit" }))
+  second.record(base({ spanKind: "LLM", modelName: "m2", conversationId: "c2" }))
+  const b = second.takeWindow(millisToHrTime(120_000))
+  const beforeA = JSON.stringify(a, (_key, value) => (value instanceof Map ? [...value.entries()] : value))
+  const beforeB = JSON.stringify(b, (_key, value) => (value instanceof Map ? [...value.entries()] : value))
+
+  const merged = mergeSnapshots(a, b)
+  assert.deepEqual(merged.startTime, millisToHrTime(0))
+  assert.deepEqual(merged.endTime, millisToHrTime(120_000))
+  assert.equal(merged.series.length, 3)
+  const shared = merged.series.find((s) => s.spanKind === "LLM" && s.conversationId === "c1")!
+  assert.equal(shared.count, 3)
+  assert.equal(shared.durationSum, 4.5, "1 + 0.5 + 3")
+  assert.equal(shared.errors.get("timeout"), 1)
+  assert.equal(shared.errors.get("rate_limit"), 1)
+  assert.equal(shared.durationBuckets[shared.durationBuckets.length - 1], 3, "+Inf 桶等于合并后的调用数")
+  assert.equal(shared.durationBuckets[6], 1, "只有 0.5s 落在 <= 0.64 的桶里")
+  assert.equal(shared.durationBuckets[7], 2, "0.5s 与 1s 落在 <= 1.28 的桶里")
+  assert.equal(shared.durationBuckets[9], 3, "三个观测值都落在 <= 5.12 的桶里")
+  assert.equal(shared.inputTokens, 0)
+  // 合并顺序不影响结果
+  const reversed = mergeSnapshots(b, a)
+  assert.equal(reversed.series.length, merged.series.length)
+  assert.equal(
+    reversed.series.find((s) => s.spanKind === "LLM" && s.conversationId === "c1")!.durationSum,
+    shared.durationSum
+  )
+  // 入参未被修改
+  assert.equal(
+    JSON.stringify(a, (_key, value) => (value instanceof Map ? [...value.entries()] : value)),
+    beforeA
+  )
+  assert.equal(
+    JSON.stringify(b, (_key, value) => (value instanceof Map ? [...value.entries()] : value)),
+    beforeB
+  )
+  assert.equal(a.series[0].count, 2, "原快照的序列保持原值")
 })

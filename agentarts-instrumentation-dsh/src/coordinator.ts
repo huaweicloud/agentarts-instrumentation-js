@@ -13,7 +13,7 @@ import {
   extractToolResultText,
   llmRequestAttributes
 } from "./mapping.js"
-import { logDebug, logError } from "./logger.js"
+import { logDebug, logError, takeLogSlot } from "./logger.js"
 import { DEFAULT_RESOURCE_TYPE, detectDshVersion } from "./config.js"
 import type { Span } from "@opentelemetry/api"
 import { classifyErrorType } from "./metrics/error-type.js"
@@ -356,7 +356,10 @@ export class DshTraceCoordinator {
         }
       }
     } catch (error) {
-      this.warn(`failed to observe ${event.type} for session ${String(session.id)}: ${errorMessage(error)}`)
+      this.warn(
+        `observe:${event.type}`,
+        `failed to observe ${event.type} for session ${String(session.id)}: ${errorMessage(error)}`
+      )
     }
   }
 
@@ -366,7 +369,7 @@ export class DshTraceCoordinator {
     try {
       llm = this.startLlm(options)
     } catch (error) {
-      this.warn(`failed to start LLM telemetry for session ${options.sessionId}: ${errorMessage(error)}`)
+      this.warn("llm-start", `failed to start LLM telemetry for session ${options.sessionId}: ${errorMessage(error)}`)
     }
     let stream: AsyncIterable<any>
     try {
@@ -562,7 +565,7 @@ export class DshTraceCoordinator {
     try {
       return this.onTurnComplete(events, handle)
     } catch (error) {
-      logError("[agentarts-dsh] onTurnComplete callback failed:", error)
+      this.warn("turn-report", `onTurnComplete callback failed: ${errorMessage(error)}`)
       return undefined
     }
   }
@@ -607,7 +610,7 @@ export class DshTraceCoordinator {
     try {
       this.onMetricEvent(event)
     } catch (error) {
-      logError("[agentarts-dsh] onMetricEvent callback failed:", error)
+      this.warn("metric-event", `onMetricEvent callback failed: ${errorMessage(error)}`)
     }
   }
 
@@ -671,7 +674,7 @@ export class DshTraceCoordinator {
         try {
           this.observeLlmChunk(state, chunk)
         } catch (error) {
-          this.warn(`failed to process an LLM chunk: ${errorMessage(error)}`)
+          this.warn("llm-chunk", `failed to process an LLM chunk: ${errorMessage(error)}`)
         }
         yield chunk
       }
@@ -856,15 +859,17 @@ export class DshTraceCoordinator {
     const turn = state.turn
     const step = turn?.step
     if (turn === undefined || turn.turn !== data.turn || step === undefined || step.step !== data.step) return
-    if (this.config.features.captureMessageContent) turn.contextMessages.push(data.message)
-    const callId = typeof data.message.source.callId === "string" ? data.message.source.callId : undefined
+    const message = data.message
+    if (this.config.features.captureMessageContent && message !== undefined) turn.contextMessages.push(message)
+    // tool/result 的负载可能不带 source（非工具来源的消息）；此时没有 callId 可对应，跳过
+    const callId = typeof message?.source?.callId === "string" ? message.source.callId : undefined
     if (callId === undefined) return
     const tool = step.tools.get(callId)
     if (tool === undefined || tool.ended) return
     tool.ended = true
     const durationMs = endTime - tool.startTimeMs
     const isError = data.error !== undefined
-    const resultText = extractToolResultText(data.message)
+    const resultText = extractToolResultText(message)
     const resultEvent = this.createBaseEvent(state.session, data.turn, "tool.result")
     resultEvent.time_unix_nano = msToNanos(endTime)
     Object.assign(resultEvent, scalarAttributes(state.session, data.turn, this.config.agent_name))
@@ -874,7 +879,7 @@ export class DshTraceCoordinator {
     resultEvent["gen_ai.tool.call.id"] = callId
     resultEvent["gen_ai.tool.call.duration"] = durationMs
     resultEvent["gen_ai.call.status"] = !isError
-    if (this.config.features.captureMessageContent) {
+    if (this.config.features.captureMessageContent && resultText !== "") {
       resultEvent["gen_ai.tool.call.result"] = resultText
     }
     if (isError) {
@@ -985,14 +990,27 @@ export class DshTraceCoordinator {
    * 在 LLM / 工具 / 步骤 / turn 四个结束点即时触发，数据与对应的 span 同源。
    */
   onMetricEvent: ((event: CallMetricEvent) => void) | null = null
+  /**
+   * 观测面异常回调：事件处理、上报回调、指标回调抛错时触发（每次异常都计一次，
+   * 不受日志限频影响），由 plugin.ts 注入健康计数。
+   */
+  onObserverError: ((message: string) => void) | null = null
 
   private debug(message: string) {
     if (this.config.features.debug) this.logger.debug?.(`[agentarts-dsh] ${message}`)
     logDebug("[agentarts-dsh]", message)
   }
 
-  private warn(message: string) {
-    this.logger.warn(`[agentarts-dsh] ${message}`)
-    logError("[agentarts-dsh]", message)
+  /**
+   * 限频告警：同一类 key 在一个窗口内只输出第一条，其余累计到窗口结束后的第一条里。
+   * DSH 主日志（logger.warn）与插件文件日志同步限频，避免持续性故障逐事件刷屏。
+   */
+  private warn(key: string, message: string) {
+    this.onObserverError?.(message)
+    const { allowed, suppressedSinceLast } = takeLogSlot(`coordinator:${key}`)
+    if (!allowed) return
+    const suffix = suppressedSinceLast > 0 ? ` (${suppressedSinceLast} similar warning(s) suppressed in the last 60s)` : ""
+    this.logger.warn(`[agentarts-dsh] ${message}${suffix}`)
+    logError("[agentarts-dsh]", `${message}${suffix}`)
   }
 }
