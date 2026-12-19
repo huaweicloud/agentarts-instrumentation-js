@@ -6,7 +6,6 @@ import {
   DEFAULT_MAX_SERIES_PER_WINDOW,
   CallMetricsAggregator,
   CardinalityLimiter,
-  mergeSnapshots,
   millisToHrTime,
   truncateUtf8
 } from "../metrics/aggregator.js"
@@ -361,50 +360,4 @@ test("单窗口序列总数上限：超限的新序列折叠到 other/other，�
   const unlimited = new CallMetricsAggregator({ maxSeriesPerWindow: 0 }, millisToHrTime(0))
   for (let i = 0; i < 5; i++) unlimited.record(base({ conversationId: `c${i}` }))
   assert.equal(unlimited.takeWindow(millisToHrTime(1_000)).series.length, 5)
-})
-
-test("mergeSnapshots：身份相同的序列累加，时间范围与基础 Label 集合取并集，不修改入参", () => {
-  const first = new CallMetricsAggregator({}, millisToHrTime(0))
-  first.record(base({ durationSeconds: 1 }))
-  first.record(base({ errorType: "timeout" }))
-  first.record(base({ spanKind: "TOOL", modelName: undefined, conversationId: "tool-conv" }))
-  const a = first.takeWindow(millisToHrTime(60_000))
-  const second = new CallMetricsAggregator({}, millisToHrTime(60_000))
-  second.record(base({ durationSeconds: 3, errorType: "rate_limit" }))
-  second.record(base({ spanKind: "LLM", modelName: "m2", conversationId: "c2" }))
-  const b = second.takeWindow(millisToHrTime(120_000))
-  const beforeA = JSON.stringify(a, (_key, value) => (value instanceof Map ? [...value.entries()] : value))
-  const beforeB = JSON.stringify(b, (_key, value) => (value instanceof Map ? [...value.entries()] : value))
-
-  const merged = mergeSnapshots(a, b)
-  assert.deepEqual(merged.startTime, millisToHrTime(0))
-  assert.deepEqual(merged.endTime, millisToHrTime(120_000))
-  assert.equal(merged.series.length, 3)
-  const shared = merged.series.find((s) => s.spanKind === "LLM" && s.conversationId === "c1")!
-  assert.equal(shared.count, 3)
-  assert.equal(shared.durationSum, 4.5, "1 + 0.5 + 3")
-  assert.equal(shared.errors.get("timeout"), 1)
-  assert.equal(shared.errors.get("rate_limit"), 1)
-  assert.equal(shared.durationBuckets[shared.durationBuckets.length - 1], 3, "+Inf 桶等于合并后的调用数")
-  assert.equal(shared.durationBuckets[6], 1, "只有 0.5s 落在 <= 0.64 的桶里")
-  assert.equal(shared.durationBuckets[7], 2, "0.5s 与 1s 落在 <= 1.28 的桶里")
-  assert.equal(shared.durationBuckets[9], 3, "三个观测值都落在 <= 5.12 的桶里")
-  assert.equal(shared.inputTokens, 0)
-  // 合并顺序不影响结果
-  const reversed = mergeSnapshots(b, a)
-  assert.equal(reversed.series.length, merged.series.length)
-  assert.equal(
-    reversed.series.find((s) => s.spanKind === "LLM" && s.conversationId === "c1")!.durationSum,
-    shared.durationSum
-  )
-  // 入参未被修改
-  assert.equal(
-    JSON.stringify(a, (_key, value) => (value instanceof Map ? [...value.entries()] : value)),
-    beforeA
-  )
-  assert.equal(
-    JSON.stringify(b, (_key, value) => (value instanceof Map ? [...value.entries()] : value)),
-    beforeB
-  )
-  assert.equal(a.series[0].count, 2, "原快照的序列保持原值")
 })

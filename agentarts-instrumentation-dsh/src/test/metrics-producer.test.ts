@@ -472,71 +472,106 @@ test("splitResourceMetricsByDataPoints：超过预算时按数据点切分，单
 const scopeMetricsOf = (result: Awaited<ReturnType<GenaiMetricProducer["collect"]>>) =>
   result.resourceMetrics.scopeMetrics[0]?.metrics ?? []
 
-test("失败窗口保留：导出失败的窗口合并进下一窗口重发（至少一次语义），成功后不再保留", async () => {
+/** 构造一个可识别的补发数据块：scope 名作为标记 */
+const payloadOf = (tag: string, metrics: MetricData[]): ResourceMetrics => ({
+  resource: resourceFromAttributes({}),
+  scopeMetrics: [{ scope: { name: tag }, metrics }]
+})
+const tagsOf = (chunks: ResourceMetrics[]) => chunks.map((chunk) => chunk.scopeMetrics[0].scope.name)
+
+test("导出失败保留：只保留未发送成功的数据块，补发时保留原始时间范围，不并入下一窗口", async () => {
   const aggregator = new CallMetricsAggregator({}, millisToHrTime(0))
   const producer = new GenaiMetricProducer({ commonLabels: common, userId: "u1", aggregator })
 
   aggregator.record(llmEvent())
   const first = scopeMetricsOf(await producer.collect())
   assert.equal(value(first, METRIC_NAMES.callCount, { conversation_id: "conv-1" }), 1)
-  // 导出器报告这一窗口最终失败 → 窗口被保留
-  producer.settle(producer.peekIssued(), false)
+  // 导出器报告整次失败：全部数据块交回，等待补发
+  const failedWindow = producer.peekIssued()!
+  producer.settleUnsent(failedWindow, [payloadOf("window-1", first)])
   assert.equal(producer.pendingWindowCount, 1)
   assert.equal(producer.droppedWindowCount, 0)
 
-  // 下一窗口新增 2 次调用：与保留的窗口合并后一起导出
+  // 下一个窗口只包含自己的增量，不与失败的窗口合并
   aggregator.record(llmEvent())
   aggregator.record(llmEvent())
   const second = scopeMetricsOf(await producer.collect())
-  assert.equal(value(second, METRIC_NAMES.callCount, { conversation_id: "conv-1" }), 3, "重发的 1 次 + 新增的 2 次")
-  assert.equal(value(second, METRIC_NAMES.tokenUsage, { conversation_id: "conv-1", usage_type: "input" }), 30)
+  assert.equal(value(second, METRIC_NAMES.callCount, { conversation_id: "conv-1" }), 2, "新窗口只统计自己的 2 次")
+  assert.equal(producer.pendingWindowCount, 1, "新窗口的采集不改变待补发队列")
+
+  // 取出待补发的数据块：数值与时间范围都是失败当时的
+  const resends = producer.takeResendChunks()
+  assert.equal(resends.length, 1)
   assert.equal(producer.pendingWindowCount, 0)
   assert.equal(producer.resentWindowCount, 1)
+  const resent = resends[0].scopeMetrics[0].metrics
+  assert.equal(
+    value(resent, METRIC_NAMES.callCount, { conversation_id: "conv-1" }),
+    1,
+    "补发的是失败窗口的 1 次，而不是合并后的 3 次"
+  )
+  const point = points(resent, METRIC_NAMES.callCount, { conversation_id: "conv-1" })[0]
+  assert.deepEqual(point.startTime, failedWindow.startTime)
+  assert.deepEqual(point.endTime, failedWindow.endTime)
 
-  // 合并窗口的时间范围覆盖被保留窗口的起点
-  const window = scopeMetricsOf(await producer.collect())
-  producer.settle(producer.peekIssued(), true)
-  assert.equal(producer.pendingWindowCount, 0, "成功导出不保留窗口")
-  assert.equal(points(window, METRIC_NAMES.callCount, { conversation_id: "conv-1" }).length, 0, "空闲周期只剩心跳序列")
-
-  // settle(null) 与重复 settle(true) 都是空操作
-  producer.settle(null, false)
-  producer.settle(producer.peekIssued(), true)
+  // 没有待补发数据时取到空数组；成功导出（没有未发送的数据）不保留任何数据
+  assert.deepEqual(producer.takeResendChunks(), [])
+  producer.settleUnsent(producer.peekIssued(), [])
   assert.equal(producer.pendingWindowCount, 0)
 })
 
-test("失败窗口保留：连续失败的窗口合并为一个待重发快照，超过上限后丢弃并计数", async () => {
+test("导出失败保留：分块导出部分成功时只补发未成功的块；补发中途失败时剩余的块放回队列", () => {
+  const producer = new GenaiMetricProducer({
+    commonLabels: common,
+    userId: "u1",
+    aggregator: new CallMetricsAggregator({}, millisToHrTime(0))
+  })
+  // 3 块中第 1 块已成功：导出器只交回后 2 块
+  producer.settleUnsent(producer.peekIssued(), [payloadOf("chunk-2", []), payloadOf("chunk-3", [])])
+  assert.equal(producer.pendingWindowCount, 1, "一次失败的导出记为一个单元")
+  assert.deepEqual(tagsOf(producer.takeResendChunks()), ["chunk-2", "chunk-3"], "已成功的 chunk-1 不会被重复发送")
+
+  // 补发到第 1 块就失败：剩余的块放回队列，顺序不变
+  producer.settleUnsent(null, [payloadOf("chunk-a", []), payloadOf("chunk-b", []), payloadOf("chunk-c", [])])
+  const taken = producer.takeResendChunks()
+  producer.requeueUnsent(taken.slice(1))
+  assert.equal(producer.pendingWindowCount, 1)
+  assert.deepEqual(tagsOf(producer.takeResendChunks()), ["chunk-b", "chunk-c"])
+  producer.requeueUnsent([])
+  assert.equal(producer.pendingWindowCount, 0, "没有剩余的块时不产生待补发单元")
+})
+
+test("导出失败保留：连续失败的导出累积为待补发单元，超过上限后丢弃并计数", async () => {
   const aggregator = new CallMetricsAggregator({}, millisToHrTime(0))
   const producer = new GenaiMetricProducer({ commonLabels: common, userId: "u1", aggregator })
   for (let i = 0; i < MAX_PENDING_WINDOWS; i++) {
     aggregator.record(llmEvent())
     await producer.collect()
-    producer.settle(producer.peekIssued(), false)
+    producer.settleUnsent(producer.peekIssued(), [payloadOf(`failed-${i}`, [])])
   }
   assert.equal(producer.pendingWindowCount, MAX_PENDING_WINDOWS)
   assert.equal(producer.droppedWindowCount, 0)
   aggregator.record(llmEvent())
   await producer.collect()
-  producer.settle(producer.peekIssued(), false)
-  assert.equal(producer.pendingWindowCount, 0, "超过上限后整体丢弃，待重发内存有界")
+  producer.settleUnsent(producer.peekIssued(), [payloadOf("overflow", [])])
+  assert.equal(producer.pendingWindowCount, 0, "超过上限后整体丢弃，待补发内存有界")
   assert.equal(producer.droppedWindowCount, MAX_PENDING_WINDOWS + 1)
   assert.match(producer.lastDiscardReason ?? "", /more than/)
 
-  // 丢弃后下一窗口只统计自己的增量；再次失败时待重发链从 1 重新开始
+  // 丢弃后再次失败时，待补发队列从 1 重新开始
   aggregator.record(llmEvent())
   const metrics = scopeMetricsOf(await producer.collect())
   assert.equal(value(metrics, METRIC_NAMES.callCount, { conversation_id: "conv-1" }), 1)
-  producer.settle(producer.peekIssued(), false)
-  assert.equal(producer.pendingWindowCount, 1, "被丢弃的窗口不再进入新的待重发链")
-  assert.ok(producer.resentWindowCount > 0, "此前每个周期都尝试过合并重发")
+  producer.settleUnsent(producer.peekIssued(), [payloadOf("again", [])])
+  assert.equal(producer.pendingWindowCount, 1)
 })
 
-test("失败窗口保留：进程退出时 discardPending 丢弃待重发窗口并返回数量", async () => {
+test("导出失败保留：进程退出时 discardPending 丢弃待补发数据并返回单元数", async () => {
   const aggregator = new CallMetricsAggregator({}, millisToHrTime(0))
   const producer = new GenaiMetricProducer({ commonLabels: common, userId: "u1", aggregator })
   aggregator.record(llmEvent())
   await producer.collect()
-  producer.settle(producer.peekIssued(), false)
+  producer.settleUnsent(producer.peekIssued(), [payloadOf("failed", [])])
   assert.equal(producer.discardPending("shutdown"), 1)
   assert.equal(producer.pendingWindowCount, 0)
   assert.equal(producer.droppedWindowCount, 1)
@@ -570,7 +605,7 @@ test("状态指标隔离：采样抛错只丢状态类指标，调用指标照�
   assert.match(String(stateErrors[0]), /os\.cpus\(\) failed/)
 })
 
-test("采集失败不丢数据：构造指标抛错时返回错误并保留已取走的窗口，下一窗口补发", async () => {
+test("采集失败不丢数据：构造指标抛错时返回错误并保留已取走的窗口，补发时由快照按原时间范围构造", async () => {
   const aggregator = new CallMetricsAggregator({}, millisToHrTime(0))
   const broken = new GenaiMetricProducer({ commonLabels: null as unknown as CommonLabels, userId: "u1", aggregator })
   aggregator.record(llmEvent())
@@ -578,9 +613,16 @@ test("采集失败不丢数据：构造指标抛错时返回错误并保留已�
   assert.equal(failed.errors.length, 1)
   assert.equal(failed.resourceMetrics.scopeMetrics.length, 0, "本次不导出半成品")
   assert.equal(broken.pendingWindowCount, 1, "已取走的窗口被保留")
-  // 修好后的下一窗口把保留的窗口一起带出
+  // 新的 producer 不共享旧 producer 的待补发队列
   const healthy = new GenaiMetricProducer({ commonLabels: common, userId: "u1", aggregator })
+  assert.equal(healthy.pendingWindowCount, 0)
+  // 采集阶段的失败走 settle(snapshot, false)：补发时由快照构造，数值与时间范围都是当时的
   aggregator.record(llmEvent())
-  const metrics = scopeMetricsOf(await healthy.collect())
-  assert.equal(value(metrics, METRIC_NAMES.callCount, { conversation_id: "conv-1" }), 1, "新 producer 不共享旧 producer 的 pending")
+  await healthy.collect()
+  const window = healthy.peekIssued()!
+  healthy.settle(window, false)
+  const [resent] = healthy.takeResendChunks()
+  const metrics = resent.scopeMetrics[0].metrics
+  assert.equal(value(metrics, METRIC_NAMES.callCount, { conversation_id: "conv-1" }), 1)
+  assert.deepEqual(points(metrics, METRIC_NAMES.callCount, { conversation_id: "conv-1" })[0].endTime, window.endTime)
 })

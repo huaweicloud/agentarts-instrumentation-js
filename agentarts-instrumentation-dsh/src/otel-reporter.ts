@@ -22,6 +22,7 @@ import { DEFAULT_RESOURCE_TYPE, detectDshVersion, resolveMetricsSettings, saniti
 import type { MetricsSettings } from "./config.js"
 import type { RootSpanContext, RootSpanHandle, TurnEventRecord } from "./coordinator.js"
 import { CallMetricsAggregator } from "./metrics/aggregator.js"
+import type { WindowSnapshot } from "./metrics/aggregator.js"
 import { GenaiMetricProducer } from "./metrics/producer.js"
 import { StateMetricsSampler } from "./metrics/state.js"
 import type { CallMetricEvent } from "./metrics/types.js"
@@ -35,6 +36,7 @@ import {
   noteObserverError,
   recordContentLimited,
   recordExportEnqueued,
+  recordExportFailure,
   recordExportPartial,
   recordExportRetry,
   recordExportSuccess,
@@ -344,6 +346,157 @@ function estimateSpansBytes(spans: readonly ReadableSpan[]): number {
   let total = 0
   for (const span of spans) total += estimateSpanBytes(span)
   return total
+}
+
+/** 指标导出包装需要从 producer 使用的补发控制接口 */
+export interface MetricResendController {
+  peekIssued(): WindowSnapshot | null
+  settleUnsent(snapshot: WindowSnapshot | null, unsent: readonly ResourceMetrics[]): void
+  takeResendChunks(): ResourceMetrics[]
+  requeueUnsent(chunks: readonly ResourceMetrics[]): void
+}
+
+/** 指标导出包装的回调：initOtel 把它们接到日志与健康计数上；测试只关心 onSettled / onResendSettled */
+export interface MetricExportHooks {
+  /** 日志附加字段 */
+  describe: (info: { totalDataPoints: number; metricNames: string; chunk?: string }) => Record<string, unknown>
+  /** 本次数据的明细日志（仅 debug） */
+  describeDetails?: (metrics: ResourceMetrics) => void
+  /** 本次采集数据的导出结束（可能部分成功）：exportedPoints 为其中已成功导出的数据点数 */
+  onSettled: (result: ExportResult, exportedPoints: number, totalDataPoints: number) => void
+  /** 一块此前失败的数据补发结束 */
+  onResendSettled: (result: ExportResult, dataPoints: number) => void
+}
+
+/**
+ * 构造指标导出函数：
+ * 1. 先补发此前导出失败的数据块——每块一个独立的导出请求，保留原始时间范围，不会被挪到后来的周期。
+ *    每块只尝试一次，失败即停止（网络仍不通时不必逐块等待超时），剩余的块放回待补发队列；
+ * 2. 再发送本次采集的数据（按数据点预算分块、每块有界重试）。某一块失败时，它及其后尚未发送的块
+ *    交回 producer 等待补发，已经成功导出的块不会被重复发送。
+ */
+export function createResendingMetricExport(
+  rawExport: (metrics: ResourceMetrics, callback: (result: ExportResult) => void) => void,
+  maxExportDataPoints: number,
+  producer: () => MetricResendController | null,
+  hooks: MetricExportHooks,
+  retryBackoffMs: readonly number[] = EXPORT_RETRY_BACKOFF_MS
+): (metrics: ResourceMetrics, callback: (result: ExportResult) => void) => void {
+  const label = "AOM (Metrics)"
+  const namesOf = (metrics: ResourceMetrics) => {
+    const names: string[] = []
+    for (const scopeMetrics of metrics?.scopeMetrics ?? []) {
+      for (const metric of scopeMetrics.metrics ?? []) names.push(metric.descriptor?.name || "unknown")
+    }
+    return names.join(", ")
+  }
+  return (metrics, callback) => {
+    const controller = producer()
+    const issued = controller?.peekIssued() ?? null
+    const totalDataPoints = countDataPoints(metrics)
+    const metricNames = namesOf(metrics)
+    const describe = (chunk?: string) => hooks.describe({ totalDataPoints, metricNames, chunk })
+    const describeDetails = () => hooks.describeDetails?.(metrics)
+    let exportedPoints = 0
+    const settleMetricExport = (result: ExportResult, unsent: readonly ResourceMetrics[]) => {
+      controller?.settleUnsent(issued, unsent)
+      // 成功时全部数据点都已导出；失败时只计已成功导出的分块
+      const exported = result.code === ExportResultCode.SUCCESS ? totalDataPoints : exportedPoints
+      hooks.onSettled(result, exported, totalDataPoints)
+    }
+    // 按数据点预算切分，避免单条 gRPC 消息超过服务端接收上限
+    const chunks = splitResourceMetricsByDataPoints(metrics, maxExportDataPoints)
+    /** 发送本次采集的数据：单块直接导出，多块顺序导出；某一块失败时，它及其后未发送的块都交回 producer */
+    const sendCurrent = () => {
+      if (chunks.length <= 1) {
+        exportWithRetry(
+          rawExport,
+          metrics,
+          (result) => {
+            settleMetricExport(result, result.code === ExportResultCode.SUCCESS ? [] : [metrics])
+            callback(result)
+          },
+          label,
+          describe,
+          describeDetails,
+          "metrics",
+          retryBackoffMs
+        )
+        return
+      }
+      log(`[agentarts-dsh] ${label} splitting export by data points`, {
+        totalDataPoints,
+        chunks: chunks.length,
+        maxExportDataPoints
+      })
+      let index = 0
+      const sendNext = () => {
+        if (index >= chunks.length) {
+          const result = { code: ExportResultCode.SUCCESS }
+          settleMetricExport(result, [])
+          callback(result)
+          return
+        }
+        const chunk = chunks[index]
+        index += 1
+        exportWithRetry(
+          rawExport,
+          chunk,
+          (result) => {
+            if (result.code !== ExportResultCode.SUCCESS) {
+              // 失败的这一块（index - 1）及其后尚未发送的分块都需要补发
+              settleMetricExport(result, chunks.slice(index - 1))
+              callback(result)
+              return
+            }
+            exportedPoints += countDataPoints(chunk)
+            sendNext()
+          },
+          label,
+          () => describe(`${index}/${chunks.length}`),
+          index === 1 ? describeDetails : undefined,
+          "metrics",
+          retryBackoffMs
+        )
+      }
+      sendNext()
+    }
+    const resends = controller?.takeResendChunks() ?? []
+    const sendResends = (index: number) => {
+      if (index >= resends.length) {
+        sendCurrent()
+        return
+      }
+      const chunk = resends[index]
+      const position = `${index + 1}/${resends.length}`
+      log(`[agentarts-dsh] ${label} re-sending data left over from a failed export`, {
+        dataPoints: countDataPoints(chunk),
+        metricNames: namesOf(chunk),
+        ...hooks.describe({ totalDataPoints: countDataPoints(chunk), metricNames: namesOf(chunk), chunk: position })
+      })
+      let settled = false
+      const settleResend = (result: ExportResult) => {
+        if (settled) return
+        settled = true
+        hooks.onResendSettled(result, countDataPoints(chunk))
+        if (result.code === ExportResultCode.SUCCESS) {
+          sendResends(index + 1)
+          return
+        }
+        controller?.requeueUnsent(resends.slice(index))
+        sendCurrent()
+      }
+      try {
+        rawExport(chunk, settleResend)
+      } catch (error) {
+        settleResend({
+          code: ExportResultCode.FAILED,
+          error: error instanceof Error ? error : new Error(String(error))
+        })
+      }
+    }
+    sendResends(0)
+  }
 }
 
 /** 调用链导出包装的回调：initOtel 把它们接到日志与健康计数上；测试只关心 onSettled / onBuffered */
@@ -771,7 +924,7 @@ function initOtel(config: AgentArtsOtelConfig, options: InitOtelOptions = {}): s
           origTraceExport(spans, (result) => {
             const ok = result.code === ExportResultCode.SUCCESS
             if (ok) recordExportSuccess("trace", spans.length)
-            else recordExportRetry("trace", result.error)
+            else recordExportFailure("trace", result.error)
             done(result)
             if (ok && resend.stats.spans === 0) {
               log(`[agentarts-dsh] APM (Traces) resend buffer drained; ${resend.stats.resentSpans} span(s) re-sent in total`, {
@@ -872,88 +1025,43 @@ function initOtel(config: AgentArtsOtelConfig, options: InitOtelOptions = {}): s
       })
       const origMetricExport = metricExporter.export.bind(metricExporter)
       const maxExportDataPoints = resolveExportMaxDataPoints()
-      metricExporter.export = (metrics: ResourceMetrics, callback: (result: ExportResult) => void) => {
-        const totalDataPoints = countDataPoints(metrics)
-        // 本次导出对应的窗口快照：结束时据此告知 producer 是否需要保留重发
-        const issued = metricProducer?.peekIssued() ?? null
-        const metricNames: string[] = []
-        for (const sm of metrics?.scopeMetrics ?? []) {
-          for (const m of sm.metrics ?? []) metricNames.push(m.descriptor?.name || "unknown")
-        }
-        const describe = (chunk?: string) => ({
-          totalDataPoints,
-          chunk,
-          endpoint: redactEndpoint(aomEndpoint),
-          metricNames: metricNames.join(", ")
-        })
-        // 仅在 debug 日志开启时收集全量 datapoint 明细：
-        // 每次导出对所有 dataPoints 做对象展开开销不小，非 debug 时只保留计数与指标名。
-        const describeDetails = () => {
-          if (!isDebugEnabled()) return
-          const details: unknown[] = []
-          for (const sm of metrics?.scopeMetrics ?? []) {
-            for (const m of sm.metrics ?? []) {
-              const name = m.descriptor?.name || "unknown"
-              ;(m.dataPoints ?? []).forEach((dp, idx) => {
-                details.push({ metricName: name, index: idx, value: dp.value, attributes: dp.attributes })
-              })
-            }
-          }
-          if (details.length > 0) logDebug("[agentarts-dsh] AOM Metric Details:", { count: details.length, details })
-        }
-        // 一次导出调用（可能含多个分块）的最终结果 → 健康计数 + 告知 producer 是否保留窗口重发
-        let exportedPoints = 0
-        const settleMetricExport = (result: ExportResult) => {
-          if (result.code === ExportResultCode.SUCCESS) recordExportSuccess("metrics", totalDataPoints)
-          else recordExportPartial("metrics", exportedPoints, result.error)
-          metricProducer?.settle(issued, result.code === ExportResultCode.SUCCESS)
-          syncMetricGauges()
-          scheduleHealthWrite(true)
-        }
-        // 按数据点预算切分，避免单条 gRPC 消息超过服务端接收上限
-        const chunks = splitResourceMetricsByDataPoints(metrics, maxExportDataPoints)
-        if (chunks.length <= 1) {
-          exportWithRetry(origMetricExport, metrics, (result) => {
-            settleMetricExport(result)
-            callback(result)
-          }, "AOM (Metrics)", () => ({ ...describe(), health: healthSummaryLine() }), describeDetails, "metrics")
-          return
-        }
-        log("[agentarts-dsh] AOM (Metrics) splitting export by data points", {
-          totalDataPoints,
-          chunks: chunks.length,
-          maxExportDataPoints
-        })
-        let index = 0
-        const sendNext = () => {
-          if (index >= chunks.length) {
-            const result = { code: ExportResultCode.SUCCESS }
-            settleMetricExport(result)
-            callback(result)
-            return
-          }
-          const chunk = chunks[index]
-          index += 1
-          exportWithRetry(
-            origMetricExport,
-            chunk,
-            (result) => {
-              if (result.code !== ExportResultCode.SUCCESS) {
-                settleMetricExport(result)
-                callback(result)
-                return
+      metricExporter.export = createResendingMetricExport(
+        origMetricExport,
+        maxExportDataPoints,
+        () => metricProducer,
+        {
+          describe: ({ chunk }) => ({ chunk, endpoint: redactEndpoint(aomEndpoint), health: healthSummaryLine() }),
+          // 仅在 debug 日志开启时收集全量 datapoint 明细：
+          // 每次导出对所有 dataPoints 做对象展开开销不小，非 debug 时只保留计数与指标名。
+          describeDetails: (metrics) => {
+            if (!isDebugEnabled()) return
+            const details: unknown[] = []
+            for (const sm of metrics?.scopeMetrics ?? []) {
+              for (const m of sm.metrics ?? []) {
+                const name = m.descriptor?.name || "unknown"
+                ;(m.dataPoints ?? []).forEach((dp, idx) => {
+                  details.push({ metricName: name, index: idx, value: dp.value, attributes: dp.attributes })
+                })
               }
-              exportedPoints += countDataPoints(chunk)
-              sendNext()
-            },
-            "AOM (Metrics)",
-            () => describe(`${index}/${chunks.length}`),
-            index === 1 ? describeDetails : undefined,
-            "metrics"
-          )
-        }
-        sendNext()
-      }
+            }
+            if (details.length > 0) logDebug("[agentarts-dsh] AOM Metric Details:", { count: details.length, details })
+          },
+          // 一次导出调用（可能含多个分块）的最终结果 → 健康计数
+          onSettled: (result, exportedPoints, totalDataPoints) => {
+            if (result.code === ExportResultCode.SUCCESS) recordExportSuccess("metrics", totalDataPoints)
+            else recordExportPartial("metrics", exportedPoints, result.error)
+            syncMetricGauges()
+            scheduleHealthWrite(true)
+          },
+          // 补发的一块此前失败的数据有了结果 → 健康计数
+          onResendSettled: (result, dataPoints) => {
+            if (result.code === ExportResultCode.SUCCESS) recordExportSuccess("metrics", dataPoints)
+            else recordExportFailure("metrics", result.error)
+            syncMetricGauges()
+          }
+        },
+        EXPORT_RETRY_BACKOFF_MS
+      )
       callMetrics = new CallMetricsAggregator({
         maxConversationCardinality: settings.maxConversationCardinality,
         maxUserCardinality: settings.maxUserCardinality,

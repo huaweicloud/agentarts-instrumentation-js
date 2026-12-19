@@ -42582,6 +42582,9 @@ function recordExportSuccess(channel, count) {
   health.exported += Math.max(0, count);
   health.lastSuccessTs = Date.now();
 }
+function recordExportFailure(channel, error) {
+  recordExportPartial(channel, 0, error);
+}
 function recordExportPartial(channel, exportedCount, error) {
   const health = state.channels[channel];
   health.exportFail += 1;
@@ -43768,9 +43771,6 @@ function millisToHrTime(ms) {
 function nowHrTime() {
   return millisToHrTime(Date.now());
 }
-function compareHrTime(a, b) {
-  return a[0] !== b[0] ? a[0] - b[0] : a[1] - b[1];
-}
 var TRUNCATION_SUFFIX = "\u2026";
 function prefixLengthWithin(value, budget) {
   let bytes = 0;
@@ -43854,52 +43854,6 @@ function newSeries(identity) {
 }
 function safeNumber(value) {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
-}
-function addArrays(target, source) {
-  for (let i = 0; i < target.length; i++) target[i] += source[i] ?? 0;
-}
-function addSeries(target, source) {
-  target.count += source.count;
-  for (const [errorType, count] of source.errors) target.errors.set(errorType, (target.errors.get(errorType) ?? 0) + count);
-  target.durationSum += source.durationSum;
-  addArrays(target.durationBuckets, source.durationBuckets);
-  target.ttftCount += source.ttftCount;
-  target.ttftSum += source.ttftSum;
-  addArrays(target.ttftBuckets, source.ttftBuckets);
-  target.inputTokens += source.inputTokens;
-  target.outputTokens += source.outputTokens;
-}
-function mergeSnapshots(earlier, later) {
-  const merged = /* @__PURE__ */ new Map();
-  for (const series of earlier.series) {
-    const copy = newSeries(series);
-    addSeries(copy, series);
-    merged.set(seriesKey(series), copy);
-  }
-  for (const series of later.series) {
-    const key = seriesKey(series);
-    const existing = merged.get(key);
-    if (existing === void 0) {
-      const copy = newSeries(series);
-      addSeries(copy, series);
-      merged.set(key, copy);
-    } else {
-      addSeries(existing, series);
-    }
-  }
-  const baseLabelSets = /* @__PURE__ */ new Map();
-  for (const snapshot of [earlier, later]) {
-    for (const base of snapshot.baseLabelSets) {
-      const key = baseKey(base.spanKind, base.modelName);
-      if (!baseLabelSets.has(key)) baseLabelSets.set(key, { ...base });
-    }
-  }
-  return {
-    startTime: compareHrTime(earlier.startTime, later.startTime) <= 0 ? earlier.startTime : later.startTime,
-    endTime: compareHrTime(earlier.endTime, later.endTime) >= 0 ? earlier.endTime : later.endTime,
-    series: [...merged.values()],
-    baseLabelSets: [...baseLabelSets.values()]
-  };
 }
 var CallMetricsAggregator = class {
   constructor(options = {}, startTime = nowHrTime()) {
@@ -44239,78 +44193,103 @@ var GenaiMetricProducer = class {
   options;
   scope;
   startedAt = nowHrTime();
-  /** 导出失败、等待合并重发的窗口（多个窗口合并为一个快照） */
-  pending = null;
-  pendingWindows = 0;
+  /** 等待补发的单元，按失败先后排列 */
+  pending = [];
   resentWindows = 0;
   droppedWindows = 0;
-  /** 最近一次交给导出器的窗口（导出器据此调用 settle） */
+  /** 最近一次交给导出器的窗口（导出器据此回传未发送成功的数据块） */
   issued = null;
-  /** 最近一次交给导出器的窗口里已经携带的「历史失败窗口」数（连续失败时逐次累加） */
-  issuedCarry = 0;
-  /** 最近一次丢弃待重发窗口的原因 */
+  /** 最近一次丢弃待补发数据的原因 */
   discardReason = null;
   /** 上一次采集时的探针导出累计值：用于计算本周期的增量 */
   lastProbeCounters = null;
-  /** 最近一次交给导出器的窗口；导出包装层在调用 export 时取走引用，结束时回传给 settle */
+  /** 最近一次交给导出器的窗口；导出包装层在调用 export 时取走引用，结束时连同未发送成功的数据块回传 */
   peekIssued() {
     return this.issued;
   }
-  /** 当前等待合并重发的窗口数 */
+  /** 当前等待补发的单元数（每个单元对应一次失败的导出） */
   get pendingWindowCount() {
-    return this.pendingWindows;
+    return this.pending.length;
   }
-  /** 已合并到后续窗口重发的窗口数 */
+  /** 已取出等待补发的单元数 */
   get resentWindowCount() {
     return this.resentWindows;
   }
-  /** 重发仍失败或超过保留上限而丢弃的窗口数 */
+  /** 超过保留上限而丢弃的单元数 */
   get droppedWindowCount() {
     return this.droppedWindows;
   }
-  /** 最近一次丢弃待重发窗口的原因 */
+  /** 最近一次丢弃待补发数据的原因 */
   get lastDiscardReason() {
     return this.discardReason;
   }
-  /** 丢弃全部待重发窗口（进程退出、无法再重发时调用），返回丢弃的窗口数 */
+  /** 丢弃全部待补发数据（进程退出、无法再补发时调用），返回丢弃的单元数 */
   discardPending(reason) {
-    const dropped = this.pendingWindows;
+    const dropped = this.pending.length;
     if (dropped > 0) {
       this.droppedWindows += dropped;
       this.discardReason = reason;
     }
-    this.pending = null;
-    this.pendingWindows = 0;
+    this.pending = [];
     return dropped;
   }
   /**
-   * 导出器回调某个窗口的最终结果。失败时把该窗口保留到下一次采集合并重发；
-   * 成功时不做任何事（已有的 pending 仍会并入下一窗口）。
+   * 导出器交回一次导出中没有发送成功的数据块（整次失败时就是全部数据块）。
+   * 只保留这些块，已经成功导出的部分不会被重复发送；没有未发送的数据时不做任何事。
    *
-   * 待重发的窗口数按「原始窗口」计：一个已经携带了 N 个历史失败窗口的快照再次失败时，
-   * 待重发数记为 N + 1，这样连续失败会在 MAX_PENDING_WINDOWS 处触发丢弃，待重发内存有界。
+   * 每次失败的导出记为一个单元，连续失败会在 MAX_PENDING_WINDOWS 处触发丢弃，待补发内存有界。
+   */
+  settleUnsent(snapshot, unsent) {
+    if (unsent.length === 0) return;
+    this.enqueue({ snapshot, chunks: [...unsent] });
+  }
+  /**
+   * 采集阶段构造失败时保留已取走的窗口：补发时再由快照构造数据点。
+   * 只有调用类指标会被补发；状态类与自监控指标是采集时刻的当前值，不补发。
    */
   settle(snapshot, ok) {
     if (ok || snapshot === null) return;
-    const carried = snapshot === this.issued ? this.issuedCarry : 0;
-    this.pending = this.pending === null ? snapshot : mergeSnapshots(this.pending, snapshot);
-    this.pendingWindows += 1 + carried;
-    if (this.pendingWindows > MAX_PENDING_WINDOWS) {
-      this.droppedWindows += this.pendingWindows;
-      this.pending = null;
-      this.pendingWindows = 0;
-      this.discardReason = `more than ${MAX_PENDING_WINDOWS} failed windows pending`;
+    this.enqueue({ snapshot, chunks: null });
+  }
+  /** 补发中途失败时，把剩余的数据块放回队列（保持原有顺序） */
+  requeueUnsent(chunks) {
+    if (chunks.length === 0) return;
+    this.enqueue({ snapshot: null, chunks: [...chunks] });
+  }
+  /**
+   * 取走全部待补发的数据块（按失败先后排列），由导出器在下一次导出之前逐块补发。
+   * 每个数据块都保留原始的时间范围；取走后队列清空，补发失败的部分由 requeueUnsent 放回。
+   */
+  takeResendChunks() {
+    if (this.pending.length === 0) return [];
+    const chunks = [];
+    for (const unit of this.pending) {
+      if (unit.chunks !== null) chunks.push(...unit.chunks);
+      else if (unit.snapshot) chunks.push(this.buildSnapshotPayload(unit.snapshot));
+    }
+    this.resentWindows += this.pending.length;
+    this.pending = [];
+    return chunks;
+  }
+  enqueue(unit) {
+    this.pending.push(unit);
+    if (this.pending.length > MAX_PENDING_WINDOWS) {
+      this.droppedWindows += this.pending.length;
+      this.pending = [];
+      this.discardReason = `more than ${MAX_PENDING_WINDOWS} failed exports pending`;
     }
   }
-  /** 把待重发的窗口并入本次取走的窗口 */
-  consumePending(taken) {
-    this.issuedCarry = this.pendingWindows;
-    if (this.pending === null) return taken;
-    const merged = mergeSnapshots(this.pending, taken);
-    this.resentWindows += this.pendingWindows;
-    this.pending = null;
-    this.pendingWindows = 0;
-    return merged;
+  /** 由保留的窗口快照构造补发数据（调用类指标，保留原始时间范围） */
+  buildSnapshotPayload(snapshot) {
+    return {
+      resource: EMPTY_RESOURCE,
+      scopeMetrics: [
+        {
+          scope: this.scope,
+          metrics: buildWindowMetrics(snapshot, this.options.commonLabels, this.options.userId)
+        }
+      ]
+    };
   }
   /** 取走本周期的探针导出增量（导出次数 / 导出失败次数），并记下本次的累计值 */
   takeProbeExportMetrics(source, startTime, endTime) {
@@ -44332,7 +44311,7 @@ var GenaiMetricProducer = class {
     const endTime = nowHrTime();
     let issued = null;
     try {
-      const snapshot = this.consumePending(this.options.aggregator.takeWindow(endTime));
+      const snapshot = this.options.aggregator.takeWindow(endTime);
       issued = snapshot;
       this.issued = snapshot;
       const metrics2 = buildWindowMetrics(snapshot, this.options.commonLabels, this.options.userId);
@@ -44851,6 +44830,119 @@ function estimateSpansBytes(spans) {
   for (const span of spans) total += estimateSpanBytes(span);
   return total;
 }
+function createResendingMetricExport(rawExport, maxExportDataPoints, producer, hooks, retryBackoffMs = EXPORT_RETRY_BACKOFF_MS) {
+  const label = "AOM (Metrics)";
+  const namesOf = (metrics2) => {
+    const names = [];
+    for (const scopeMetrics of metrics2?.scopeMetrics ?? []) {
+      for (const metric of scopeMetrics.metrics ?? []) names.push(metric.descriptor?.name || "unknown");
+    }
+    return names.join(", ");
+  };
+  return (metrics2, callback) => {
+    const controller = producer();
+    const issued = controller?.peekIssued() ?? null;
+    const totalDataPoints = countDataPoints(metrics2);
+    const metricNames = namesOf(metrics2);
+    const describe = (chunk) => hooks.describe({ totalDataPoints, metricNames, chunk });
+    const describeDetails = () => hooks.describeDetails?.(metrics2);
+    let exportedPoints = 0;
+    const settleMetricExport = (result, unsent) => {
+      controller?.settleUnsent(issued, unsent);
+      const exported = result.code === import_core6.ExportResultCode.SUCCESS ? totalDataPoints : exportedPoints;
+      hooks.onSettled(result, exported, totalDataPoints);
+    };
+    const chunks = splitResourceMetricsByDataPoints(metrics2, maxExportDataPoints);
+    const sendCurrent = () => {
+      if (chunks.length <= 1) {
+        exportWithRetry(
+          rawExport,
+          metrics2,
+          (result) => {
+            settleMetricExport(result, result.code === import_core6.ExportResultCode.SUCCESS ? [] : [metrics2]);
+            callback(result);
+          },
+          label,
+          describe,
+          describeDetails,
+          "metrics",
+          retryBackoffMs
+        );
+        return;
+      }
+      log(`[agentarts-dsh] ${label} splitting export by data points`, {
+        totalDataPoints,
+        chunks: chunks.length,
+        maxExportDataPoints
+      });
+      let index = 0;
+      const sendNext = () => {
+        if (index >= chunks.length) {
+          const result = { code: import_core6.ExportResultCode.SUCCESS };
+          settleMetricExport(result, []);
+          callback(result);
+          return;
+        }
+        const chunk = chunks[index];
+        index += 1;
+        exportWithRetry(
+          rawExport,
+          chunk,
+          (result) => {
+            if (result.code !== import_core6.ExportResultCode.SUCCESS) {
+              settleMetricExport(result, chunks.slice(index - 1));
+              callback(result);
+              return;
+            }
+            exportedPoints += countDataPoints(chunk);
+            sendNext();
+          },
+          label,
+          () => describe(`${index}/${chunks.length}`),
+          index === 1 ? describeDetails : void 0,
+          "metrics",
+          retryBackoffMs
+        );
+      };
+      sendNext();
+    };
+    const resends = controller?.takeResendChunks() ?? [];
+    const sendResends = (index) => {
+      if (index >= resends.length) {
+        sendCurrent();
+        return;
+      }
+      const chunk = resends[index];
+      const position = `${index + 1}/${resends.length}`;
+      log(`[agentarts-dsh] ${label} re-sending data left over from a failed export`, {
+        dataPoints: countDataPoints(chunk),
+        metricNames: namesOf(chunk),
+        ...hooks.describe({ totalDataPoints: countDataPoints(chunk), metricNames: namesOf(chunk), chunk: position })
+      });
+      let settled = false;
+      const settleResend = (result) => {
+        if (settled) return;
+        settled = true;
+        hooks.onResendSettled(result, countDataPoints(chunk));
+        if (result.code === import_core6.ExportResultCode.SUCCESS) {
+          sendResends(index + 1);
+          return;
+        }
+        controller?.requeueUnsent(resends.slice(index));
+        sendCurrent();
+      };
+      try {
+        rawExport(chunk, settleResend);
+      } catch (error) {
+        settleResend({
+          code: import_core6.ExportResultCode.FAILED,
+          error: error instanceof Error ? error : new Error(String(error))
+        });
+      }
+    };
+    sendResends(0);
+  };
+}
 function createBufferedTraceExport(rawExport, maxExportBytes, resend, hooks, retryBackoffMs = EXPORT_RETRY_BACKOFF_MS) {
   let inFlight = 0;
   const setInFlight = (next) => {
@@ -45158,7 +45250,7 @@ function initOtel(config, options = {}) {
           origTraceExport(spans, (result) => {
             const ok = result.code === import_core6.ExportResultCode.SUCCESS;
             if (ok) recordExportSuccess("trace", spans.length);
-            else recordExportRetry("trace", result.error);
+            else recordExportFailure("trace", result.error);
             done(result);
             if (ok && resend.stats.spans === 0) {
               log(`[agentarts-dsh] APM (Traces) resend buffer drained; ${resend.stats.resentSpans} span(s) re-sent in total`, {
@@ -45251,83 +45343,43 @@ function initOtel(config, options = {}) {
       });
       const origMetricExport = metricExporter.export.bind(metricExporter);
       const maxExportDataPoints = resolveExportMaxDataPoints();
-      metricExporter.export = (metrics2, callback) => {
-        const totalDataPoints = countDataPoints(metrics2);
-        const issued = metricProducer?.peekIssued() ?? null;
-        const metricNames = [];
-        for (const sm of metrics2?.scopeMetrics ?? []) {
-          for (const m of sm.metrics ?? []) metricNames.push(m.descriptor?.name || "unknown");
-        }
-        const describe = (chunk) => ({
-          totalDataPoints,
-          chunk,
-          endpoint: redactEndpoint(aomEndpoint),
-          metricNames: metricNames.join(", ")
-        });
-        const describeDetails = () => {
-          if (!isDebugEnabled()) return;
-          const details = [];
-          for (const sm of metrics2?.scopeMetrics ?? []) {
-            for (const m of sm.metrics ?? []) {
-              const name = m.descriptor?.name || "unknown";
-              (m.dataPoints ?? []).forEach((dp, idx) => {
-                details.push({ metricName: name, index: idx, value: dp.value, attributes: dp.attributes });
-              });
-            }
-          }
-          if (details.length > 0) logDebug("[agentarts-dsh] AOM Metric Details:", { count: details.length, details });
-        };
-        let exportedPoints = 0;
-        const settleMetricExport = (result) => {
-          if (result.code === import_core6.ExportResultCode.SUCCESS) recordExportSuccess("metrics", totalDataPoints);
-          else recordExportPartial("metrics", exportedPoints, result.error);
-          metricProducer?.settle(issued, result.code === import_core6.ExportResultCode.SUCCESS);
-          syncMetricGauges();
-          scheduleHealthWrite(true);
-        };
-        const chunks = splitResourceMetricsByDataPoints(metrics2, maxExportDataPoints);
-        if (chunks.length <= 1) {
-          exportWithRetry(origMetricExport, metrics2, (result) => {
-            settleMetricExport(result);
-            callback(result);
-          }, "AOM (Metrics)", () => ({ ...describe(), health: healthSummaryLine() }), describeDetails, "metrics");
-          return;
-        }
-        log("[agentarts-dsh] AOM (Metrics) splitting export by data points", {
-          totalDataPoints,
-          chunks: chunks.length,
-          maxExportDataPoints
-        });
-        let index = 0;
-        const sendNext = () => {
-          if (index >= chunks.length) {
-            const result = { code: import_core6.ExportResultCode.SUCCESS };
-            settleMetricExport(result);
-            callback(result);
-            return;
-          }
-          const chunk = chunks[index];
-          index += 1;
-          exportWithRetry(
-            origMetricExport,
-            chunk,
-            (result) => {
-              if (result.code !== import_core6.ExportResultCode.SUCCESS) {
-                settleMetricExport(result);
-                callback(result);
-                return;
+      metricExporter.export = createResendingMetricExport(
+        origMetricExport,
+        maxExportDataPoints,
+        () => metricProducer,
+        {
+          describe: ({ chunk }) => ({ chunk, endpoint: redactEndpoint(aomEndpoint), health: healthSummaryLine() }),
+          // 仅在 debug 日志开启时收集全量 datapoint 明细：
+          // 每次导出对所有 dataPoints 做对象展开开销不小，非 debug 时只保留计数与指标名。
+          describeDetails: (metrics2) => {
+            if (!isDebugEnabled()) return;
+            const details = [];
+            for (const sm of metrics2?.scopeMetrics ?? []) {
+              for (const m of sm.metrics ?? []) {
+                const name = m.descriptor?.name || "unknown";
+                (m.dataPoints ?? []).forEach((dp, idx) => {
+                  details.push({ metricName: name, index: idx, value: dp.value, attributes: dp.attributes });
+                });
               }
-              exportedPoints += countDataPoints(chunk);
-              sendNext();
-            },
-            "AOM (Metrics)",
-            () => describe(`${index}/${chunks.length}`),
-            index === 1 ? describeDetails : void 0,
-            "metrics"
-          );
-        };
-        sendNext();
-      };
+            }
+            if (details.length > 0) logDebug("[agentarts-dsh] AOM Metric Details:", { count: details.length, details });
+          },
+          // 一次导出调用（可能含多个分块）的最终结果 → 健康计数
+          onSettled: (result, exportedPoints, totalDataPoints) => {
+            if (result.code === import_core6.ExportResultCode.SUCCESS) recordExportSuccess("metrics", totalDataPoints);
+            else recordExportPartial("metrics", exportedPoints, result.error);
+            syncMetricGauges();
+            scheduleHealthWrite(true);
+          },
+          // 补发的一块此前失败的数据有了结果 → 健康计数
+          onResendSettled: (result, dataPoints) => {
+            if (result.code === import_core6.ExportResultCode.SUCCESS) recordExportSuccess("metrics", dataPoints);
+            else recordExportFailure("metrics", result.error);
+            syncMetricGauges();
+          }
+        },
+        EXPORT_RETRY_BACKOFF_MS
+      );
       callMetrics = new CallMetricsAggregator({
         maxConversationCardinality: settings.maxConversationCardinality,
         maxUserCardinality: settings.maxUserCardinality,

@@ -27,11 +27,6 @@ export function nowHrTime(): HrTime {
   return millisToHrTime(Date.now())
 }
 
-/** 比较两个 HrTime 的先后：a 早于 b 返回负数 */
-function compareHrTime(a: HrTime, b: HrTime): number {
-  return a[0] !== b[0] ? a[0] - b[0] : a[1] - b[1]
-}
-
 /** Label 取值截断后的后缀（省略号，3 字节） */
 const TRUNCATION_SUFFIX = "…"
 
@@ -217,62 +212,6 @@ function newSeries(identity: SeriesIdentity): SeriesAccumulator {
 /** 非有限或负数一律按 0 处理，避免把 NaN/Infinity 写进指标 */
 function safeNumber(value: number | undefined): number {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0
-}
-
-function addArrays(target: number[], source: readonly number[]) {
-  for (let i = 0; i < target.length; i++) target[i] += source[i] ?? 0
-}
-
-/** 把 source 的累计值累加到 target（两条序列身份相同） */
-function addSeries(target: SeriesAccumulator, source: SeriesAccumulator) {
-  target.count += source.count
-  for (const [errorType, count] of source.errors) target.errors.set(errorType, (target.errors.get(errorType) ?? 0) + count)
-  target.durationSum += source.durationSum
-  addArrays(target.durationBuckets, source.durationBuckets)
-  target.ttftCount += source.ttftCount
-  target.ttftSum += source.ttftSum
-  addArrays(target.ttftBuckets, source.ttftBuckets)
-  target.inputTokens += source.inputTokens
-  target.outputTokens += source.outputTokens
-}
-
-/**
- * 合并两个窗口快照（earlier 在前、later 在后）：身份相同的序列累加，
- * 时间范围取两者的并集，基础 Label 集合取并集。
- *
- * 用于导出失败后的窗口重发：失败的窗口合并进下一个窗口一起导出（至少一次语义）。
- */
-export function mergeSnapshots(earlier: WindowSnapshot, later: WindowSnapshot): WindowSnapshot {
-  const merged = new Map<string, SeriesAccumulator>()
-  for (const series of earlier.series) {
-    const copy = newSeries(series)
-    addSeries(copy, series)
-    merged.set(seriesKey(series), copy)
-  }
-  for (const series of later.series) {
-    const key = seriesKey(series)
-    const existing = merged.get(key)
-    if (existing === undefined) {
-      const copy = newSeries(series)
-      addSeries(copy, series)
-      merged.set(key, copy)
-    } else {
-      addSeries(existing, series)
-    }
-  }
-  const baseLabelSets = new Map<string, BaseLabelSet>()
-  for (const snapshot of [earlier, later]) {
-    for (const base of snapshot.baseLabelSets) {
-      const key = baseKey(base.spanKind, base.modelName)
-      if (!baseLabelSets.has(key)) baseLabelSets.set(key, { ...base })
-    }
-  }
-  return {
-    startTime: compareHrTime(earlier.startTime, later.startTime) <= 0 ? earlier.startTime : later.startTime,
-    endTime: compareHrTime(earlier.endTime, later.endTime) >= 0 ? earlier.endTime : later.endTime,
-    series: [...merged.values()],
-    baseLabelSets: [...baseLabelSets.values()]
-  }
 }
 
 export class CallMetricsAggregator {
