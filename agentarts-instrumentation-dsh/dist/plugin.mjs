@@ -42555,6 +42555,7 @@ function extractToolResultText(message) {
 
 // src/metrics/error-type.ts
 var NON_ERROR_CODES = /* @__PURE__ */ new Set(["ABORTED", "ABORT_ERR", "ABORTERROR"]);
+var HARNESS_INTERRUPT_CODES = /* @__PURE__ */ new Set(["INTERRUPTED", "PLUGIN_UNLOADED"]);
 var ERROR_CODE_MAPPING = Object.freeze({
   // ── timeout：请求超时 ──
   TIMEOUT: "timeout",
@@ -42629,6 +42630,7 @@ function httpStatusErrorType(status) {
 function classifyErrorType(spanKind, code) {
   const normalized = typeof code === "string" ? code.trim().toUpperCase() : "";
   if (NON_ERROR_CODES.has(normalized)) return void 0;
+  if (HARNESS_INTERRUPT_CODES.has(normalized)) return "internal_error";
   if (spanKind === "TOOL") return "tool_error";
   if (spanKind === "MEMORY") return "memory_error";
   if (normalized === "") return "unknown";
@@ -43630,7 +43632,7 @@ var CallMetricsAggregator = class {
     const duration = safeNumber(event.durationSeconds);
     series.durationSum += duration;
     addBucketCount(series.durationBuckets, CALL_DURATION_BUCKET_BOUNDARIES, duration);
-    if (hasTtft(spanKind) && event.ttftSeconds !== void 0) {
+    if (hasTtft(spanKind) && event.ttftSeconds !== void 0 && Number.isFinite(event.ttftSeconds)) {
       const ttft = safeNumber(event.ttftSeconds);
       series.ttftCount += 1;
       series.ttftSum += ttft;
@@ -43791,30 +43793,30 @@ function heartbeatIdentities(base, userId) {
   }));
 }
 function buildStateMetrics(common, userId, state, sample, startTime, endTime) {
-  const base = {
+  const attrs = {
     [LABELS.resourceId]: common.resource_id,
     [LABELS.resourceType]: common.resource_type,
     [LABELS.userId]: userId,
     [LABELS.conversationId]: "",
     [LABELS.projectId]: common.agentarts_project_id,
-    [LABELS.probeVersion]: common.probe_version
+    [LABELS.probeVersion]: common.probe_version,
+    [LABELS.instance]: state.sampler.instanceId
   };
-  const withInstance = { ...base, [LABELS.instance]: state.sampler.instanceId };
   const points = [
     {
       name: METRIC_NAMES.activeSessions,
       value: Math.max(0, Math.trunc(state.activeSessions())),
-      attributes: base,
+      attributes: attrs,
       valueType: INT
     },
-    // 单个插件进程只能感知自己：每实例上报 1，由平台按 resource_id / user_id 求和
-    { name: METRIC_NAMES.instances, value: 1, attributes: base, valueType: INT }
+    // 单个 DSH 进程只能感知自己：每个进程上报 1
+    { name: METRIC_NAMES.instances, value: 1, attributes: attrs, valueType: INT }
   ];
   if (sample.cpuRatio !== null) {
     points.push({
       name: METRIC_NAMES.cpuUtilization,
       value: sample.cpuRatio,
-      attributes: withInstance,
+      attributes: attrs,
       valueType: DOUBLE
     });
   }
@@ -43822,7 +43824,7 @@ function buildStateMetrics(common, userId, state, sample, startTime, endTime) {
     points.push({
       name: METRIC_NAMES.memoryUtilization,
       value: sample.memoryRatio,
-      attributes: withInstance,
+      attributes: attrs,
       valueType: DOUBLE
     });
   }

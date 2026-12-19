@@ -274,7 +274,16 @@ test("GenaiMetricProducer：未提供状态指标来源时不产出状态类指�
   assert.ok(memory.value > 0 && memory.value <= 1, `内存使用率应在 (0,1]，实际 ${memory.value}`)
   assert.equal(cpu.attributes[LABELS.instance], sampler.instanceId)
   assert.equal(memory.attributes[LABELS.instance], sampler.instanceId)
-  assert.equal(LABELS.instance in points(metrics, METRIC_NAMES.instances, {})[0].attributes, false)
+  assert.equal(
+    points(metrics, METRIC_NAMES.instances, {})[0].attributes[LABELS.instance],
+    sampler.instanceId,
+    "agent_instances 带 instance：多进程时按实例求和"
+  )
+  assert.equal(
+    points(metrics, METRIC_NAMES.activeSessions, {})[0].attributes[LABELS.instance],
+    sampler.instanceId,
+    "agent_active_sessions 带 instance：多进程时不会相互覆盖"
+  )
   assert.equal(cpu.attributes[LABELS.conversationId], "", "状态指标的 conversation_id 为空")
   assert.equal(cpu.attributes[LABELS.probeVersion], "1.0.2")
   active = 0
@@ -295,6 +304,28 @@ test("buildStateMetrics：采样值为 null 时跳过对应的比率指标", () 
   )
   const names = metrics.map((m) => m.descriptor.name)
   assert.deepEqual(names.sort(), [METRIC_NAMES.activeSessions, METRIC_NAMES.instances].sort())
+})
+
+test("buildStateMetrics：多个 DSH 进程的状态指标由 instance 区分，不会相互覆盖", () => {
+  const build = (startedAtMs: number, active: number) =>
+    buildStateMetrics(
+      common,
+      "u1",
+      { sampler: new StateMetricsSampler("process", startedAtMs), activeSessions: () => active },
+      { cpuRatio: null, memoryRatio: null },
+      millisToHrTime(0),
+      millisToHrTime(60_000)
+    )
+  const all = [...build(1_000, 2), ...build(2_000, 3)]
+  const ofName = (name: string) => all.filter((m) => m.descriptor.name === name)
+  const seriesKeys = (metrics: ReturnType<typeof ofName>) =>
+    metrics.map((m) => JSON.stringify(Object.entries(m.dataPoints[0].attributes).sort()))
+  const total = (metrics: ReturnType<typeof ofName>) =>
+    metrics.reduce((sum, m) => sum + Number(m.dataPoints[0].value), 0)
+
+  assert.equal(new Set(seriesKeys(ofName(METRIC_NAMES.instances))).size, 2, "两个进程的 agent_instances 是不同的序列")
+  assert.equal(total(ofName(METRIC_NAMES.instances)), 2, "对 instance 求和即为运行中的进程数")
+  assert.equal(total(ofName(METRIC_NAMES.activeSessions)), 5, "对 instance 求和即为全部进程的活跃会话数")
 })
 
 test("OTLP 序列化冒烟：自定义 Gauge 数据点可被 protobuf 序列化器编码", async (t) => {

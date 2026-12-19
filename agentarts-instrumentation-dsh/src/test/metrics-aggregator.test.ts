@@ -150,6 +150,18 @@ test("累加器：非有限或负数按 0 处理，不产生 NaN", () => {
   assert.equal(llm.inputTokens, 0)
 })
 
+test("累加器：非有限的 TTFT 不计入观测，避免把平均 TTFT 拉向 0", () => {
+  const aggregator = new CallMetricsAggregator()
+  aggregator.record(base({ ttftSeconds: Number.NaN }))
+  aggregator.record(base({ ttftSeconds: Number.POSITIVE_INFINITY }))
+  aggregator.record(base({ ttftSeconds: 0.5 }))
+  const llm = aggregator.takeWindow().series[0]
+  assert.equal(llm.count, 3, "调用本身仍然计数")
+  assert.equal(llm.ttftCount, 1, "只有有效的 TTFT 才计为一次观测")
+  assert.equal(llm.ttftSum, 0.5)
+  assert.equal(llm.ttftBuckets[TTFT_BUCKET_BOUNDARIES.length], 1, "+Inf 桶等于有效观测数")
+})
+
 test("基数上限：conversation_id 超限后归并为 other", () => {
   const aggregator = new CallMetricsAggregator({ maxConversationCardinality: 2, maxUserCardinality: 10 })
   aggregator.record(base({ conversationId: "c1" }))
@@ -273,4 +285,11 @@ test("error_type：工具与记忆失败按调用类型归类，未识别码与�
   assert.equal(classifyErrorType("LLM", ""), "unknown")
   assert.equal(classifyErrorType("LLM", "TIMEOUT"), "timeout", "大小写与空白不敏感")
   assert.equal(classifyErrorType("TOOL", "ABORTED"), undefined, "用户取消的工具调用不计入错误")
+  assert.equal(
+    classifyErrorType("TOOL", "INTERRUPTED"),
+    "internal_error",
+    "被 harness 强制结束的工具调用不是工具自身失败，与同场景的 LLM 保持一致"
+  )
+  assert.equal(classifyErrorType("TOOL", "PLUGIN_UNLOADED"), "internal_error")
+  assert.equal(classifyErrorType("MEMORY", "INTERRUPTED"), "internal_error", "harness 中断码不区分调用类型")
 })

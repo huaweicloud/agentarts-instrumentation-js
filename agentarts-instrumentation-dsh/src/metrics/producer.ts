@@ -234,30 +234,33 @@ export function buildStateMetrics(
   startTime: HrTime,
   endTime: HrTime
 ): MetricData[] {
-  const base: Attributes = {
+  // 状态类指标都是进程级的当前值，统一带 instance：同一用户同时运行多个 DSH 进程（如 desktop 与 web）时，
+  // 各进程的序列由 instance 区分，不会相互覆盖——否则 agent_instances 永远是 1、
+  // agent_active_sessions 只剩最后一个上报进程的值。按 resource_id 对 instance 求和即为总数。
+  const attrs: Attributes = {
     [LABELS.resourceId]: common.resource_id,
     [LABELS.resourceType]: common.resource_type,
     [LABELS.userId]: userId,
     [LABELS.conversationId]: "",
     [LABELS.projectId]: common.agentarts_project_id,
-    [LABELS.probeVersion]: common.probe_version
+    [LABELS.probeVersion]: common.probe_version,
+    [LABELS.instance]: state.sampler.instanceId
   }
-  const withInstance: Attributes = { ...base, [LABELS.instance]: state.sampler.instanceId }
   const points: MetricPoint[] = [
     {
       name: METRIC_NAMES.activeSessions,
       value: Math.max(0, Math.trunc(state.activeSessions())),
-      attributes: base,
+      attributes: attrs,
       valueType: INT
     },
-    // 单个插件进程只能感知自己：每实例上报 1，由平台按 resource_id / user_id 求和
-    { name: METRIC_NAMES.instances, value: 1, attributes: base, valueType: INT }
+    // 单个 DSH 进程只能感知自己：每个进程上报 1
+    { name: METRIC_NAMES.instances, value: 1, attributes: attrs, valueType: INT }
   ]
   if (sample.cpuRatio !== null) {
     points.push({
       name: METRIC_NAMES.cpuUtilization,
       value: sample.cpuRatio,
-      attributes: withInstance,
+      attributes: attrs,
       valueType: DOUBLE
     })
   }
@@ -265,7 +268,7 @@ export function buildStateMetrics(
     points.push({
       name: METRIC_NAMES.memoryUtilization,
       value: sample.memoryRatio,
-      attributes: withInstance,
+      attributes: attrs,
       valueType: DOUBLE
     })
   }

@@ -229,7 +229,7 @@ test("子 agent 的 turn 也计为 AGENT 调用，conversation_id 取子会话 I
   assert.equal(agent.durationSeconds, 0.3)
 })
 
-test("会话被替代导致进行中的调用被强制结束：计入失败，error_type 取子调用的分类（工具为 tool_error）", () => {
+test("会话被替代导致进行中的调用被强制结束：计入失败，被强制结束的调用（含工具）归 internal_error", () => {
   const { coordinator, session, events } = setup()
   coordinator.onSessionEvent(session, { type: "turn/start", time: 1000, data: { turn: 1 } })
   coordinator.onSessionEvent(session, { type: "step/start", time: 1100, data: { turn: 1, step: 1 } })
@@ -240,12 +240,15 @@ test("会话被替代导致进行中的调用被强制结束：计入失败，er
   })
   // 同一会话开始新一轮 turn：上一轮被 interrupted 收尾
   coordinator.onSessionEvent(session, { type: "turn/start", time: 1300, data: { turn: 2 } })
-  const kinds = events.map((e) => [e.spanKind, e.errorType])
-  assert.deepEqual(kinds, [
-    ["TOOL", "tool_error"],
-    ["STEP", "tool_error"],
-    ["AGENT", "tool_error"]
-  ])
+  assert.deepEqual(
+    events.map((e) => [e.spanKind, e.errorType]),
+    [
+      ["TOOL", "internal_error"],
+      ["STEP", "internal_error"],
+      ["AGENT", "internal_error"]
+    ],
+    "被 harness 强制结束不是工具自身失败：与同场景的 LLM 一致归 internal_error，不记成 tool_error"
+  )
 })
 
 test("用户取消时工具仍在执行：被强制结束的调用计入次数与耗时，但不计入错误", () => {

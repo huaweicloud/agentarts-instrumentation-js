@@ -214,7 +214,8 @@ export class CallMetricsAggregator {
     const duration = safeNumber(event.durationSeconds)
     series.durationSum += duration
     addBucketCount(series.durationBuckets, CALL_DURATION_BUCKET_BOUNDARIES, duration)
-    if (hasTtft(spanKind) && event.ttftSeconds !== undefined) {
+    // TTFT 非有限（NaN / Infinity）说明没有有效观测：不计入观测数，避免把平均 TTFT 拉向 0；负数按 0 处理
+    if (hasTtft(spanKind) && event.ttftSeconds !== undefined && Number.isFinite(event.ttftSeconds)) {
       const ttft = safeNumber(event.ttftSeconds)
       series.ttftCount += 1
       series.ttftSum += ttft

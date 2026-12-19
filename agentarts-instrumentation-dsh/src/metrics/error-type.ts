@@ -11,6 +11,15 @@ import type { ErrorType, SpanKind } from "./types.js"
 export const NON_ERROR_CODES: ReadonlySet<string> = new Set(["ABORTED", "ABORT_ERR", "ABORTERROR"])
 
 /**
+ * 协调器在 harness 生命周期中断时合成的失败码：会话被替代、步骤被新步骤顶替、插件卸载。
+ *
+ * 这类失败描述的是「调用被 harness 强制结束」而不是调用自身出错，因此不区分调用类型，
+ * 一律归 internal_error。否则被强制结束的工具调用会被记成 tool_error，
+ * 并经由步骤 / AGENT 级的「首个失败子调用」传导，让工具错误率被这类中断抬高。
+ */
+export const HARNESS_INTERRUPT_CODES: ReadonlySet<string> = new Set(["INTERRUPTED", "PLUGIN_UNLOADED"])
+
+/**
  * 精确失败码 → error_type。
  *
  * 键集合覆盖 DSH `@deepseek-ai/dsh-llm` 的全部 LLM_FAILURE_CODES，
@@ -99,13 +108,16 @@ function httpStatusErrorType(status: number): ErrorType {
 /**
  * 把 DSH 失败码映射为 error_type。
  *
- * @param spanKind 调用类型：TOOL 的失败一律归 tool_error，MEMORY 归 memory_error
+ * @param spanKind 调用类型：TOOL 的失败归 tool_error，MEMORY 归 memory_error
+ *                   （被 harness 强制结束的调用除外，见 HARNESS_INTERRUPT_CODES）
  * @param code     DSH 失败码（HarnessError.code / LlmFailure.code / ToolErrorInfo.code）
  * @returns 分类结果；用户取消返回 undefined（不计入错误）
  */
 export function classifyErrorType(spanKind: SpanKind, code: unknown): ErrorType | undefined {
   const normalized = typeof code === "string" ? code.trim().toUpperCase() : ""
   if (NON_ERROR_CODES.has(normalized)) return undefined
+  // 先于调用类型短路：被强制结束的工具调用不是工具自身失败，与同场景的 LLM 保持一致
+  if (HARNESS_INTERRUPT_CODES.has(normalized)) return "internal_error"
   if (spanKind === "TOOL") return "tool_error"
   if (spanKind === "MEMORY") return "memory_error"
   // 失败但没有给出码：按兜底分类
