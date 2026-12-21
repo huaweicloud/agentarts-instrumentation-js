@@ -102,9 +102,12 @@ bash 版加 `trap ... EXIT`。
    README、`config.example.json` 与插件描述中显著提示，并支持关闭。
 2. **设备标识**：`user.id` 未配置时取主机名。建议显式设置 `user.id`。
    （此前上报的 `agent.dsh.cwd` 工作目录已按要求移除，不再外发本地路径。）
-3. **凭据为明文文件**：未接入 Windows DPAPI / macOS Keychain 等系统密钥库。
+3. **项目维度标识**：运行沙箱环境变量 `AGENTARTS_USER_ID`、`AGENTARTS_PROJECT_ID`、
+   `AGENTARTS_WORKSPACE_ID`、`AGENTARTS_CHANNEL_ID` 的值会作为 `agentarts.*` span 属性
+   随每一个 span 上送。它们是平台注入的标识而非凭据；变量未设置时不上报对应属性。
+4. **凭据为明文文件**：未接入 Windows DPAPI / macOS Keychain 等系统密钥库。
    当前用"文件权限收紧"控制访问面。
-4. **TLS 未做证书 pinning**：使用系统根证书校验（grpc-js 默认），未固定证书。
+5. **TLS 未做证书 pinning**：使用系统根证书校验（grpc-js 默认），未固定证书。
    属常规做法；若部署环境要求 pinning 需另行实现。
 
 ## 复现本次审查

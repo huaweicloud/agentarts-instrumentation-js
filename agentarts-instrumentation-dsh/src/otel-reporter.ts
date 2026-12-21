@@ -5,7 +5,7 @@ import { context, trace, diag, DiagLogLevel, SpanStatusCode, TraceFlags } from "
 import type { AttributeValue, Counter, Gauge, Histogram, Span, SpanContext, Tracer } from "@opentelemetry/api"
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks"
 import { BasicTracerProvider, BatchSpanProcessor } from "@opentelemetry/sdk-trace-base"
-import type { ReadableSpan } from "@opentelemetry/sdk-trace-base"
+import type { ReadableSpan, SpanExporter } from "@opentelemetry/sdk-trace-base"
 import { MeterProvider, PeriodicExportingMetricReader } from "@opentelemetry/sdk-metrics"
 import type { ResourceMetrics } from "@opentelemetry/sdk-metrics"
 import type { ExportResult } from "@opentelemetry/core"
@@ -17,6 +17,7 @@ import { OTLPMetricExporter } from "@opentelemetry/exporter-metrics-otlp-grpc"
 import { log, logError, logDebug, isDebugEnabled } from "./logger.js"
 import { PROBE_VERSION } from "./probe-version.generated.js"
 import { DEFAULT_RESOURCE_TYPE, detectDshVersion } from "./config.js"
+import { resolveProjectSpanAttributes, StaticAttributesSpanProcessor } from "./project-attributes.js"
 import type { RootSpanContext, RootSpanHandle, TurnEventRecord } from "./coordinator.js"
 
 /** AgentArts APM/AOM 上报配置（config.json 的 otel 节点） */
@@ -298,7 +299,13 @@ export function buildServiceName(resourceId?: string | null): string {
   return `${SERVICE_NAME_PREFIX}.${id === "" ? "default" : id}.default`
 }
 
-function initOtel(config: AgentArtsOtelConfig) {
+/** 可注入的依赖（默认为生产实现；测试可传入内存导出器以断言导出的 span） */
+export interface OtelDeps {
+  /** trace 导出器，缺省为 OTLP gRPC 导出器 */
+  traceExporter?: SpanExporter
+}
+
+function initOtel(config: AgentArtsOtelConfig, deps: OtelDeps = {}) {
   ensureContextManager()
   const apmEnabled = config.agentarts_agentops_otel_agent_apm_enable === true
   const aomEnabled = config.agentarts_agentops_otel_agent_aom_enable === true
@@ -336,11 +343,13 @@ function initOtel(config: AgentArtsOtelConfig) {
     try {
       const traceMetadata = new Metadata()
       traceMetadata.set("authentication", config.agentarts_agentops_apm_token ?? "")
-      const traceExporter = new OTLPTraceExporter({
-        url: toGrpcUrl(config.agentarts_agentops_apm_exporter_endpoint),
-        metadata: traceMetadata,
-        timeoutMillis: EXPORT_TIMEOUT_MS
-      })
+      const traceExporter =
+        deps.traceExporter ??
+        new OTLPTraceExporter({
+          url: toGrpcUrl(config.agentarts_agentops_apm_exporter_endpoint),
+          metadata: traceMetadata,
+          timeoutMillis: EXPORT_TIMEOUT_MS
+        })
       const apmEndpoint = config.agentarts_agentops_apm_exporter_endpoint
       const origTraceExport = traceExporter.export.bind(traceExporter)
       const maxExportBytes = resolveExportMaxBytes()
@@ -388,9 +397,21 @@ function initOtel(config: AgentArtsOtelConfig) {
         sendNext()
       }
       const maxExportBatchSize = resolveExportBatchSize()
+      // 项目维度属性：沙箱环境变量 → 每一个上报 span（root、子 span、非 HTTP span 全覆盖）。
+      // 环境变量在初始化时读取一次；变更后需重启 DSH（或重载插件）才生效。
+      const projectAttributes = resolveProjectSpanAttributes()
+      log("[agentarts-dsh] project span attributes:", {
+        attributes: projectAttributes.attributes,
+        missingEnv: projectAttributes.missingEnv
+      })
       tracerProvider = new BasicTracerProvider({
         resource,
-        spanProcessors: [new BatchSpanProcessor(traceExporter, { maxExportBatchSize })]
+        spanProcessors: [
+          new StaticAttributesSpanProcessor(
+            new BatchSpanProcessor(traceExporter, { maxExportBatchSize }),
+            projectAttributes.attributes
+          )
+        ]
       })
       tracer = tracerProvider.getTracer(SCOPE_NAME, PROBE_VERSION)
       log("[agentarts-dsh] APM (Traces) initialized", {

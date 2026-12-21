@@ -13,6 +13,7 @@ DSH（DeepSeek Harness）可观测插件：采集 DSH 运行时的 **trace**（�
 │   ├── plugin.ts               # 插件入口：服务类默认导出，订阅 session 事件 + 拦截 llm/stream
 │   ├── coordinator.ts          # 事件协调器：session/turn/step/LLM/tool 生命周期 → AgentArts EventRecord
 │   ├── otel-reporter.ts        # OTel 层：APM trace span 层级构建与上报
+│   ├── project-attributes.ts   # 项目维度 span 属性：沙箱环境变量 → agentarts.* 属性，注入每一个 span
 │   ├── mapping.ts              # DSH 消息结构 → AgentArts gen_ai 规范字段映射
 │   ├── config.ts               # 运行配置加载（~/.dsh/plugins/<插件包名>/config.json，支持 JSONC）
 │   ├── logger.ts               # 按日切分的文件日志（<outputDir>/logs/plugin-YYYY-MM-DD.log）
@@ -79,6 +80,8 @@ DSH 运行时 ── session/created|event|disposed、llm/stream ──▶ coord
 
 **热重载**：运行期修改 config.json 后（300ms 防抖），`features.*`（debug / captureMessageContent / linkSubagentTrace / logRetentionDays）与 `agent_name` 即时生效，无需重启；`otel`、`enabled`、`outputDir`、`user.id` 的变更只提示「需重启 DSH 生效」（OTel 管线与 userId 在构造期绑定）。解析失败时保持当前配置并告警。
 
+**项目维度属性**：插件初始化时从运行沙箱的环境变量读取 `AGENT_VERSION`、`AGENTARTS_PROJECT_ID`、`AGENTARTS_WORKSPACE_ID`、`AGENTARTS_USER_ID`、`AGENTARTS_CHANNEL_ID`，写入每一个上报 span 的 attributes（`agentarts.agent.version`、`agentarts.project.id`、`agentarts.workspace.id`、`agentarts.user.id`、`agentarts.channel.id`），根 span 与各级子 span 全部携带；未设置的变量不写空属性。详见接入指导「项目维度属性」。
+
 配置由安装脚本从命令行参数生成/合并（保留无关字段，写入前备份）；也可手工维护。
 
 **凭据处理**：脚本写入 `config.json` 后会自动收紧文件权限（Windows 下移除继承，仅保留当前用户、SYSTEM、Administrators；Linux/macOS 下 `chmod 600`），历史备份同样处理，并只保留最近 5 份备份——备份同样含明文凭据。凭据也可以通过环境变量 `DSH_AGENTARTS_APM_TOKEN` 提供，避免出现在命令行（会被 shell 历史与进程列表记录）。
@@ -98,6 +101,7 @@ DSH 运行时 ── session/created|event|disposed、llm/stream ──▶ coord
 | 工具调用 | `gen_ai.tool.call.arguments`、`gen_ai.tool.call.result` | 工具参数与返回结果原文 |
 | 设备标识 | `user.id` | 未配置时取主机名 |
 | 会话标识 | `gen_ai.session.id` | 会话 ID |
+| 项目维度标识 | `agentarts.user.id`、`agentarts.project.id`、`agentarts.workspace.id`、`agentarts.channel.id` | 来自沙箱环境变量 `AGENTARTS_*` 的用户/项目/工作空间/渠道标识（未设置则不上报） |
 
 此外还会上报 span 结构、耗时、token 用量、模型名等运行指标——这些不含内容文本。
 

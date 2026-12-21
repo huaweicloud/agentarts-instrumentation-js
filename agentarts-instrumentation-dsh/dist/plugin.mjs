@@ -43086,6 +43086,48 @@ var import_exporter_metrics_otlp_grpc = __toESM(require_src14(), 1);
 // src/probe-version.generated.ts
 var PROBE_VERSION = "1.0.2";
 
+// src/project-attributes.ts
+var PROJECT_ATTRIBUTE_ENV_KEYS = {
+  AGENT_VERSION: "agentarts.agent.version",
+  AGENTARTS_PROJECT_ID: "agentarts.project.id",
+  AGENTARTS_WORKSPACE_ID: "agentarts.workspace.id",
+  AGENTARTS_USER_ID: "agentarts.user.id",
+  AGENTARTS_CHANNEL_ID: "agentarts.channel.id"
+};
+function resolveProjectSpanAttributes(env = process.env) {
+  const attributes = {};
+  const missingEnv = [];
+  for (const [envName, attributeKey] of Object.entries(PROJECT_ATTRIBUTE_ENV_KEYS)) {
+    const value = env[envName]?.trim();
+    if (value) attributes[attributeKey] = value;
+    else missingEnv.push(envName);
+  }
+  return { attributes, missingEnv };
+}
+var StaticAttributesSpanProcessor = class {
+  constructor(delegate, attributes) {
+    this.delegate = delegate;
+    this.attributes = attributes;
+    this.hasAttributes = Object.keys(attributes).length > 0;
+  }
+  delegate;
+  attributes;
+  hasAttributes;
+  onStart(span, parentContext) {
+    if (this.hasAttributes) span.setAttributes(this.attributes);
+    this.delegate.onStart(span, parentContext);
+  }
+  onEnd(span) {
+    this.delegate.onEnd(span);
+  }
+  forceFlush() {
+    return this.delegate.forceFlush();
+  }
+  shutdown() {
+    return this.delegate.shutdown();
+  }
+};
+
 // src/otel-reporter.ts
 var tracerProvider = null;
 var meterProvider = null;
@@ -43219,7 +43261,7 @@ function buildServiceName(resourceId) {
   const id = String(resourceId ?? "").trim();
   return `${SERVICE_NAME_PREFIX}.${id === "" ? "default" : id}.default`;
 }
-function initOtel(config) {
+function initOtel(config, deps = {}) {
   ensureContextManager();
   const apmEnabled = config.agentarts_agentops_otel_agent_apm_enable === true;
   const aomEnabled = config.agentarts_agentops_otel_agent_aom_enable === true;
@@ -43258,7 +43300,7 @@ function initOtel(config) {
     try {
       const traceMetadata = new import_grpc_js.Metadata();
       traceMetadata.set("authentication", config.agentarts_agentops_apm_token ?? "");
-      const traceExporter = new import_exporter_trace_otlp_grpc.OTLPTraceExporter({
+      const traceExporter = deps.traceExporter ?? new import_exporter_trace_otlp_grpc.OTLPTraceExporter({
         url: toGrpcUrl(config.agentarts_agentops_apm_exporter_endpoint),
         metadata: traceMetadata,
         timeoutMillis: EXPORT_TIMEOUT_MS
@@ -43309,9 +43351,19 @@ function initOtel(config) {
         sendNext();
       };
       const maxExportBatchSize = resolveExportBatchSize();
+      const projectAttributes = resolveProjectSpanAttributes();
+      log("[agentarts-dsh] project span attributes:", {
+        attributes: projectAttributes.attributes,
+        missingEnv: projectAttributes.missingEnv
+      });
       tracerProvider = new import_sdk_trace_base.BasicTracerProvider({
         resource,
-        spanProcessors: [new import_sdk_trace_base.BatchSpanProcessor(traceExporter, { maxExportBatchSize })]
+        spanProcessors: [
+          new StaticAttributesSpanProcessor(
+            new import_sdk_trace_base.BatchSpanProcessor(traceExporter, { maxExportBatchSize }),
+            projectAttributes.attributes
+          )
+        ]
       });
       tracer = tracerProvider.getTracer(SCOPE_NAME, PROBE_VERSION);
       log("[agentarts-dsh] APM (Traces) initialized", {
