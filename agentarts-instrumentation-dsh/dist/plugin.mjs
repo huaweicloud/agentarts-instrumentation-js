@@ -41868,6 +41868,12 @@ function expandEnvPlaceholders(value, missing = /* @__PURE__ */ new Set()) {
   }
   return value;
 }
+function readEnvExact(name, env = process.env) {
+  for (const key of Object.keys(env)) {
+    if (key === name) return env[key];
+  }
+  return void 0;
+}
 var DIRECT_ENV_OTEL_KEYS = KNOWN_OTEL_KEYS.filter(
   (key) => !DEPRECATED_OTEL_KEYS.includes(key)
 );
@@ -41888,13 +41894,13 @@ function parseEnvBoolean(raw) {
       return void 0;
   }
 }
-function applyDirectEnvOverrides(config) {
+function applyDirectEnvOverrides(config, env = process.env) {
   const otel = { ...config.otel ?? {} };
   const features = { ...config.features ?? {} };
   let otelChanged = false;
   let featuresChanged = false;
   for (const key of DIRECT_ENV_OTEL_KEYS) {
-    const raw = process.env[key];
+    const raw = readEnvExact(key, env);
     if (raw === void 0 || raw === "") continue;
     if (key.endsWith("_enable")) {
       const parsed = parseEnvBoolean(raw);
@@ -41909,7 +41915,7 @@ function applyDirectEnvOverrides(config) {
     otelChanged = true;
   }
   for (const key of DIRECT_ENV_FEATURE_KEYS) {
-    const raw = process.env[key];
+    const raw = readEnvExact(key, env);
     if (raw === void 0 || raw === "") continue;
     const parsed = parseEnvBoolean(raw);
     if (parsed === void 0) {
@@ -43098,11 +43104,23 @@ function resolveProjectSpanAttributes(env = process.env) {
   const attributes = {};
   const missingEnv = [];
   for (const [envName, attributeKey] of Object.entries(PROJECT_ATTRIBUTE_ENV_KEYS)) {
-    const value = env[envName]?.trim();
+    const raw = readEnvExact(envName, env);
+    const value = typeof raw === "string" ? raw.trim() : "";
     if (value) attributes[attributeKey] = value;
     else missingEnv.push(envName);
   }
   return { attributes, missingEnv };
+}
+function emptyProjectSpanAttributes() {
+  return { attributes: {}, missingEnv: Object.keys(PROJECT_ATTRIBUTE_ENV_KEYS) };
+}
+function resolveProjectSpanAttributesSafely(env = process.env, onError) {
+  try {
+    return resolveProjectSpanAttributes(env);
+  } catch (error) {
+    onError?.(error);
+    return emptyProjectSpanAttributes();
+  }
 }
 var StaticAttributesSpanProcessor = class {
   constructor(delegate, attributes) {
@@ -43113,8 +43131,19 @@ var StaticAttributesSpanProcessor = class {
   delegate;
   attributes;
   hasAttributes;
+  /** 注入失败只告警一次，避免逐 span 刷屏 */
+  injectionFailureReported = false;
   onStart(span, parentContext) {
-    if (this.hasAttributes) span.setAttributes(this.attributes);
+    if (this.hasAttributes) {
+      try {
+        span.setAttributes(this.attributes);
+      } catch (error) {
+        if (!this.injectionFailureReported) {
+          this.injectionFailureReported = true;
+          logError("[agentarts-dsh] project span attributes injection failed; spans are reported without them:", error);
+        }
+      }
+    }
     this.delegate.onStart(span, parentContext);
   }
   onEnd(span) {
@@ -43351,9 +43380,11 @@ function initOtel(config, deps = {}) {
         sendNext();
       };
       const maxExportBatchSize = resolveExportBatchSize();
-      const projectAttributes = resolveProjectSpanAttributes();
+      const projectAttributes = resolveProjectSpanAttributesSafely(process.env, (error) => {
+        logError("[agentarts-dsh] project span attributes resolution failed; spans are reported without them:", error);
+      });
       log("[agentarts-dsh] project span attributes:", {
-        attributes: projectAttributes.attributes,
+        present: Object.keys(projectAttributes.attributes),
         missingEnv: projectAttributes.missingEnv
       });
       tracerProvider = new import_sdk_trace_base.BasicTracerProvider({

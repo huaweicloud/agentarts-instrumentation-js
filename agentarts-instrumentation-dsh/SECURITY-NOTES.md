@@ -88,7 +88,8 @@ bash 版加 `trap ... EXIT`。
 - 源码、脚本、文档、locale 中无硬编码凭据（唯一疑似匹配是内联 OTel SDK 的
   `GLOBAL_OPENTELEMETRY_API_KEY = Symbol.for(...)`，与凭据无关）
 - git 全量历史中无凭据、无私钥、无 `.env` 等敏感文件
-- 运行日志不含 token / access code（已用真实值比对）
+- 运行日志不含 token / access code（已用真实值比对）；也不含项目维度标识
+  （`AGENTARTS_*` 环境变量）的取值，只记录属性键名与缺失的变量名（有测试保证）
 - 构建产物中无构建机绝对路径、用户名、主机名
 - 插件运行期不使用 `eval` / `new Function` / `child_process`
 - 凭据仅用于 gRPC metadata（`authentication`、`authorization: Bearer`），
@@ -105,6 +106,8 @@ bash 版加 `trap ... EXIT`。
 3. **项目维度标识**：运行沙箱环境变量 `AGENTARTS_USER_ID`、`AGENTARTS_PROJECT_ID`、
    `AGENTARTS_WORKSPACE_ID`、`AGENTARTS_CHANNEL_ID` 的值会作为 `agentarts.*` span 属性
    随每一个 span 上送。它们是平台注入的标识而非凭据；变量未设置时不上报对应属性。
+   这些值**不写入插件日志**（日志只有属性键名与缺失的变量名）；读取或写入失败时
+   退化为不上报这些属性并告警，不影响调用链上报。
 4. **凭据为明文文件**：未接入 Windows DPAPI / macOS Keychain 等系统密钥库。
    当前用"文件权限收紧"控制访问面。
 5. **TLS 未做证书 pinning**：使用系统根证书校验（grpc-js 默认），未固定证书。

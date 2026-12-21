@@ -17,7 +17,7 @@ import { OTLPMetricExporter } from "@opentelemetry/exporter-metrics-otlp-grpc"
 import { log, logError, logDebug, isDebugEnabled } from "./logger.js"
 import { PROBE_VERSION } from "./probe-version.generated.js"
 import { DEFAULT_RESOURCE_TYPE, detectDshVersion } from "./config.js"
-import { resolveProjectSpanAttributes, StaticAttributesSpanProcessor } from "./project-attributes.js"
+import { resolveProjectSpanAttributesSafely, StaticAttributesSpanProcessor } from "./project-attributes.js"
 import type { RootSpanContext, RootSpanHandle, TurnEventRecord } from "./coordinator.js"
 
 /** AgentArts APM/AOM 上报配置（config.json 的 otel 节点） */
@@ -399,9 +399,14 @@ function initOtel(config: AgentArtsOtelConfig, deps: OtelDeps = {}) {
       const maxExportBatchSize = resolveExportBatchSize()
       // 项目维度属性：沙箱环境变量 → 每一个上报 span（root、子 span、非 HTTP span 全覆盖）。
       // 环境变量在初始化时读取一次；变更后需重启 DSH（或重载插件）才生效。
-      const projectAttributes = resolveProjectSpanAttributes()
+      // 解析带异常兜底：失败时退化为不注入项目维度属性，不影响 trace 上报本身。
+      const projectAttributes = resolveProjectSpanAttributesSafely(process.env, (error) => {
+        logError("[agentarts-dsh] project span attributes resolution failed; spans are reported without them:", error)
+      })
+      // 日志只记录已读到的属性键名与缺失的变量名，不记录环境变量的值
+      //（用户/项目/工作空间/渠道标识不落入本地日志文件；属性值可在平台端 span 详情中核对）。
       log("[agentarts-dsh] project span attributes:", {
-        attributes: projectAttributes.attributes,
+        present: Object.keys(projectAttributes.attributes),
         missingEnv: projectAttributes.missingEnv
       })
       tracerProvider = new BasicTracerProvider({

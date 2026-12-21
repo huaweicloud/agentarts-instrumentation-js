@@ -229,6 +229,24 @@ export function expandEnvPlaceholders(value: any, missing: Set<string> = new Set
   return value
 }
 
+/**
+ * 按大小写精确匹配读取环境变量。
+ *
+ * Windows 上 process.env 的属性访问不区分大小写：读取 agentarts_project_id 也能读到
+ * AGENTARTS_PROJECT_ID。两者含义不同——前者是本插件"同名环境变量覆盖配置项"的配置键
+ * （AOM 的 projectid），后者是平台注入沙箱的项目标识（写入 span 属性 agentarts.project.id）。
+ * Object.keys 保留环境块里的原始大小写，据此做精确匹配，使各平台行为与 Linux 一致。
+ */
+export function readEnvExact(
+  name: string,
+  env: Readonly<Record<string, string | undefined>> = process.env
+): string | undefined {
+  for (const key of Object.keys(env)) {
+    if (key === name) return env[key]
+  }
+  return undefined
+}
+
 /** 支持用配置键名直接覆盖的环境变量（otel 段，键名与环境变量名完全一致） */
 export const DIRECT_ENV_OTEL_KEYS = KNOWN_OTEL_KEYS.filter(
   (key) => !(DEPRECATED_OTEL_KEYS as readonly string[]).includes(key)
@@ -256,20 +274,23 @@ function parseEnvBoolean(raw: string): boolean | undefined {
 }
 
 /**
- * 按「配置键名即环境变量名」覆盖 otel 段。
+ * 按「配置键名即环境变量名」覆盖 otel 段（变量名区分大小写，见 readEnvExact）。
  *
  * 例：export agentarts_agentops_otel_agent_apm_enable=true
  *     export agentarts_agentops_apm_token=xxx
  * 布尔键做类型转换；无法识别的值告警并忽略该键，避免静默写错。
  */
-export function applyDirectEnvOverrides(config: Record<string, any>): Record<string, any> {
+export function applyDirectEnvOverrides(
+  config: Record<string, any>,
+  env: Readonly<Record<string, string | undefined>> = process.env
+): Record<string, any> {
   const otel = { ...(config.otel ?? {}) }
   const features = { ...(config.features ?? {}) }
   let otelChanged = false
   let featuresChanged = false
 
   for (const key of DIRECT_ENV_OTEL_KEYS) {
-    const raw = process.env[key]
+    const raw = readEnvExact(key, env)
     if (raw === undefined || raw === "") continue
     if (key.endsWith("_enable")) {
       const parsed = parseEnvBoolean(raw)
@@ -285,7 +306,7 @@ export function applyDirectEnvOverrides(config: Record<string, any>): Record<str
   }
 
   for (const key of DIRECT_ENV_FEATURE_KEYS) {
-    const raw = process.env[key]
+    const raw = readEnvExact(key, env)
     if (raw === undefined || raw === "") continue
     const parsed = parseEnvBoolean(raw)
     if (parsed === undefined) {

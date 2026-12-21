@@ -2,16 +2,23 @@
 //（提前创建的 root span、react step、chat、execute_tool 及任意子 span）都要携带。
 import { test } from "node:test"
 import assert from "node:assert/strict"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
 import { context, trace } from "@opentelemetry/api"
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-base"
-import type { ReadableSpan } from "@opentelemetry/sdk-trace-base"
+import type { Context } from "@opentelemetry/api"
+import type { ReadableSpan, Span, SpanProcessor } from "@opentelemetry/sdk-trace-base"
 import type { ExportResult } from "@opentelemetry/core"
 import {
   PROJECT_ATTRIBUTE_ENV_KEYS,
+  emptyProjectSpanAttributes,
   resolveProjectSpanAttributes,
+  resolveProjectSpanAttributesSafely,
   StaticAttributesSpanProcessor
 } from "../project-attributes.js"
 import { beginRootSpan, initOtel, reportEvents, shutdownOtel } from "../otel-reporter.js"
+import { initLogger } from "../logger.js"
 import type { TurnEventRecord } from "../coordinator.js"
 
 /** 平台注入运行沙箱的 5 个环境变量（测试样例值） */
@@ -183,6 +190,59 @@ test("resolveProjectSpanAttributes：缺省读取 process.env", async () => {
   })
 })
 
+test("resolveProjectSpanAttributes：非字符串的取值按缺失处理，不抛异常", () => {
+  const { attributes, missingEnv } = resolveProjectSpanAttributes({
+    AGENT_VERSION: "1.4.0",
+    AGENTARTS_PROJECT_ID: 123 as unknown as string,
+    AGENTARTS_USER_ID: null as unknown as string
+  })
+  assert.deepEqual(attributes, { "agentarts.agent.version": "1.4.0" })
+  assert.deepEqual(missingEnv, ["AGENTARTS_PROJECT_ID", "AGENTARTS_WORKSPACE_ID", "AGENTARTS_USER_ID", "AGENTARTS_CHANNEL_ID"])
+})
+
+test("resolveProjectSpanAttributes：变量名按大小写精确匹配，配置项 agentarts_project_id 不会被当作 AGENTARTS_PROJECT_ID", () => {
+  // 模拟 Windows 的 process.env：属性访问不区分大小写，但变量名保留原始大小写
+  const windowsLikeEnv = new Proxy<Record<string, string>>(
+    { agentarts_project_id: "config-project" },
+    {
+      get(target, prop) {
+        if (typeof prop !== "string") return undefined
+        const key = Object.keys(target).find((name) => name.toLowerCase() === prop.toLowerCase())
+        return key === undefined ? undefined : target[key]
+      }
+    }
+  )
+  const { attributes, missingEnv } = resolveProjectSpanAttributes(windowsLikeEnv)
+  assert.deepEqual(attributes, {})
+  assert.equal(missingEnv.includes("AGENTARTS_PROJECT_ID"), true, "沙箱变量未注入时应记为缺失")
+})
+
+test("resolveProjectSpanAttributesSafely：解析抛异常时退化为不注入任何属性，并通过 onError 上报", () => {
+  // 读取任一变量即抛错的环境
+  const throwingEnv = new Proxy<Record<string, string>>(
+    { ...SANDBOX_ENV },
+    {
+      get() {
+        throw new Error("env exploded")
+      }
+    }
+  )
+  const reported: unknown[] = []
+  const result = resolveProjectSpanAttributesSafely(throwingEnv, (error) => reported.push(error))
+
+  assert.deepEqual(result, emptyProjectSpanAttributes())
+  assert.deepEqual(result.missingEnv, ENV_NAMES)
+  assert.equal(reported.length, 1)
+  assert.match(String((reported[0] as Error).message), /env exploded/)
+})
+
+test("resolveProjectSpanAttributesSafely：解析正常时结果与直接解析一致，不触发 onError", () => {
+  const reported: unknown[] = []
+  const result = resolveProjectSpanAttributesSafely(SANDBOX_ENV, (error) => reported.push(error))
+  assert.deepEqual(result, { attributes: EXPECTED_ATTRIBUTES, missingEnv: [] })
+  assert.deepEqual(reported, [])
+})
+
 // ── 处理器：对每一个 span 注入 ──
 
 test("StaticAttributesSpanProcessor：root、各级子 span 与任意命名的 span 都带属性，原有属性保留", async () => {
@@ -224,6 +284,33 @@ test("StaticAttributesSpanProcessor：没有可用属性时不写入任何 agent
   assert.deepEqual(agentartsKeys(spans[0]), [])
 })
 
+test("StaticAttributesSpanProcessor：注入抛异常时不打断 span 创建，下游处理器照常收到 onStart", () => {
+  const onStartCalls: Context[] = []
+  const delegate: SpanProcessor = {
+    onStart: (_span, parentContext) => {
+      onStartCalls.push(parentContext)
+    },
+    onEnd: () => {},
+    forceFlush: async () => {},
+    shutdown: async () => {}
+  }
+  const processor = new StaticAttributesSpanProcessor(delegate, EXPECTED_ATTRIBUTES)
+  // 模拟 setAttributes 会抛异常的 span（例如其他 tracer 实现返回的非标准 span）
+  const throwingSpan = {
+    setAttributes() {
+      throw new Error("setAttributes exploded")
+    }
+  } as unknown as Span
+  const parentContext = context.active()
+
+  // 第一次失败后仍会对后续 span 重试注入，且每一次都不影响下游处理器
+  assert.doesNotThrow(() => processor.onStart(throwingSpan, parentContext))
+  assert.doesNotThrow(() => processor.onStart(throwingSpan, parentContext))
+  assert.equal(onStartCalls.length, 2)
+  assert.equal(onStartCalls[0], parentContext)
+  assert.equal(onStartCalls[1], parentContext)
+})
+
 // ── 真实上报链路（initOtel → span 创建 → 导出） ──
 
 test("initOtel 上报链路：提前创建的 root span 与事件聚合产生的各级 span 全部带项目维度属性", async () => {
@@ -261,4 +348,56 @@ test("initOtel 上报链路：环境变量未设置时 span 上不出现 agentar
   assert.equal(spans.length, 1)
   assert.equal(spans[0].name, "invoke_agent agent-a")
   assert.deepEqual(agentartsKeys(spans[0]), [])
+})
+
+// ── 初始化日志不落变量值 ──
+
+function todayLogName() {
+  const now = new Date()
+  const mo = String(now.getMonth() + 1).padStart(2, "0")
+  const d = String(now.getDate()).padStart(2, "0")
+  return `plugin-${now.getFullYear()}-${mo}-${d}.log`
+}
+
+test("initOtel 初始化日志只记录属性键名与缺失变量名，不写入环境变量的值", async () => {
+  const logsDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-project-attr-log-"))
+  // 取值足够独特，避免与日志中的其他内容（版本号、端点等）偶然重合
+  const markerEnv = {
+    AGENT_VERSION: "LOGVALUE-VERSION-5d1e7b",
+    AGENTARTS_PROJECT_ID: "LOGVALUE-PROJECT-9f3c1a",
+    AGENTARTS_WORKSPACE_ID: "LOGVALUE-WORKSPACE-c4a82d",
+    AGENTARTS_USER_ID: "LOGVALUE-USER-e7b60f",
+    AGENTARTS_CHANNEL_ID: "LOGVALUE-CHANNEL-2a9d53"
+  }
+  const exporter = new CapturingSpanExporter()
+  try {
+    initLogger(logsDir, 0)
+    await withEnv(markerEnv, () => {
+      initOtel(APM_CONFIG, { traceExporter: exporter })
+      const root = beginRootSpan(Date.now(), undefined, "agent-a")
+      assert.ok(root, "应创建 root span")
+      root!.span.end()
+    })
+    await shutdownOtel()
+    // 日志经 fs.promises.appendFile 异步落盘
+    await new Promise((resolve) => setTimeout(resolve, 200))
+
+    const logText = fs.readFileSync(path.join(logsDir, todayLogName()), "utf8")
+    const line = logText.split("\n").find((text) => text.includes("project span attributes:"))
+    assert.ok(line, "日志中应有 project span attributes 一行")
+    for (const key of Object.values(PROJECT_ATTRIBUTE_ENV_KEYS)) {
+      assert.ok(line!.includes(key), `日志应包含已读到的属性键名 ${key}`)
+    }
+    assert.ok(line!.includes('"missingEnv":[]'), `日志应列出缺失的变量名：${line}`)
+    for (const value of Object.values(markerEnv)) {
+      assert.equal(logText.includes(value), false, `日志不应包含环境变量的值 ${value}`)
+    }
+    // 不落日志只针对日志：变量值仍应完整写入 span
+    const root = exporter.exported.find((span) => span.name === "invoke_agent agent-a")
+    assert.ok(root, "应导出 root span")
+    assert.equal(root!.attributes["agentarts.project.id"], markerEnv.AGENTARTS_PROJECT_ID)
+    assert.equal(root!.attributes["agentarts.user.id"], markerEnv.AGENTARTS_USER_ID)
+  } finally {
+    fs.rmSync(logsDir, { recursive: true, force: true })
+  }
 })

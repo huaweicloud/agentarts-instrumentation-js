@@ -82,6 +82,8 @@ DSH 运行时 ── session/created|event|disposed、llm/stream ──▶ coord
 
 **项目维度属性**：插件初始化时从运行沙箱的环境变量读取 `AGENT_VERSION`、`AGENTARTS_PROJECT_ID`、`AGENTARTS_WORKSPACE_ID`、`AGENTARTS_USER_ID`、`AGENTARTS_CHANNEL_ID`，写入每一个上报 span 的 attributes（`agentarts.agent.version`、`agentarts.project.id`、`agentarts.workspace.id`、`agentarts.user.id`、`agentarts.channel.id`），根 span 与各级子 span 全部携带；未设置的变量不写空属性。详见接入指导「项目维度属性」。
 
+**版本兼容**：项目维度属性是 **1.0.2 之后的版本**才具备的能力，**1.0.2 及更早的已发布版本不携带 `agentarts.*` 属性**（即使沙箱已设置环境变量）。平台侧按项目维度过滤、聚合时须容忍这些属性缺失；旧版本插件的 span 可按 `service.name` / `gen_ai.resource.id` 归属资源，或按会话标识 `gen_ai.conversation.id` 过滤。插件日志中的 `project span attributes:` 行只记录已读到的属性键名与缺失的变量名，不记录环境变量的值。
+
 配置由安装脚本从命令行参数生成/合并（保留无关字段，写入前备份）；也可手工维护。
 
 **凭据处理**：脚本写入 `config.json` 后会自动收紧文件权限（Windows 下移除继承，仅保留当前用户、SYSTEM、Administrators；Linux/macOS 下 `chmod 600`），历史备份同样处理，并只保留最近 5 份备份——备份同样含明文凭据。凭据也可以通过环境变量 `DSH_AGENTARTS_APM_TOKEN` 提供，避免出现在命令行（会被 shell 历史与进程列表记录）。

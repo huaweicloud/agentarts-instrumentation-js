@@ -4,7 +4,21 @@ import assert from "node:assert/strict"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { loadConfig } from "../config.js"
+import { applyDirectEnvOverrides, loadConfig, readEnvExact } from "../config.js"
+
+/**
+ * 模拟 Windows 的 process.env：属性访问不区分大小写，但 Object.keys 保留变量名的原始大小写。
+ * 用于在各平台上都能复现"大小写不同的两个变量名被当成同一个"的问题。
+ */
+function windowsLikeEnv(entries: Record<string, string>): Record<string, string> {
+  return new Proxy(entries, {
+    get(target, prop) {
+      if (typeof prop !== "string") return undefined
+      const key = Object.keys(target).find((name) => name.toLowerCase() === prop.toLowerCase())
+      return key === undefined ? undefined : target[key]
+    }
+  })
+}
 
 function withEnv(values: Record<string, string | undefined>, fn: () => void) {
   const saved: Record<string, string | undefined> = {}
@@ -94,6 +108,32 @@ test("键名环境变量：直接覆盖 otel 字段", () => {
       )
     }
   )
+})
+
+test("键名环境变量：变量名按大小写精确匹配，AGENTARTS_PROJECT_ID 不会覆盖配置项 agentarts_project_id", () => {
+  // 平台注入沙箱的项目标识（大写）与插件配置项（小写）只差大小写
+  const env = windowsLikeEnv({ AGENTARTS_PROJECT_ID: "sandbox-project" })
+  assert.equal(readEnvExact("AGENTARTS_PROJECT_ID", env), "sandbox-project")
+  assert.equal(readEnvExact("agentarts_project_id", env), undefined)
+
+  const config = { otel: { agentarts_project_id: "config-project" } }
+  const unchanged = applyDirectEnvOverrides(config, env)
+  assert.equal(unchanged.otel.agentarts_project_id, "config-project", "大小写不同的变量不应覆盖配置项")
+  assert.equal(unchanged, config, "没有命中任何配置键时应原样返回配置对象")
+
+  // 大小写完全一致时仍然正常覆盖
+  const overridden = applyDirectEnvOverrides(config, { agentarts_project_id: "env-project" })
+  assert.equal(overridden.otel.agentarts_project_id, "env-project")
+})
+
+test("键名环境变量：真实 process.env 下，AGENTARTS_PROJECT_ID 不覆盖 agentarts_project_id（Windows 上此前会覆盖）", () => {
+  const missing = path.join(os.tmpdir(), "agentarts-not-exist", "config.json")
+  // 注意不能同时传 agentarts_project_id: undefined：Windows 上它是同一个变量，会被一并删除
+  withEnv({ AGENTARTS_PROJECT_ID: "sandbox-project" }, () => {
+    const config = loadConfig(missing)
+    // 没有配置文件也没有命中任何配置键时 otel 段保持未定义（即没有被覆盖出一个 project id）
+    assert.equal(config.otel?.agentarts_project_id, undefined)
+  })
 })
 
 test("键名环境变量：布尔值支持 true/false/1/0/yes/no", () => {
