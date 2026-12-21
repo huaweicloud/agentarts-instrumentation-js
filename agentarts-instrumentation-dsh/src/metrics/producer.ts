@@ -1,0 +1,597 @@
+// 自定义 MetricProducer：把累加器的一个周期快照直接构造成 Gauge 数据点。
+//
+// 不用 ObservableGauge 的原因：SDK 内部记录从不清理，每个仪表最多 2000 个 Label 集合，
+// 超限后新集合全部折叠到 otel.metric.overflow；_bucket 指标每个 le 值算一个集合，
+// conversation_id 直接放进去大约一百多个会话就会触顶，并且每个周期都会重发全部历史会话。
+// 自定义 producer 只导出本周期有活动的 conversation_id，无粘滞、基数策略完全自控。
+import { ValueType } from "@opentelemetry/api"
+import type { Attributes, HrTime } from "@opentelemetry/api"
+import { AggregationTemporality, DataPointType } from "@opentelemetry/sdk-metrics"
+import type {
+  CollectionResult,
+  GaugeMetricData,
+  MetricData,
+  MetricProducer,
+  ResourceMetrics
+} from "@opentelemetry/sdk-metrics"
+import { emptyResource } from "@opentelemetry/resources"
+import { nowHrTime } from "./aggregator.js"
+import type { BaseLabelSet, SeriesAccumulator, WindowSnapshot } from "./aggregator.js"
+import type { StateMetricsSampler, StateSample } from "./state.js"
+import {
+  CALL_DURATION_BUCKET_BOUNDARIES,
+  INF_LE,
+  LABELS,
+  METRIC_DESCRIPTIONS,
+  METRIC_NAMES,
+  TTFT_BUCKET_BOUNDARIES,
+  formatLe,
+  hasTtft
+} from "./types.js"
+import type { CommonLabels, SpanKind } from "./types.js"
+
+/** 单个待上报的数据点 */
+export interface MetricPoint {
+  name: string
+  value: number
+  attributes: Attributes
+  valueType: ValueType
+}
+
+/** 一条序列的身份（公共 Label 中进程内恒定的部分由 CommonLabels 提供） */
+export interface SeriesIdentity {
+  spanKind: SpanKind
+  modelName: string
+  conversationId: string
+  userId: string
+}
+
+/** 一条序列在一个周期内的指标值 */
+export interface SeriesValues {
+  count: number
+  errors: Iterable<[string, number]>
+  durationSum: number
+  durationBuckets: readonly number[]
+  ttftSum: number
+  ttftBuckets: readonly number[]
+  inputTokens: number
+  outputTokens: number
+}
+
+export interface StateMetricsSource {
+  /** 采样器（含口径与实例标识） */
+  sampler: StateMetricsSampler
+  /** 当前有 turn 进行中的会话数 */
+  activeSessions: () => number
+}
+
+/** 探针自身的上报通道 */
+export type ProbeChannel = "trace" | "metrics"
+
+/** 探针自身导出行为的计数：自监控指标的数据来源 */
+export interface ProbeExportCountersSource {
+  /** 本管线启用的上报通道（只为它们产出指标） */
+  channels: ProbeChannel[]
+  /**
+   * 每个通道自启动以来的累计值：ok 为成功的导出调用次数，
+   * fail 为重试耗尽后仍失败的导出调用次数
+   */
+  counters: () => Record<ProbeChannel, { ok: number; fail: number }>
+  /** 进程级实例标识：与状态类指标一致，区分同一用户同时运行的多个 DSH 进程 */
+  instanceId: string
+}
+
+export interface GenaiMetricProducerOptions {
+  /** 进程内恒定的公共 Label */
+  commonLabels: CommonLabels
+  /** 进程级用户标识：用于空闲心跳序列与状态类指标 */
+  userId: string
+  aggregator: { takeWindow(endTime?: HrTime): WindowSnapshot }
+  scope?: { name: string; version?: string }
+  /** 未提供时不上报状态类指标 */
+  state?: StateMetricsSource
+  /** 状态类指标采样 / 构造失败时的回调（调用类指标不受影响，仍正常导出） */
+  onStateError?: (error: unknown) => void
+  /** 未提供时不上报探针自监控指标 */
+  probeExport?: ProbeExportCountersSource
+}
+
+const INT = ValueType.INT
+const DOUBLE = ValueType.DOUBLE
+
+function seriesAttributes(common: CommonLabels, identity: SeriesIdentity): Attributes {
+  return {
+    [LABELS.resourceId]: common.resource_id,
+    [LABELS.resourceType]: common.resource_type,
+    [LABELS.userId]: identity.userId,
+    [LABELS.conversationId]: identity.conversationId,
+    [LABELS.projectId]: common.agentarts_project_id,
+    [LABELS.probeVersion]: common.probe_version,
+    [LABELS.spanKind]: identity.spanKind,
+    // model_name 只对 LLM 有值；其余类型按空值聚合
+    [LABELS.modelName]: identity.modelName
+  }
+}
+
+/** 追加一条序列的全部调用类指标数据点 */
+function pushSeriesPoints(
+  points: MetricPoint[],
+  common: CommonLabels,
+  identity: SeriesIdentity,
+  values: SeriesValues
+) {
+  const attrs = seriesAttributes(common, identity)
+  const ttft = hasTtft(identity.spanKind)
+  points.push({ name: METRIC_NAMES.callCount, value: values.count, attributes: attrs, valueType: INT })
+  for (const [errorType, count] of values.errors) {
+    points.push({
+      name: METRIC_NAMES.callErrors,
+      value: count,
+      attributes: { ...attrs, [LABELS.errorType]: errorType },
+      valueType: INT
+    })
+  }
+  points.push({ name: METRIC_NAMES.durationSum, value: values.durationSum, attributes: attrs, valueType: DOUBLE })
+  for (let i = 0; i < CALL_DURATION_BUCKET_BOUNDARIES.length; i++) {
+    points.push({
+      name: METRIC_NAMES.durationBucket,
+      value: values.durationBuckets[i],
+      attributes: { ...attrs, [LABELS.le]: formatLe(CALL_DURATION_BUCKET_BOUNDARIES[i]) },
+      valueType: INT
+    })
+  }
+  // +Inf 桶必须上报：分位数计算依赖它
+  points.push({
+    name: METRIC_NAMES.durationBucket,
+    value: values.durationBuckets[CALL_DURATION_BUCKET_BOUNDARIES.length],
+    attributes: { ...attrs, [LABELS.le]: INF_LE },
+    valueType: INT
+  })
+  if (ttft) {
+    points.push({ name: METRIC_NAMES.ttftSum, value: values.ttftSum, attributes: attrs, valueType: DOUBLE })
+    for (let i = 0; i < TTFT_BUCKET_BOUNDARIES.length; i++) {
+      points.push({
+        name: METRIC_NAMES.ttftBucket,
+        value: values.ttftBuckets[i],
+        attributes: { ...attrs, [LABELS.le]: formatLe(TTFT_BUCKET_BOUNDARIES[i]) },
+        valueType: INT
+      })
+    }
+    points.push({
+      name: METRIC_NAMES.ttftBucket,
+      value: values.ttftBuckets[TTFT_BUCKET_BOUNDARIES.length],
+      attributes: { ...attrs, [LABELS.le]: INF_LE },
+      valueType: INT
+    })
+  }
+  if (identity.spanKind === "LLM") {
+    points.push({
+      name: METRIC_NAMES.tokenUsage,
+      value: values.inputTokens,
+      attributes: { ...attrs, [LABELS.usageType]: "input" },
+      valueType: INT
+    })
+    points.push({
+      name: METRIC_NAMES.tokenUsage,
+      value: values.outputTokens,
+      attributes: { ...attrs, [LABELS.usageType]: "output" },
+      valueType: INT
+    })
+  }
+}
+
+function accumulatorValues(series: SeriesAccumulator): SeriesValues {
+  return {
+    count: series.count,
+    errors: series.errors,
+    durationSum: series.durationSum,
+    durationBuckets: series.durationBuckets,
+    ttftSum: series.ttftSum,
+    ttftBuckets: series.ttftBuckets,
+    inputTokens: series.inputTokens,
+    outputTokens: series.outputTokens
+  }
+}
+
+/**
+ * 空闲心跳序列的取值：恒为 0。本周期增量由活动序列承载，心跳只用来区分「无数据」与「调用量为零」。
+ */
+function heartbeatValues(): SeriesValues {
+  return {
+    count: 0,
+    // 空闲心跳的错误数恒为 0，error_type 取空串
+    errors: [["", 0]],
+    durationSum: 0,
+    durationBuckets: new Array<number>(CALL_DURATION_BUCKET_BOUNDARIES.length + 1).fill(0),
+    ttftSum: 0,
+    ttftBuckets: new Array<number>(TTFT_BUCKET_BOUNDARIES.length + 1).fill(0),
+    inputTokens: 0,
+    outputTokens: 0
+  }
+}
+
+/** 序列身份的字符串键（与 aggregator 的 seriesKey 同构） */
+function identityKey(identity: SeriesIdentity): string {
+  return `${identity.spanKind}\u0000${identity.modelName}\u0000${identity.conversationId}\u0000${identity.userId}`
+}
+
+/**
+ * 把一个周期的快照构造成调用类指标（纯函数）。
+ *
+ * 有活动的 Label 集合按实际值上报；已登记的基础 Label 集合每周期固定上报 0，
+ * 其中 conversation_id 与 error_type 取空串，user_id 取进程级用户标识。
+ * 心跳与某条活动序列的 Label 完全相同时只保留活动序列：同一次导出里出现属性相同的两个数据点，
+ * 后端会拒绝整批或任意取其一。
+ */
+export function buildWindowMetrics(
+  snapshot: WindowSnapshot,
+  common: CommonLabels,
+  heartbeatUserId: string
+): MetricData[] {
+  const points: MetricPoint[] = []
+  const activeIdentities = new Set<string>()
+  for (const series of snapshot.series) {
+    activeIdentities.add(identityKey(series))
+    pushSeriesPoints(points, common, series, accumulatorValues(series))
+  }
+  for (const base of heartbeatIdentities(snapshot.baseLabelSets, heartbeatUserId)) {
+    if (activeIdentities.has(identityKey(base))) continue
+    pushSeriesPoints(points, common, base, heartbeatValues())
+  }
+  return groupGaugeMetrics(points, snapshot.startTime, snapshot.endTime)
+}
+
+/** 空闲心跳序列的身份：公共 Label + span_kind（LLM 再加 model_name），conversation_id 为空 */
+export function heartbeatIdentities(base: BaseLabelSet[], userId: string): SeriesIdentity[] {
+  return base.map((set) => ({
+    spanKind: set.spanKind,
+    modelName: set.modelName,
+    conversationId: "",
+    userId
+  }))
+}
+
+/** 状态类指标：当前活跃会话数、实例数、CPU 与内存使用率 */
+export function buildStateMetrics(
+  common: CommonLabels,
+  userId: string,
+  state: StateMetricsSource,
+  sample: StateSample,
+  startTime: HrTime,
+  endTime: HrTime
+): MetricData[] {
+  // 状态类指标都是进程级的当前值，统一带 instance：同一用户同时运行多个 DSH 进程（如 desktop 与 web）时，
+  // 各进程的序列由 instance 区分，不会相互覆盖——否则 agent_instances 永远是 1、
+  // agent_active_sessions 只剩最后一个上报进程的值。按 resource_id 对 instance 求和即为总数。
+  const attrs: Attributes = {
+    [LABELS.resourceId]: common.resource_id,
+    [LABELS.resourceType]: common.resource_type,
+    [LABELS.userId]: userId,
+    [LABELS.conversationId]: "",
+    [LABELS.projectId]: common.agentarts_project_id,
+    [LABELS.probeVersion]: common.probe_version,
+    [LABELS.instance]: state.sampler.instanceId
+  }
+  const points: MetricPoint[] = [
+    {
+      name: METRIC_NAMES.activeSessions,
+      value: Math.max(0, Math.trunc(state.activeSessions())),
+      attributes: attrs,
+      valueType: INT
+    },
+    // 单个 DSH 进程只能感知自己：每个进程上报 1
+    { name: METRIC_NAMES.instances, value: 1, attributes: attrs, valueType: INT }
+  ]
+  if (sample.cpuRatio !== null) {
+    points.push({
+      name: METRIC_NAMES.cpuUtilization,
+      value: sample.cpuRatio,
+      attributes: attrs,
+      valueType: DOUBLE
+    })
+  }
+  if (sample.memoryRatio !== null) {
+    points.push({
+      name: METRIC_NAMES.memoryUtilization,
+      value: sample.memoryRatio,
+      attributes: attrs,
+      valueType: DOUBLE
+    })
+  }
+  return groupGaugeMetrics(points, startTime, endTime)
+}
+
+/** 按指标名分组并组装成 GaugeMetricData；unit 留空，指标名原样落库 */
+export function groupGaugeMetrics(points: MetricPoint[], startTime: HrTime, endTime: HrTime): MetricData[] {
+  const grouped = new Map<string, MetricPoint[]>()
+  for (const point of points) {
+    let bucket = grouped.get(point.name)
+    if (bucket === undefined) {
+      bucket = []
+      grouped.set(point.name, bucket)
+    }
+    bucket.push(point)
+  }
+  const metrics: MetricData[] = []
+  for (const [name, bucket] of grouped) {
+    const data: GaugeMetricData = {
+      descriptor: {
+        name,
+        description: METRIC_DESCRIPTIONS[name as keyof typeof METRIC_DESCRIPTIONS] ?? name,
+        unit: "",
+        valueType: bucket[0].valueType
+      },
+      aggregationTemporality: AggregationTemporality.CUMULATIVE,
+      dataPointType: DataPointType.GAUGE,
+      dataPoints: bucket.map((point) => ({
+        startTime,
+        endTime,
+        attributes: point.attributes,
+        value: point.value
+      }))
+    }
+    metrics.push(data)
+  }
+  return metrics
+}
+
+/** 各通道在一个周期内的导出增量 */
+export type ProbeExportDeltas = Record<ProbeChannel, { exports: number; failures: number }>
+
+/**
+ * 探针自监控指标：本周期内各通道的导出次数与导出失败次数（周期增量 Gauge）。
+ * 只上报这两类计数；成功率与缓冲水位不上报，可在本机的 health.json 与日志摘要里查看。
+ */
+export function buildProbeExportMetrics(
+  common: CommonLabels,
+  userId: string,
+  source: ProbeExportCountersSource,
+  deltas: ProbeExportDeltas,
+  startTime: HrTime,
+  endTime: HrTime
+): MetricData[] {
+  const points: MetricPoint[] = []
+  for (const channel of source.channels) {
+    const delta = deltas[channel] ?? { exports: 0, failures: 0 }
+    const attributes: Attributes = {
+      [LABELS.resourceId]: common.resource_id,
+      [LABELS.resourceType]: common.resource_type,
+      [LABELS.userId]: userId,
+      [LABELS.conversationId]: "",
+      [LABELS.projectId]: common.agentarts_project_id,
+      [LABELS.probeVersion]: common.probe_version,
+      [LABELS.instance]: source.instanceId,
+      [LABELS.channel]: channel
+    }
+    points.push({
+      name: METRIC_NAMES.probeExportCount,
+      value: Math.max(0, Math.trunc(delta.exports)),
+      attributes,
+      valueType: INT
+    })
+    points.push({
+      name: METRIC_NAMES.probeExportFailure,
+      value: Math.max(0, Math.trunc(delta.failures)),
+      attributes,
+      valueType: INT
+    })
+  }
+  return groupGaugeMetrics(points, startTime, endTime)
+}
+
+/** 等待补发的单元数上限：超过后整体丢弃并计数（连续长时间导出失败才会触发） */
+export const MAX_PENDING_WINDOWS = 50
+
+/** 一个等待补发的单元：一次失败的导出中没有发送成功的数据 */
+interface PendingResend {
+  /** 对应的窗口快照；采集阶段构造失败时由它补发（现场构造数据点） */
+  snapshot: WindowSnapshot | null
+  /** 已按单次导出大小切好的数据块，各自保留原始的时间范围；为 null 时由 snapshot 现场构造 */
+  chunks: ResourceMetrics[] | null
+}
+
+/**
+ * 周期增量 Gauge 的 MetricProducer：每次 collect 取走累加器的当前窗口。
+ *
+ * 导出失败的数据保留：导出器通过 settleUnsent() 交回一次导出中没有发送成功的数据块
+ * （已按单次导出大小切好的 ResourceMetrics，保留各自原始的时间范围）。它们不会并入下一个窗口——
+ * 合并会让这些数据在时间轴上挪到后来的位置——而是在下一次导出之前逐块单独补发，每块一个导出请求。
+ * 分块导出部分成功时只保留未成功的块，已经入库的部分不会被重复发送。
+ * 语义仍是至少一次（at-least-once）：平台实际已入库但回调报告失败时，补发会造成重复计数。
+ */
+export class GenaiMetricProducer implements MetricProducer {
+  private readonly scope: { name: string; version?: string }
+  private readonly startedAt = nowHrTime()
+  /** 等待补发的单元，按失败先后排列 */
+  private pending: PendingResend[] = []
+  private resentWindows = 0
+  private droppedWindows = 0
+  /** 最近一次交给导出器的窗口（导出器据此回传未发送成功的数据块） */
+  private issued: WindowSnapshot | null = null
+  /** 最近一次丢弃待补发数据的原因 */
+  private discardReason: string | null = null
+  /** 上一次采集时的探针导出累计值：用于计算本周期的增量 */
+  private lastProbeCounters: Record<ProbeChannel, { ok: number; fail: number }> | null = null
+
+  constructor(private readonly options: GenaiMetricProducerOptions) {
+    this.scope = options.scope ?? { name: "agentarts-instrumentation-dsh" }
+  }
+
+  /** 最近一次交给导出器的窗口；导出包装层在调用 export 时取走引用，结束时连同未发送成功的数据块回传 */
+  peekIssued(): WindowSnapshot | null {
+    return this.issued
+  }
+
+  /** 当前等待补发的单元数（每个单元对应一次失败的导出） */
+  get pendingWindowCount(): number {
+    return this.pending.length
+  }
+
+  /** 已取出等待补发的单元数 */
+  get resentWindowCount(): number {
+    return this.resentWindows
+  }
+
+  /** 超过保留上限而丢弃的单元数 */
+  get droppedWindowCount(): number {
+    return this.droppedWindows
+  }
+
+  /** 最近一次丢弃待补发数据的原因 */
+  get lastDiscardReason(): string | null {
+    return this.discardReason
+  }
+
+  /** 丢弃全部待补发数据（进程退出、无法再补发时调用），返回丢弃的单元数 */
+  discardPending(reason: string): number {
+    const dropped = this.pending.length
+    if (dropped > 0) {
+      this.droppedWindows += dropped
+      this.discardReason = reason
+    }
+    this.pending = []
+    return dropped
+  }
+
+  /**
+   * 导出器交回一次导出中没有发送成功的数据块（整次失败时就是全部数据块）。
+   * 只保留这些块，已经成功导出的部分不会被重复发送；没有未发送的数据时不做任何事。
+   *
+   * 每次失败的导出记为一个单元，连续失败会在 MAX_PENDING_WINDOWS 处触发丢弃，待补发内存有界。
+   */
+  settleUnsent(snapshot: WindowSnapshot | null, unsent: readonly ResourceMetrics[]): void {
+    if (unsent.length === 0) return
+    this.enqueue({ snapshot, chunks: [...unsent] })
+  }
+
+  /**
+   * 采集阶段构造失败时保留已取走的窗口：补发时再由快照构造数据点。
+   * 只有调用类指标会被补发；状态类与自监控指标是采集时刻的当前值，不补发。
+   */
+  settle(snapshot: WindowSnapshot | null, ok: boolean): void {
+    if (ok || snapshot === null) return
+    this.enqueue({ snapshot, chunks: null })
+  }
+
+  /** 补发中途失败时，把剩余的数据块放回队列（保持原有顺序） */
+  requeueUnsent(chunks: readonly ResourceMetrics[]): void {
+    if (chunks.length === 0) return
+    this.enqueue({ snapshot: null, chunks: [...chunks] })
+  }
+
+  /**
+   * 取走全部待补发的数据块（按失败先后排列），由导出器在下一次导出之前逐块补发。
+   * 每个数据块都保留原始的时间范围；取走后队列清空，补发失败的部分由 requeueUnsent 放回。
+   */
+  takeResendChunks(): ResourceMetrics[] {
+    if (this.pending.length === 0) return []
+    const chunks: ResourceMetrics[] = []
+    for (const unit of this.pending) {
+      if (unit.chunks !== null) chunks.push(...unit.chunks)
+      else if (unit.snapshot) chunks.push(this.buildSnapshotPayload(unit.snapshot))
+    }
+    this.resentWindows += this.pending.length
+    this.pending = []
+    return chunks
+  }
+
+  private enqueue(unit: PendingResend): void {
+    this.pending.push(unit)
+    if (this.pending.length > MAX_PENDING_WINDOWS) {
+      this.droppedWindows += this.pending.length
+      this.pending = []
+      this.discardReason = `more than ${MAX_PENDING_WINDOWS} failed exports pending`
+    }
+  }
+
+  /** 由保留的窗口快照构造补发数据（调用类指标，保留原始时间范围） */
+  private buildSnapshotPayload(snapshot: WindowSnapshot): ResourceMetrics {
+    return {
+      resource: EMPTY_RESOURCE,
+      scopeMetrics: [
+        {
+          scope: this.scope,
+          metrics: buildWindowMetrics(snapshot, this.options.commonLabels, this.options.userId)
+        }
+      ]
+    }
+  }
+
+  /** 取走本周期的探针导出增量（导出次数 / 导出失败次数），并记下本次的累计值 */
+  private takeProbeExportMetrics(
+    source: ProbeExportCountersSource,
+    startTime: HrTime,
+    endTime: HrTime
+  ): MetricData[] {
+    const current = source.counters()
+    const previous = this.lastProbeCounters
+    this.lastProbeCounters = current
+    const deltas = {} as ProbeExportDeltas
+    for (const channel of source.channels) {
+      const now = current[channel] ?? { ok: 0, fail: 0 }
+      const before = previous?.[channel] ?? { ok: 0, fail: 0 }
+      deltas[channel] = {
+        exports: now.ok + now.fail - (before.ok + before.fail),
+        failures: now.fail - before.fail
+      }
+    }
+    return buildProbeExportMetrics(this.options.commonLabels, this.options.userId, source, deltas, startTime, endTime)
+  }
+
+  async collect(): Promise<CollectionResult> {
+    const endTime = nowHrTime()
+    // 本次交给导出器的窗口：构造失败时据此把已取走的数据留给下一次重发
+    let issued: WindowSnapshot | null = null
+    try {
+      const snapshot = this.options.aggregator.takeWindow(endTime)
+      issued = snapshot
+      this.issued = snapshot
+      const metrics = buildWindowMetrics(snapshot, this.options.commonLabels, this.options.userId)
+      const state = this.options.state
+      if (state) {
+        try {
+          metrics.push(
+            ...buildStateMetrics(
+              this.options.commonLabels,
+              this.options.userId,
+              state,
+              state.sampler.sample(),
+              this.startedAt,
+              endTime
+            )
+          )
+        } catch (error) {
+          // 状态类指标只是附加信息：采样或构造失败不能带走已取走的调用指标窗口
+          this.options.onStateError?.(error)
+        }
+      }
+      const probe = this.options.probeExport
+      if (probe) {
+        try {
+          metrics.push(...this.takeProbeExportMetrics(probe, snapshot.startTime, endTime))
+        } catch (error) {
+          // 自监控指标同样只是附加信息：构造失败不能带走已取走的调用指标窗口
+          this.options.onStateError?.(error)
+        }
+      }
+      return {
+        resourceMetrics: {
+          // 资源信息由 MeterProvider 提供，这里只需占位（reader 合并时取 SDK 的 Resource）
+          resource: EMPTY_RESOURCE,
+          scopeMetrics: [{ scope: this.scope, metrics }]
+        },
+        errors: []
+      }
+    } catch (error) {
+      // 单次采集失败不能拖垮整条导出链路：返回空结果、上报错误，并保留已取走的窗口待重发
+      if (issued !== null) this.settle(issued, false)
+      return {
+        resourceMetrics: { resource: EMPTY_RESOURCE, scopeMetrics: [] },
+        errors: [error]
+      }
+    }
+  }
+}
+
+/** 占位资源：reader 合并多个 producer 的结果时只取 SDK（MeterProvider）的 Resource */
+const EMPTY_RESOURCE = emptyResource()

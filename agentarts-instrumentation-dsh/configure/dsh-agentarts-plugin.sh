@@ -20,7 +20,8 @@
 #   ./dsh-agentarts-plugin.sh --agent-id <id> \
 #     --endpoint https://apm-access.<region>.myhuaweicloud.com --token <token> \
 #     --aom-endpoint https://aom-access.<region>.myhuaweicloud.com \
-#     --aom-access-code <code> --aom-prometheus-id <id> [--agent-name <name>]
+#     --aom-access-code <code> --aom-prometheus-id <id> --project-id <project-id> \
+#     --enable-aom [--agent-name <name>]
 #     # no subcommand = configure
 #   ./dsh-agentarts-plugin.sh status
 #   ./dsh-agentarts-plugin.sh help
@@ -53,6 +54,10 @@ TOKEN=""
 AOM_ENDPOINT=""
 AOM_ACCESS_CODE=""
 AOM_PROMETHEUS_ID=""
+# 智能体项目 ID：AOM 的 projectid 头，也是指标必填公共 Label agentarts_project_id
+PROJECT_ID=""
+# 开启指标（AOM）上报；需同时提供 AOM 参数与项目 ID
+ENABLE_AOM=0
 # 空字符串 = 不修改配置中的现有值
 LINK_SUBAGENT_TRACE=""
 CAPTURE_MESSAGE_CONTENT=""
@@ -77,7 +82,8 @@ Usage:
   ./dsh-agentarts-plugin.sh --agent-id <id> \
       --endpoint https://apm-access.<region>.myhuaweicloud.com --token <token> \
       --aom-endpoint https://aom-access.<region>.myhuaweicloud.com \
-      --aom-access-code <code> --aom-prometheus-id <id> [options]
+      --aom-access-code <code> --aom-prometheus-id <id> --project-id <project-id> \
+      --enable-aom [options]
       # no subcommand = configure
 
   ./dsh-agentarts-plugin.sh configure [same options]
@@ -93,6 +99,13 @@ Optional:
   --aom-endpoint <addr>      AOM OTLP gRPC endpoint (required for AOM)
   --aom-access-code <code>   AOM access code (required for AOM)
   --aom-prometheus-id <id>   AOM Prometheus instance ID (required for AOM)
+  --project-id <id>          AgentArts project ID (required for AOM; also the
+                            agentarts_project_id label on metrics and the
+                            gen_ai.project.id span attribute)
+  --enable-aom               Turn on metrics (AOM) reporting. Requires the AOM
+                            parameters and --project-id when config.json is new; when
+                            merging into an existing config.json, a warning is printed
+                            if any of them is still missing afterwards.
   --agent-name <name>        Agent name (gen_ai.agent.name)
   --resource-type <type>     agent (default) | deepseekharness | multiagents | workflow
   --user-id <id>
@@ -125,6 +138,8 @@ while [ $# -gt 0 ]; do
         --aom-endpoint)        AOM_ENDPOINT="${2:-}"; shift 2 ;;
         --aom-access-code)     AOM_ACCESS_CODE="${2:-}"; shift 2 ;;
         --aom-prometheus-id)   AOM_PROMETHEUS_ID="${2:-}"; shift 2 ;;
+        --project-id)          PROJECT_ID="${2:-}"; shift 2 ;;
+        --enable-aom)          ENABLE_AOM=1; shift ;;
         --link-subagent-trace) LINK_SUBAGENT_TRACE="${2:-}"; shift 2 ;;
         --capture-message-content) CAPTURE_MESSAGE_CONTENT="${2:-}"; shift 2 ;;
         --no-message-content)  CAPTURE_MESSAGE_CONTENT="false"; shift ;;
@@ -176,6 +191,17 @@ cmd_configure() {
             exit 1
         fi
     fi
+    if [ "$ENABLE_AOM" -eq 1 ] && [ "$CONFIG_EXISTS" -eq 0 ]; then
+        missing=()
+        [ -n "$AOM_ENDPOINT" ] || missing+=(--aom-endpoint)
+        [ -n "$AOM_ACCESS_CODE" ] || missing+=(--aom-access-code)
+        [ -n "$AOM_PROMETHEUS_ID" ] || missing+=(--aom-prometheus-id)
+        [ -n "$PROJECT_ID" ] || missing+=(--project-id)
+        if [ "${#missing[@]}" -gt 0 ]; then
+            err "--enable-aom requires: ${missing[*]}"
+            exit 1
+        fi
+    fi
 
 
     # 清理超出保留份数的旧备份（备份同样含明文凭据）
@@ -193,16 +219,19 @@ cmd_configure() {
     AGENT_ID="$AGENT_ID" AGENT_NAME="$AGENT_NAME" RESOURCE_TYPE="$RESOURCE_TYPE" LINK_SUBAGENT_TRACE="$LINK_SUBAGENT_TRACE" CAPTURE_MESSAGE_CONTENT="$CAPTURE_MESSAGE_CONTENT" \
     TOKEN="$TOKEN" ENDPOINT="$ENDPOINT" AOM_ACCESS_CODE="$AOM_ACCESS_CODE" \
     AOM_ENDPOINT="$AOM_ENDPOINT" AOM_PROMETHEUS_ID="$AOM_PROMETHEUS_ID" \
+    PROJECT_ID="$PROJECT_ID" ENABLE_AOM="$ENABLE_AOM" \
     USER_ID="$USER_ID" node --input-type=commonjs - "$updates_file" <<'EOF'
 const fs = require('fs')
 const v = {
     agent_resource_id: process.env.AGENT_ID,
     resource_type: process.env.RESOURCE_TYPE,
+    agentarts_project_id: process.env.PROJECT_ID,
     agentarts_agentops_apm_token: process.env.TOKEN,
     agentarts_agentops_apm_exporter_endpoint: process.env.ENDPOINT,
     agentarts_agentops_aom_access_code: process.env.AOM_ACCESS_CODE,
     agentarts_agentops_aom_exporter_endpoint: process.env.AOM_ENDPOINT,
     agentarts_agentops_aom_prometheus_id: process.env.AOM_PROMETHEUS_ID,
+    agentarts_agentops_otel_agent_aom_enable: process.env.ENABLE_AOM === '1' ? true : undefined,
 }
 const otel = {}
 for (const [k, val] of Object.entries(v)) if (val) otel[k] = val
@@ -251,9 +280,11 @@ if (!existed) {
     agent_name: '', 'user.id': '',
     features: { debug: false, captureMessageContent: true, linkSubagentTrace: true, logRetentionDays: 14 },
     otel: { agentarts_agentops_otel_agent_apm_enable: true, agentarts_agentops_otel_agent_aom_enable: false,
-      agent_resource_id: '',
+      agent_resource_id: '', agentarts_project_id: '',
       agentarts_agentops_apm_token: '', agentarts_agentops_apm_exporter_endpoint: '',
-      agentarts_agentops_aom_access_code: '', agentarts_agentops_aom_exporter_endpoint: '', agentarts_agentops_aom_prometheus_id: '' }
+      agentarts_agentops_aom_access_code: '', agentarts_agentops_aom_exporter_endpoint: '', agentarts_agentops_aom_prometheus_id: '' },
+    metrics: { exportIntervalSeconds: 60, maxConversationCardinality: 100, maxUserCardinality: 100,
+      legacyMetrics: false, stateMetrics: true, stateScope: 'process' }
   }
   const merged = JSON.parse(JSON.stringify(defaults))
   deepMerge(merged, JSON.parse(JSON.stringify(updates)))
@@ -261,11 +292,21 @@ if (!existed) {
 }
 fs.writeFileSync(configPath, JSON.stringify(config, null, 2) + '\n')
 console.log('written: ' + configPath + ' (' + (existed ? 'merged' : 'generated') + ')')
+// 合并后复查：AOM 已开启但必填项缺失时告警（插件启动时指标通道不会启用）
+const mergedOtel = config.otel
+if (mergedOtel && mergedOtel.agentarts_agentops_otel_agent_aom_enable === true) {
+  const missing = ['agentarts_agentops_aom_exporter_endpoint', 'agentarts_agentops_aom_access_code',
+    'agentarts_agentops_aom_prometheus_id', 'agentarts_project_id'].filter((k) => !mergedOtel[k])
+  if (missing.length) console.log('WARN: AOM (metrics) is enabled but missing: ' + missing.join(', ') +
+    '; the metrics channel stays disabled until they are set')
+}
 NODE_MERGE
 )" || { err "config generation failed: $out"; exit 1; }
     rm -f "$updates_file"
     trap - EXIT
-    info "config: $out"
+    # merge 脚本的告警（WARN: 开头）以 WARN 级别单独输出，其余为进度信息
+    while IFS= read -r _w; do warn "${_w#WARN: }"; done < <(printf '%s\n' "$out" | grep '^WARN: ' || true)
+    info "config: $(printf '%s\n' "$out" | { grep -v '^WARN: ' || true; } | tr '\n' ' ')"
 
     # 收紧含明文凭据的文件权限（含历史备份）；Windows/MSYS 下 chmod 可能无效，忽略失败
     chmod 700 "$PLUGIN_HOME" 2>/dev/null || true
@@ -313,6 +354,9 @@ if (otel) {
   if (otel.agentarts_agentops_otel_agent_aom_enable === true) {
     console.log('AOM (metrics): on  endpoint=' + dash(otel.agentarts_agentops_aom_exporter_endpoint))
     console.log('access code  : ' + (otel.agentarts_agentops_aom_access_code ? '(set, ' + String(otel.agentarts_agentops_aom_access_code).length + ' chars)' : '(not set)'))
+    console.log('project id   : ' + (otel.agentarts_project_id ? '(set, ' + String(otel.agentarts_project_id).length + ' chars)' : '(not set)'))
+    const m = cfg.metrics
+    if (m) console.log('metrics      : interval=' + (m.exportIntervalSeconds || 60) + 's scope=' + (m.stateScope || 'process') + ' legacy=' + (m.legacyMetrics === true ? 'on' : 'off') + ' state=' + (m.stateMetrics === false ? 'off' : 'on'))
   }
 } else {
   console.log('WARN: otel section missing, nothing will be reported')

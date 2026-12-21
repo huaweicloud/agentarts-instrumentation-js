@@ -1,8 +1,20 @@
 // DSH 消息/事件结构 → AgentArts gen_ai 规范字段映射
 // （对齐 AgentArts TRACE 规范与 llama-index 参考实现的属性命名）
+//
+// 这里的函数全部对畸形输入设防：content 不是数组、字段缺失时返回空结果而不是抛错。
+// 转换失败只应丢掉对应的内容属性，不能让整个事件（以及由它生成的 span）丢失。
+
+/** JSON 序列化的兜底：循环引用 / BigInt 等无法序列化时退回 String() */
+function safeJson(value: unknown): string {
+  try {
+    return JSON.stringify(value) ?? String(value)
+  } catch {
+    return String(value)
+  }
+}
 
 export function mapContentBlock(block: any) {
-  switch (block.type) {
+  switch (block?.type) {
     case "text":
       return { type: "text", content: block.text }
     case "reasoning":
@@ -26,40 +38,40 @@ export function mapContentBlock(block: any) {
     case "image":
       return { type: "image", content: "" }
     default:
-      return { type: block.type, content: JSON.stringify(block) }
+      return { type: block?.type, content: safeJson(block) }
   }
 }
 
-export function mapContent(blocks: any[]) {
-  return blocks.map(mapContentBlock)
+export function mapContent(blocks: any) {
+  return Array.isArray(blocks) ? blocks.map(mapContentBlock) : []
 }
 
 export function mapInputMessage(message: any) {
   return {
-    role: message.source.kind === "tool" ? "tool" : message.role,
-    parts: mapContent(message.content)
+    role: message?.source?.kind === "tool" ? "tool" : message?.role,
+    parts: mapContent(message?.content)
   }
 }
 
 export function mapInputMessages(messages: any[]) {
-  return messages.map(mapInputMessage)
+  return Array.isArray(messages) ? messages.map(mapInputMessage) : []
 }
 
 export function mapOutputMessage(message: any, finishReason: string) {
   return {
-    role: message.role,
-    parts: mapContent(message.content),
+    role: message?.role,
+    parts: mapContent(message?.content),
     finish_reason: finishReason
   }
 }
 
 export function mapToolDefinitions(tools: any[]) {
-  if (!tools) return []
+  if (!Array.isArray(tools)) return []
   return tools.map((tool) => ({
     type: "function",
-    name: tool.name,
-    content: tool.description || "",
-    arguments: JSON.stringify(tool.parameters)
+    name: tool?.name,
+    content: tool?.description || "",
+    arguments: JSON.stringify(tool?.parameters)
   }))
 }
 
@@ -120,13 +132,16 @@ export function llmRequestAttributes(options: any) {
   }
 }
 
+/** 工具结果文本；message.content 不是数组时返回空串（调用方据此照常生成 tool.result 事件） */
 export function extractToolResultText(message: any) {
-  const resultBlock = message.content.find((block: any) => block.type === "tool-result")
-  if (resultBlock?.type === "tool-result") {
+  const content = message?.content
+  if (!Array.isArray(content)) return ""
+  const resultBlock = content.find((block: any) => block?.type === "tool-result")
+  if (resultBlock) {
     const nested = resultBlock.content
     if (Array.isArray(nested)) {
-      return nested.map((b: any) => b.text || "").filter(Boolean).join("")
+      return nested.map((b: any) => b?.text || "").filter(Boolean).join("")
     }
   }
-  return mapContent(message.content).map((p: any) => p.content || "").filter(Boolean).join("")
+  return mapContent(content).map((p: any) => p.content || "").filter(Boolean).join("")
 }

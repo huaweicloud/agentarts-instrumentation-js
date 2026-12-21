@@ -31,6 +31,8 @@ export function initLogger(dir: string, retentionDays = 0) {
     fs.mkdirSync(dir, { recursive: true })
     logsDir = dir
     logRetentionDays = retentionDays
+    // 重新初始化（例如同一天内切换日志目录）时必须重算日志文件路径
+    currentLogDate = null
     refreshLogFile()
   } catch {
     // 忽略：日志目录创建失败时静默降级（仅 logger.warn 到 dsh 主日志）
@@ -80,12 +82,42 @@ function localTimestamp() {
   return `${y}-${mo}-${d} ${h}:${mi}:${s}.${ms}`
 }
 
+// ── 凭据脱敏 ──────────────────────────────────────────────────────────────
+// 注册过的敏感值（APM token、AOM 接入码等）在任何日志参数中被替换为占位符。
+// 当前没有任何日志会主动打印凭据，这里作为纵深防御：将来新增日志时也不会把凭据写进文件。
+let redactedValues: string[] = []
+
+/** 敏感值的占位符 */
+export const REDACTED_PLACEHOLDER = "***"
+/** 短于该长度的值不参与脱敏，避免过短的测试值把日志刷成占位符 */
+const MIN_REDACTED_LENGTH = 4
+
+/** 注册需要脱敏的敏感值（重复调用以最后一次为准）；过短或非字符串的值忽略 */
+export function setRedactedValues(values: readonly (string | null | undefined)[]) {
+  redactedValues = values.filter((value): value is string => typeof value === "string" && value.length >= MIN_REDACTED_LENGTH)
+}
+
+/** 把文本中出现过的已注册敏感值全部替换为占位符 */
+export function redactText(text: string): string {
+  let output = text
+  for (const value of redactedValues) output = output.split(value).join(REDACTED_PLACEHOLDER)
+  return output
+}
+
+/**
+ * 端点脱敏：去掉 URL 中的 userinfo（`https://user:pass@host` → `https://***@host`）。
+ * 上报地址允许各种写法，使用者可能把账号写进地址；启动摘要与导出日志只应出现主机部分。
+ */
+export function redactEndpoint(endpoint: unknown): string {
+  return String(endpoint ?? "").replace(/^(https?:\/\/)[^/@\s]*@/i, `$1${REDACTED_PLACEHOLDER}@`)
+}
+
 function formatArg(a: unknown) {
-  if (a instanceof Error) return a.stack || a.message
+  if (a instanceof Error) return redactText(a.stack || a.message)
   if (typeof a === "object") {
-    return JSON.stringify(a).replace(/\\{2,}/g, "\\")
+    return redactText(JSON.stringify(a).replace(/\\{2,}/g, "\\"))
   }
-  return String(a)
+  return redactText(String(a))
 }
 
 function appendLog(line: string) {
@@ -111,4 +143,57 @@ export function logDebug(...args: unknown[]) {
   if (!logsDir || !debugEnabled) return
   const message = args.map(formatArg).join(" ")
   appendLog(`[${localTimestamp()}] [DEBUG] ${message}\n`)
+}
+
+// ── 告警限频 ──────────────────────────────────────────────────────────────
+// 同一类告警在窗口内只输出第一条，其余累计计数；窗口结束后的第一条附带
+// 「此前已抑制 N 条」。避免持续性故障（如某个会话的每个事件都处理失败）逐条刷屏。
+export const LOG_RATE_WINDOW_MS = 60_000
+
+interface RateBucket {
+  windowStart: number
+  suppressed: number
+}
+
+const rateBuckets = new Map<string, RateBucket>()
+let totalSuppressed = 0
+
+/**
+ * 申请一个日志输出名额（纯决策，不做输出）。
+ *
+ * 同一 key 在 LOG_RATE_WINDOW_MS 内首次申请被允许；之后的申请被抑制并累计，
+ * 直到窗口结束。再次被允许时返回此前累计的抑制数，供调用方附加到日志里。
+ */
+export function takeLogSlot(key: string, now: number = Date.now()): { allowed: boolean; suppressedSinceLast: number } {
+  const bucket = rateBuckets.get(key)
+  if (bucket === undefined || now - bucket.windowStart >= LOG_RATE_WINDOW_MS) {
+    const suppressedSinceLast = bucket?.suppressed ?? 0
+    rateBuckets.set(key, { windowStart: now, suppressed: 0 })
+    return { allowed: true, suppressedSinceLast }
+  }
+  bucket.suppressed += 1
+  totalSuppressed += 1
+  return { allowed: false, suppressedSinceLast: 0 }
+}
+
+/** 限频的错误日志：同一 key 每个窗口最多一条 */
+export function logErrorLimited(key: string, ...args: unknown[]) {
+  const { allowed, suppressedSinceLast } = takeLogSlot(key)
+  if (!allowed) return
+  if (suppressedSinceLast > 0) {
+    logError(...args, `(suppressed ${suppressedSinceLast} similar message(s) in the last ${LOG_RATE_WINDOW_MS / 1000}s)`)
+    return
+  }
+  logError(...args)
+}
+
+/** 因限频而未写出的日志条数（进程启动以来累计） */
+export function suppressedLogCount(): number {
+  return totalSuppressed
+}
+
+/** 清空限频状态（测试与插件重新加载时使用） */
+export function resetRateLimits() {
+  rateBuckets.clear()
+  totalSuppressed = 0
 }
