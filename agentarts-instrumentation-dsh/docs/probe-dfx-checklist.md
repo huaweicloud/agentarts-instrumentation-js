@@ -51,7 +51,7 @@ DSH 宿主进程
 ├─ 导出面（SDK 后台定时器）
 │    ├─ TracePipeline：BatchSpanProcessor（队列 2048）→ 按 64 条 / 3 MiB 分批 → 有界重试 → 失败批次内存缓冲补报 → 丢弃可观测
 │    └─ MetricsPipeline：PeriodicExportingMetricReader → GenaiMetricProducer → 按数据点分批 → 有界重试
-│                                                             └─ 失败的数据块保留原始时间范围，逐块单独补发
+│                                                             └─ 失败的数据块保留原始时间范围，逐块单独补发；后端永久拒绝的直接丢弃并计数
 └─ 控制面 / 观测面
      ├─ health.ts：通道计数 + observer 异常 + 指标管道计数 → health.json / 日志摘要 / getHealth()
      ├─ logger.ts：按日切分日志、按天保留、凭据脱敏、告警限频
@@ -92,7 +92,7 @@ DSH 宿主进程
 | 有界队列 | P0 | ✅ | trace：队列 2048 条，单批 64 条 / 3 MiB；metrics：单批 5000 个数据点。队列满时 SDK 丢弃新 span，探针按「入队 − 已导出 − 队列深度」推导丢弃量写入 `health.json`，SDK 的 WARN 也会进入日志 |
 | 有限重试 | P0 | ✅ | 每批最多 3 次，退避 2s / 8s，单次超时 30s；耗尽后 `export FAILED` 日志含端点、错误码与错误信息，便于排查端点 / 凭据 / 网络（`exportWithRetry`）；调用链重试耗尽的批次进入内存缓冲（`src/export-resend.ts`），网络恢复后按先进先出补报，不立即丢弃 |
 | 重试恢复可观察 | P0 | ✅ | 重试与最终成功都有日志并带 `attempt`；`health.json` 记录累计重试次数与最近一次失败原因 |
-| Metrics 失败数据保留补发 | P0 | ✅ | 一次导出中没有发送成功的数据块被保留，各自保留原始时间范围（不并入后来的周期，不改变时间位置），在下一次导出前逐块单独补发；分块导出部分成功时只补发未成功的块，已入库的部分不会重复发送（至少一次语义只剩「平台已入库但回调报告失败」这一极端情况）；连续失败的导出累积超过 50 个单元后丢弃并计数；关闭时仍未能补发的数据明确记录为丢弃（`GenaiMetricProducer.settleUnsent` / `takeResendChunks`、`createResendingMetricExport`） |
+| Metrics 失败数据保留补发 | P0 | ✅ | 一次导出中没有发送成功的数据块被保留，各自保留原始时间范围（不并入后来的周期，不改变时间位置），在下一次导出前逐块单独补发；分块导出部分成功时只补发未成功的块，已入库的部分不会重复发送（至少一次语义只剩「平台已入库但回调报告失败」这一极端情况）；连续失败的导出累积超过 50 个单元后丢弃并计数；关闭时仍未能补发的数据（含在途的补发块）明确记录为丢弃。联调确认 AOM（Prometheus）只接受时间戳递增的样本：失败期间已有更新数据入库时，按原始时间补发会被拒绝（`400 out of order sample`），这类后端永久拒绝的数据不重试、直接丢弃并计入 `dropped`（`isPermanentMetricRejection`），不会每周期反复失败（`GenaiMetricProducer.settleUnsent` / `takeResendChunks` / `rejectUnsent` / `noteResendRejected`、`createResendingMetricExport`）。关闭时仍在重试中的本周期导出会被取消并交回补发队列，由最终导出先补发，不再出现既不补发也不计入丢弃的窗口；被取消的导出不计为失败（`exportWithRetry` 的取消函数、`MetricExportHooks.onInFlightChange`） |
 | 高基数防护 | P0 | ✅ | `conversation_id` / `user_id` 各有基数上限（默认 100，超限归并 `other`，长期不活跃的取值被淘汰）；单窗口序列总数上限（默认 2000，超限折叠到 `other`）；Label 取值 128 字节上限（超长截断并加省略号）；三类折叠 / 截断都有计数 |
 | 优雅关闭与 flush | P0 | ✅ | 卸载时收尾进行中的 span，两通道各自完成最后一次导出；超时与失败都有日志；`health.json` 写入最终快照 |
 | 进程异常退出语义 | P0 | ✅ | 已确认并按宿主行为调整：DSH 在收到 SIGINT / SIGTERM（或主动关闭）后会卸载整棵插件树，但只给 5 秒，随后 `process.exit`（`@deepseek-ai/dsh` 0.3.0-rc.3 的 `lib/profile-boot-*.js`：`PROCESS_SHUTDOWN_TIMEOUT_MS = 5000`）。插件监听这两个信号，把最终导出预算从 35s 缩短为 3s、重试改为最多 2 次并缩短退避，超时前输出可能丢失的数据量；顺序为「先发导出队列 → 再补报内存缓冲 → 最后关闭 exporter」。已声明：进程被强杀（SIGKILL）或崩溃时没有卸载流程，丢失导出队列中尚未导出的 span（最多 2048 条）、内存缓冲中待补报的 span（最多 4096 条 / 32 MiB）、当前指标窗口（最多一个周期）与待补发的指标数据；网络在 3 秒内没有恢复时，宿主关闭路径上的最终导出也可能丢失。不做磁盘 spool（有意取舍） |
@@ -146,7 +146,7 @@ DSH 宿主进程
 
 | 项 | 优先级 | 状态 | 说明与证据 |
 |---|---|---|---|
-| 单元测试覆盖 | P0 | ✅ | 225 个用例（`node --test`）：配置加载与校验、环境变量、导出重试与分批、调用链失败批次内存缓冲与补报、指标失败数据按块补发（保留原始时间范围）、聚合与基数、producer、自监控指标、协调器口径、映射、脱敏、限频、投影回退、健康计数 |
+| 单元测试覆盖 | P0 | ✅ | 265 个用例（`node --test`）：配置加载与校验、环境变量、配置文件监听（原子保存后重新建立监听、删除后重建自动恢复、重试用尽上报监听失效、解析错误描述不含配置原文）、导出重试与分批、调用链失败批次内存缓冲与补报、指标失败数据按块补发（保留原始时间范围、后端永久拒绝时丢弃并计数、关闭时补发、关闭时取消在途重试）、聚合与基数、producer、自监控指标、协调器口径、项目 ID span 属性（`gen_ai.project.id` 随配置写入事件与 span）、映射、脱敏、限频、投影回退、健康计数 |
 | 故障注入测试 | P0 | ✅ | 已覆盖：导出失败 / 重试耗尽 / 重试后成功、导出器同步抛错（照常重试并计入健康计数）、导出器永不回调（不安排重试）、延迟失败（模拟导出超时）、分块导出中同步抛错（未发送的分块进入内存缓冲）、状态指标采样抛错、采集构造失败、畸形事件负载、关闭永不结束（按预算超时）与关闭抛异常（保留原始错误）、黑洞端点下宿主关闭预算（3s 内返回） |
 | 契约测试 | P0 | ✅ | 指标名、公共 Label、`le` 边界、`error_type` 受控枚举与失败码映射、span 公共属性都有断言 |
 | 安全测试 | P0 | ✅ | 断言 token / access code 不出现在日志文件、告警不回显凭据、CR / LF 被清理、端点 userinfo 脱敏 |
@@ -180,7 +180,7 @@ DSH 宿主进程
 | # | 问题 | DSH 探针的回答 |
 |---|---|---|
 | 1 | 全新环境一条命令能安装、生效、卸载 / 回滚吗？ | 能：`dsh plugin add` 安装，配置脚本或环境变量写入接入信息后重启生效，`dsh plugin remove` 卸载；回滚即安装旧版本产物 |
-| 2 | 断网 10 分钟，宿主延迟 / 内存是否仍然有界，丢弃量是否可见？ | 是：导出在后台定时器上进行，重试有界；trace 队列 2048 条封顶，溢出量见 `health.json` 的 `trace.dropped`；重试耗尽的 span 进入内存缓冲（最多 4096 条 / 32 MiB，缓存 30 分钟），网络恢复后补报；指标导出失败的数据块保留原始时间范围逐块补发，最多保留 50 个失败导出的数据 |
+| 2 | 断网 10 分钟，宿主延迟 / 内存是否仍然有界，丢弃量是否可见？ | 是：导出在后台定时器上进行，重试有界；trace 队列 2048 条封顶，溢出量见 `health.json` 的 `trace.dropped`；重试耗尽的 span 进入内存缓冲（最多 4096 条 / 32 MiB，缓存 30 分钟），网络恢复后补报；指标导出失败的数据块保留原始时间范围逐块补发，最多保留 50 个失败导出的数据；被 AOM 以 out of order 拒绝的补发块直接丢弃并计入 `metrics.dropped` |
 | 3 | trace / metrics 各自丢了什么、丢了多少、为什么丢，能否从日志或 `health()` 得到？ | 能：`getHealth()` / `health.json` 的 `dropped`、`exportFail`、`lastError`；日志有 `export FAILED` 与待补发数据丢弃记录 |
 | 4 | 启动摘要能否回答「开没开、连哪里、参数是什么、为什么没开」？ | 能：通道开关、脱敏端点、协议、超时、重试、周期、上限；未开启时说明缺少哪些必填项 |
 | 5 | 投影 / 派生 / observer 异常是否绝不影响宿主与另一通道？ | 是：每层独立捕获；映射失败回退而不丢事件；状态指标失败不影响调用指标；一路通道初始化失败不影响另一路 |
@@ -244,7 +244,7 @@ DSH 宿主进程
 | 健康计数、汇总日志、可查询接口 | 新增 `src/health.ts`；`health.json` 与 `getHealth()` |
 | 自监控指标上报 | `GenaiMetricProducer` 的 `probeExport`：导出次数与导出失败次数按周期增量经 AOM 上报 |
 | 凭据强制脱敏、端点脱敏、告警限频 | `src/logger.ts`；协调器与上报层接入 |
-| 指标失败数据保留补发 | `GenaiMetricProducer.settleUnsent` / `takeResendChunks` 与 `createResendingMetricExport`：失败的数据块保留原始时间范围、逐块单独补发，部分成功只补发未成功的块 |
+| 指标失败数据保留补发 | `GenaiMetricProducer.settleUnsent` / `takeResendChunks` 与 `createResendingMetricExport`：失败的数据块保留原始时间范围、逐块单独补发，部分成功只补发未成功的块；后端永久拒绝（`isPermanentMetricRejection`）的数据直接丢弃并计数 |
 | 调用链失败批次内存缓冲与补报 | `src/export-resend.ts`；`createBufferedTraceExport`（`otel-reporter.ts`） |
 | 单窗口序列总数上限、Label 字节上限 | `CallMetricsAggregator`（新配置键 `metrics.maxSeriesPerWindow`） |
 | 初始化失败隔离、重复初始化保护、同进程冲突接管 | `src/plugin.ts`、`initOtel` / `shutdownOtel` 的归属令牌；`shutdownOtel` 在 await 之后只使用关闭开始时捕获的引用，不再清掉新管线的 producer |

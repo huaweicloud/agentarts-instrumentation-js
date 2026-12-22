@@ -31,7 +31,8 @@ test("buildCommonSpanAttrs：已移除的属性不再出现在 span 上", () => 
     "agent.dsh.cwd": "/w",
     "dsh.agent.preset": "preset-standard",
     "dsh.session.delegation_depth": 2,
-    "event.id": "e1"
+    "event.id": "e1",
+    "domain.id": "d1"
   })
   for (const key of [
     "agent.dsh.cwd",
@@ -40,7 +41,8 @@ test("buildCommonSpanAttrs：已移除的属性不再出现在 span 上", () => 
     "event.id",
     "event.name",
     "gen_ai.turn.id",
-    "gen_ai.call.type"
+    "gen_ai.call.type",
+    "domain.id"
   ]) {
     assert.equal(key in attrs, false, `${key} 不应再作为 span 属性上报`)
   }

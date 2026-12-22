@@ -6,7 +6,7 @@ import { context, trace, diag, DiagLogLevel, SpanStatusCode, TraceFlags } from "
 import type { AttributeValue, Counter, Gauge, Histogram, Meter, Span, SpanContext, Tracer } from "@opentelemetry/api"
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks"
 import { BasicTracerProvider, BatchSpanProcessor } from "@opentelemetry/sdk-trace-base"
-import type { ReadableSpan, SpanProcessor } from "@opentelemetry/sdk-trace-base"
+import type { ReadableSpan, SpanExporter, SpanProcessor } from "@opentelemetry/sdk-trace-base"
 import { MeterProvider, PeriodicExportingMetricReader } from "@opentelemetry/sdk-metrics"
 import type { MetricData, ResourceMetrics, ScopeMetrics } from "@opentelemetry/sdk-metrics"
 import type { ExportResult } from "@opentelemetry/core"
@@ -20,10 +20,11 @@ import { log, logError, logDebug, isDebugEnabled, logErrorLimited, redactEndpoin
 import { PROBE_VERSION } from "./probe-version.generated.js"
 import { DEFAULT_RESOURCE_TYPE, detectDshVersion, resolveMetricsSettings, sanitizeHeaderValue } from "./config.js"
 import type { MetricsSettings } from "./config.js"
+import { resolveProjectSpanAttributesSafely, StaticAttributesSpanProcessor } from "./project-attributes.js"
 import type { RootSpanContext, RootSpanHandle, TurnEventRecord } from "./coordinator.js"
 import { CallMetricsAggregator } from "./metrics/aggregator.js"
 import type { WindowSnapshot } from "./metrics/aggregator.js"
-import { GenaiMetricProducer } from "./metrics/producer.js"
+import { GenaiMetricProducer, isPermanentMetricRejection, PERMANENT_REJECTION_REASON } from "./metrics/producer.js"
 import { StateMetricsSampler } from "./metrics/state.js"
 import type { CallMetricEvent } from "./metrics/types.js"
 import { ExportResendBuffer } from "./export-resend.js"
@@ -129,6 +130,11 @@ let activeSessionsSupplier: (() => number) | null = null
 let batchSpanProcessor: (SpanProcessor & { _finishedSpans?: unknown[]; _maxQueueSize?: number }) | null = null
 /** 指标 producer（导出失败窗口保留、健康计数用） */
 let metricProducer: GenaiMetricProducer | null = null
+/**
+ * 当前管线里仍在途（含重试退避）的本周期指标导出的取消函数（导出包装器写入）。
+ * 关闭管线时先取消它：数据交回补发队列，由最终导出补发，SDK 也不必再等这次导出的重试结束。
+ */
+let cancelInFlightMetricExport: (() => void) | null = null
 /** 调用链导出失败的内存缓冲（APM 开启时创建；随所属管线一起关闭） */
 let traceResend: ExportResendBuffer | null = null
 /** 已交给导出器、尚未得到最终结果的 span 数（当前管线的导出包装器写入，用于健康快照） */
@@ -230,6 +236,26 @@ export function resolveExportBatchSize(raw: string | undefined = process.env.OTE
   return Math.floor(parsed)
 }
 
+/**
+ * 导出被探针主动取消（关闭上报管线时仍在重试中的导出）。
+ * 这不是导出失败：数据已交回补发队列，由关闭流程的最终导出补发。
+ */
+export class ExportCancelledError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = "ExportCancelledError"
+  }
+}
+
+export function isExportCancelled(error: unknown): boolean {
+  return error instanceof ExportCancelledError
+}
+
+/**
+ * 带重试的导出：失败后按退避重试，直到成功或尝试次数用尽。
+ * 返回取消函数：关闭管线时用它结束仍在退避中等待的导出（以 ExportCancelledError 结算一次），
+ * 之后迟到的结果一律忽略，不会再次结算。
+ */
 function exportWithRetry<T>(
   rawExport: (payload: T, callback: (result: ExportResult) => void) => void,
   payload: T,
@@ -239,19 +265,30 @@ function exportWithRetry<T>(
   onSuccess?: () => void,
   channel?: ChannelName,
   backoffMs: readonly number[] = EXPORT_RETRY_BACKOFF_MS
-) {
+): () => void {
   // 宿主关闭路径上用更短的重试策略：预算只有几秒，2s / 8s 的退避会耗光它
   const maxAttempts = hostShutdown ? Math.min(HOST_SHUTDOWN_MAX_ATTEMPTS, EXPORT_MAX_ATTEMPTS) : EXPORT_MAX_ATTEMPTS
   const delays = hostShutdown && backoffMs === EXPORT_RETRY_BACKOFF_MS ? HOST_SHUTDOWN_RETRY_BACKOFF_MS : backoffMs
   let attempt = 0
+  let settled = false
+  let cancelled = false
+  let retryTimer: NodeJS.Timeout | null = null
+  /** 整个导出（含全部重试）只结算一次 */
+  const finish = (result: ExportResult) => {
+    if (settled) return
+    settled = true
+    callback(result)
+  }
   const run = () => {
     attempt += 1
     if (attempt === 1) log(`[agentarts-dsh] ${label} exporting`, describe())
     const handleResult = (result: ExportResult) => {
+      // 已取消：数据已交回补发队列，迟到的结果（成功或失败）不再结算
+      if (cancelled) return
       if (result.code === ExportResultCode.SUCCESS) {
         log(`[agentarts-dsh] ${label} export SUCCESS`, { ...describe(), attempt })
         onSuccess?.()
-        callback(result)
+        finish(result)
         return
       }
       const detail = {
@@ -266,12 +303,15 @@ function exportWithRetry<T>(
         log(`[agentarts-dsh] ${label} export failed, retrying in ${delay}ms`, detail)
         if (channel) recordExportRetry(channel, result.error)
         // unref：重试定时器不能拖住 DSH 进程退出
-        const timer = setTimeout(run, delay)
-        timer.unref?.()
+        retryTimer = setTimeout(() => {
+          retryTimer = null
+          if (!cancelled) run()
+        }, delay)
+        retryTimer.unref?.()
         return
       }
       logError(`[agentarts-dsh] ${label} export FAILED`, detail)
-      callback(result)
+      finish(result)
     }
     try {
       rawExport(payload, handleResult)
@@ -285,7 +325,16 @@ function exportWithRetry<T>(
     }
   }
   run()
-}
+  return () => {
+    if (settled || cancelled) return
+    cancelled = true
+    if (retryTimer) clearTimeout(retryTimer)
+    finish({
+      code: ExportResultCode.FAILED,
+      error: new ExportCancelledError("export cancelled because the reporting pipeline is shutting down")
+    })
+  }
+ }
 
 /**
  * 带计数的 span 处理器：包住 BatchSpanProcessor，记录交给导出队列的 span 数。
@@ -354,6 +403,11 @@ export interface MetricResendController {
   settleUnsent(snapshot: WindowSnapshot | null, unsent: readonly ResourceMetrics[]): void
   takeResendChunks(): ResourceMetrics[]
   requeueUnsent(chunks: readonly ResourceMetrics[]): void
+  noteResendSuccess(count?: number): void
+  /** 本次导出未发送的数据被后端永久拒绝：计入丢弃，不进入补发队列 */
+  rejectUnsent(reason?: string): void
+  /** 补发块被后端永久拒绝：计入丢弃，不放回队列 */
+  noteResendRejected(count?: number, reason?: string): void
 }
 
 /** 指标导出包装的回调：initOtel 把它们接到日志与健康计数上；测试只关心 onSettled / onResendSettled */
@@ -366,14 +420,19 @@ export interface MetricExportHooks {
   onSettled: (result: ExportResult, exportedPoints: number, totalDataPoints: number) => void
   /** 一块此前失败的数据补发结束 */
   onResendSettled: (result: ExportResult, dataPoints: number) => void
+  /** 取补发块时出错（producer 内部已按单元隔离，这里是最后一道防线） */
+  onResendError?: (error: unknown) => void
+  /** 本周期数据的导出开始在途（含重试退避）/ 结束在途：关闭管线时用它取消仍在重试的导出 */
+  onInFlightChange?: (cancel: (() => void) | null) => void
 }
 
 /**
  * 构造指标导出函数：
  * 1. 先补发此前导出失败的数据块——每块一个独立的导出请求，保留原始时间范围，不会被挪到后来的周期。
  *    每块只尝试一次，失败即停止（网络仍不通时不必逐块等待超时），剩余的块放回待补发队列；
+ *    被后端永久拒绝的块（如 AOM 的 `out of order sample`）直接丢弃并计数，不影响其余块的补发；
  * 2. 再发送本次采集的数据（按数据点预算分块、每块有界重试）。某一块失败时，它及其后尚未发送的块
- *    交回 producer 等待补发，已经成功导出的块不会被重复发送。
+ *    交回 producer 等待补发，已经成功导出的块不会被重复发送；被后端永久拒绝的数据同样直接丢弃并计数。
  */
 export function createResendingMetricExport(
   rawExport: (metrics: ResourceMetrics, callback: (result: ExportResult) => void) => void,
@@ -398,23 +457,53 @@ export function createResendingMetricExport(
     const describe = (chunk?: string) => hooks.describe({ totalDataPoints, metricNames, chunk })
     const describeDetails = () => hooks.describeDetails?.(metrics)
     let exportedPoints = 0
+    /** 本次导出因关闭管线被取消：数据已交回补发队列，对 SDK 而言这次导出已经结束 */
+    let cancelledForShutdown = false
     const settleMetricExport = (result: ExportResult, unsent: readonly ResourceMetrics[]) => {
-      controller?.settleUnsent(issued, unsent)
+      if (result.code !== ExportResultCode.SUCCESS && unsent.length > 0 && isPermanentMetricRejection(result.error)) {
+        // 后端永久拒绝（如 AOM 的 out of order sample）：同样的数据再发一次也不会被接受，直接丢弃并计数
+        controller?.rejectUnsent(PERMANENT_REJECTION_REASON)
+        logErrorLimited(
+          "metric-rejected",
+          `[agentarts-dsh] ${label} rejected ${unsent.reduce((sum, chunk) => sum + countDataPoints(chunk), 0)} data point(s) permanently; they are dropped instead of being re-sent:`,
+          result.error
+        )
+      } else {
+        controller?.settleUnsent(issued, unsent)
+        if (isExportCancelled(result.error)) {
+          // 关闭管线时取消了仍在重试的导出：不是导出失败，数据留在补发队列里由最终导出补发
+          cancelledForShutdown = true
+          log(
+            `[agentarts-dsh] ${label} export cancelled for shutdown; ${unsent.reduce((sum, chunk) => sum + countDataPoints(chunk), 0)} data point(s) are kept for the final export`
+          )
+        }
+      }
       // 成功时全部数据点都已导出；失败时只计已成功导出的分块
       const exported = result.code === ExportResultCode.SUCCESS ? totalDataPoints : exportedPoints
       hooks.onSettled(result, exported, totalDataPoints)
+    }
+    /** 结束本次导出：被取消的那次对 SDK 报告为成功（数据已由探针接管），避免 SDK 再报一次导出失败 */
+    const resultForSdk = (result: ExportResult): ExportResult =>
+      cancelledForShutdown ? { code: ExportResultCode.SUCCESS } : result
+    /** 本周期数据的导出开始在途；结束时由导出回调清除 */
+    let cancelCurrent: (() => void) | null = null
+    const beginInFlight = () => hooks.onInFlightChange?.(cancelCurrent)
+    const endInFlight = () => {
+      cancelCurrent = null
+      hooks.onInFlightChange?.(null)
     }
     // 按数据点预算切分，避免单条 gRPC 消息超过服务端接收上限
     const chunks = splitResourceMetricsByDataPoints(metrics, maxExportDataPoints)
     /** 发送本次采集的数据：单块直接导出，多块顺序导出；某一块失败时，它及其后未发送的块都交回 producer */
     const sendCurrent = () => {
       if (chunks.length <= 1) {
-        exportWithRetry(
+        cancelCurrent = exportWithRetry(
           rawExport,
           metrics,
           (result) => {
+            endInFlight()
             settleMetricExport(result, result.code === ExportResultCode.SUCCESS ? [] : [metrics])
-            callback(result)
+            callback(resultForSdk(result))
           },
           label,
           describe,
@@ -422,6 +511,7 @@ export function createResendingMetricExport(
           "metrics",
           retryBackoffMs
         )
+        beginInFlight()
         return
       }
       log(`[agentarts-dsh] ${label} splitting export by data points`, {
@@ -434,19 +524,20 @@ export function createResendingMetricExport(
         if (index >= chunks.length) {
           const result = { code: ExportResultCode.SUCCESS }
           settleMetricExport(result, [])
-          callback(result)
+          callback(resultForSdk(result))
           return
         }
         const chunk = chunks[index]
         index += 1
-        exportWithRetry(
+        cancelCurrent = exportWithRetry(
           rawExport,
           chunk,
           (result) => {
+            endInFlight()
             if (result.code !== ExportResultCode.SUCCESS) {
               // 失败的这一块（index - 1）及其后尚未发送的分块都需要补发
               settleMetricExport(result, chunks.slice(index - 1))
-              callback(result)
+              callback(resultForSdk(result))
               return
             }
             exportedPoints += countDataPoints(chunk)
@@ -458,10 +549,17 @@ export function createResendingMetricExport(
           "metrics",
           retryBackoffMs
         )
+        beginInFlight()
       }
       sendNext()
     }
-    const resends = controller?.takeResendChunks() ?? []
+    // 取补发块失败不能影响本次数据的发送：补发队列的问题只记录，不中断导出
+    let resends: ResourceMetrics[] = []
+    try {
+      resends = controller?.takeResendChunks() ?? []
+    } catch (error) {
+      hooks.onResendError?.(error)
+    }
     const sendResends = (index: number) => {
       if (index >= resends.length) {
         sendCurrent()
@@ -480,6 +578,18 @@ export function createResendingMetricExport(
         settled = true
         hooks.onResendSettled(result, countDataPoints(chunk))
         if (result.code === ExportResultCode.SUCCESS) {
+          controller?.noteResendSuccess()
+          sendResends(index + 1)
+          return
+        }
+        if (isPermanentMetricRejection(result.error)) {
+          // 后端永久拒绝这一块（如按原始时间补发时 AOM 的 out of order sample）：丢弃并计数，继续补发其余块
+          controller?.noteResendRejected(1, PERMANENT_REJECTION_REASON)
+          logErrorLimited(
+            "metric-rejected",
+            `[agentarts-dsh] ${label} rejected a re-exported chunk permanently; its ${countDataPoints(chunk)} data point(s) are dropped:`,
+            result.error
+          )
           sendResends(index + 1)
           return
         }
@@ -831,6 +941,8 @@ export interface InitOtelOptions {
   userId?: string
   /** 健康快照文件（health.json）的输出路径；不传则只经日志输出摘要 */
   healthFilePath?: string
+  /** trace 导出器，缺省为 OTLP gRPC 导出器；测试可传入内存导出器以断言导出的 span */
+  traceExporter?: SpanExporter
 }
 
 /**
@@ -852,6 +964,7 @@ function initOtel(config: AgentArtsOtelConfig, options: InitOtelOptions = {}): s
   syncedDroppedWindows = 0
   resetHostShutdown()
   traceInFlightSpans = 0
+  cancelInFlightMetricExport = null
   const apmEnabled = config.agentarts_agentops_otel_agent_apm_enable === true
   const aomEnabled = config.agentarts_agentops_otel_agent_aom_enable === true
   if (!apmEnabled && !aomEnabled) {
@@ -909,11 +1022,13 @@ function initOtel(config: AgentArtsOtelConfig, options: InitOtelOptions = {}): s
       const traceMetadata = new Metadata()
       // metadata 键全部小写（gRPC 要求）；值去掉控制字符，防止 CR/LF 破坏 header 边界
       traceMetadata.set("authentication", sanitizeHeaderValue(config.agentarts_agentops_apm_token))
-      const traceExporter = new OTLPTraceExporter({
-        url: toGrpcUrl(config.agentarts_agentops_apm_exporter_endpoint),
-        metadata: traceMetadata,
-        timeoutMillis: EXPORT_TIMEOUT_MS
-      })
+      const traceExporter =
+        options.traceExporter ??
+        new OTLPTraceExporter({
+          url: toGrpcUrl(config.agentarts_agentops_apm_exporter_endpoint),
+          metadata: traceMetadata,
+          timeoutMillis: EXPORT_TIMEOUT_MS
+        })
       const apmEndpoint = config.agentarts_agentops_apm_exporter_endpoint
       const origTraceExport = traceExporter.export.bind(traceExporter)
       const maxExportBytes = resolveExportMaxBytes()
@@ -975,6 +1090,18 @@ function initOtel(config: AgentArtsOtelConfig, options: InitOtelOptions = {}): s
         EXPORT_RETRY_BACKOFF_MS
       )
       const maxExportBatchSize = resolveExportBatchSize()
+      // 项目维度属性：沙箱环境变量 → 每一个上报 span（root、子 span、非 HTTP span 全覆盖）。
+      // 环境变量在初始化时读取一次；变更后需重启 DSH（或重载插件）才生效。
+      // 解析带异常兜底：失败时退化为不注入项目维度属性，不影响 trace 上报本身。
+      const projectAttributes = resolveProjectSpanAttributesSafely(process.env, (error) => {
+        logError("[agentarts-dsh] project span attributes resolution failed; spans are reported without them:", error)
+      })
+      // 日志只记录已读到的属性键名与缺失的变量名，不记录环境变量的值
+      //（用户/项目/工作空间/渠道标识不落入本地日志文件；属性值可在平台端 span 详情中核对）。
+      log("[agentarts-dsh] project span attributes:", {
+        present: Object.keys(projectAttributes.attributes),
+        missingEnv: projectAttributes.missingEnv
+      })
       const batchProcessor = new BatchSpanProcessor(traceExporter, {
         maxExportBatchSize,
         // 与探针自己的重试总时长对齐：SDK 不能在重试尚未结束时先判定导出超时
@@ -984,9 +1111,15 @@ function initOtel(config: AgentArtsOtelConfig, options: InitOtelOptions = {}): s
         _finishedSpans?: unknown[]
         _maxQueueSize?: number
       }
+      // 处理器链：计数（健康统计的入队数）→ 注入项目维度属性 → 批量导出。
+      // batchSpanProcessor 句柄始终指向最内层的 BatchSpanProcessor，用于读取队列深度。
       tracerProvider = new BasicTracerProvider({
         resource,
-        spanProcessors: [new CountingSpanProcessor(batchProcessor)]
+        spanProcessors: [
+          new CountingSpanProcessor(
+            new StaticAttributesSpanProcessor(batchProcessor, projectAttributes.attributes)
+          )
+        ]
       })
       tracer = tracerProvider.getTracer(SCOPE_NAME, PROBE_VERSION)
       log("[agentarts-dsh] APM (Traces) initialized", {
@@ -1025,10 +1158,14 @@ function initOtel(config: AgentArtsOtelConfig, options: InitOtelOptions = {}): s
       })
       const origMetricExport = metricExporter.export.bind(metricExporter)
       const maxExportDataPoints = resolveExportMaxDataPoints()
+      // 本管线的 producer 引用：导出包装器通过它取补发块。不能读模块级 metricProducer——
+      // shutdownOtel 会在调用 meter.shutdown()（最后一次导出）之前把它置空，那样最终导出
+      // 就取不到待补发的数据块，只能整体丢弃。
+      const pipeline: { producer: GenaiMetricProducer | null } = { producer: null }
       metricExporter.export = createResendingMetricExport(
         origMetricExport,
         maxExportDataPoints,
-        () => metricProducer,
+        () => pipeline.producer,
         {
           describe: ({ chunk }) => ({ chunk, endpoint: redactEndpoint(aomEndpoint), health: healthSummaryLine() }),
           // 仅在 debug 日志开启时收集全量 datapoint 明细：
@@ -1049,7 +1186,9 @@ function initOtel(config: AgentArtsOtelConfig, options: InitOtelOptions = {}): s
           // 一次导出调用（可能含多个分块）的最终结果 → 健康计数
           onSettled: (result, exportedPoints, totalDataPoints) => {
             if (result.code === ExportResultCode.SUCCESS) recordExportSuccess("metrics", totalDataPoints)
-            else recordExportPartial("metrics", exportedPoints, result.error)
+            else if (isExportCancelled(result.error)) {
+              // 关闭管线时取消的在途导出：数据已交回补发队列，不计为导出失败
+            } else recordExportPartial("metrics", exportedPoints, result.error)
             syncMetricGauges()
             scheduleHealthWrite(true)
           },
@@ -1058,6 +1197,12 @@ function initOtel(config: AgentArtsOtelConfig, options: InitOtelOptions = {}): s
             if (result.code === ExportResultCode.SUCCESS) recordExportSuccess("metrics", dataPoints)
             else recordExportFailure("metrics", result.error)
             syncMetricGauges()
+          },
+          onResendError: (error) => {
+            reportObserverError("metric-resend", "taking metric re-export chunks failed (current export continues):", error)
+          },
+          onInFlightChange: (cancel) => {
+            cancelInFlightMetricExport = cancel
           }
         },
         EXPORT_RETRY_BACKOFF_MS
@@ -1103,6 +1248,7 @@ function initOtel(config: AgentArtsOtelConfig, options: InitOtelOptions = {}): s
           instanceId: sampler.instanceId
         }
       })
+      pipeline.producer = producer
       metricProducer = producer
       const exportIntervalMillis = settings.exportIntervalSeconds * 1000
       const metricReader = new PeriodicExportingMetricReader({
@@ -1184,27 +1330,87 @@ function syncTraceGauges() {
 /** 健康快照的落盘节流间隔 */
 const HEALTH_WRITE_MIN_INTERVAL_MS = 5_000
 
+/** 健康快照引用：默认取当前管线；关闭流程传入关闭开始时捕获的引用 */
+interface HealthRefs {
+  metrics: CallMetricsAggregator | null
+  producer: GenaiMetricProducer | null
+}
+
+/** 是否有写入在进行；期间到达的强制写入请求合并为一次，在当前写入结束后执行 */
+let healthWriteInFlight = false
+let healthWritePending: { refs: HealthRefs | undefined; done: Promise<void>; finish: (write: Promise<void>) => void } | undefined
+
+/** 等待一次写入（上限内）：关闭流程用它保证最终快照落盘后再返回 */
+function waitForHealthWrite(write: Promise<void>, timeoutMs: number): Promise<void> {
+  let timer: NodeJS.Timeout | undefined
+  const timeout = new Promise<void>((resolve) => {
+    timer = setTimeout(() => resolve(), timeoutMs)
+  })
+  return Promise.race([write, timeout]).finally(() => {
+    if (timer) clearTimeout(timer)
+  })
+}
+
 /**
- * 把健康快照写入 health.json（异步、失败静默）。
+ * 把健康快照写入 health.json（异步、失败静默、原子替换），返回本次写入完成的 Promise。
  * 每次导出结束后调用；force 为真时不节流（关闭前必须留下最终状态）。
+ * 先写 .tmp 再 rename，读取方不会看到半截 JSON；同一时刻只有一次写入，
+ * 写入期间到达的强制请求合并为一次，在上一次写完后执行，其 Promise 在补写完成时才结束。
+ * refs 省略时取当前管线；关闭流程传入关闭开始时捕获的引用。
  */
-function scheduleHealthWrite(force = false) {
+function scheduleHealthWrite(force = false, refs?: HealthRefs): Promise<void> {
   const target = healthFilePath
-  if (!target) return
-  const now = Date.now()
-  if (!force && now - lastHealthWriteTs < HEALTH_WRITE_MIN_INTERVAL_MS) return
-  lastHealthWriteTs = now
-  try {
-    const text = JSON.stringify(getHealth(), null, 2)
-    fs.promises.writeFile(target, `${text}\n`).catch(() => {})
-  } catch {
-    // 健康文件只是诊断辅助，写失败不影响上报
+  if (!target) return Promise.resolve()
+  if (healthWriteInFlight) {
+    if (!force) return Promise.resolve()
+    if (!healthWritePending) {
+      let finish: () => void = () => {}
+      const done = new Promise<void>((resolve) => {
+        finish = resolve
+      })
+      healthWritePending = { refs, done, finish }
+    } else {
+      healthWritePending.refs = refs
+    }
+    return healthWritePending.done
   }
+  const now = Date.now()
+  if (!force && now - lastHealthWriteTs < HEALTH_WRITE_MIN_INTERVAL_MS) return Promise.resolve()
+  lastHealthWriteTs = now
+  let text: string
+  try {
+    text = `${JSON.stringify(getHealth(refs), null, 2)}\n`
+  } catch {
+    // 健康文件只是诊断辅助，构造失败不影响上报
+    return Promise.resolve()
+  }
+  healthWriteInFlight = true
+  const tmp = `${target}.tmp`
+  const write = (async () => {
+    try {
+      await fs.promises.writeFile(tmp, text)
+      await fs.promises.rename(tmp, target)
+    } catch {
+      // 目标被独占打开等情况下 rename 失败：退回直接覆盖写入，并清理临时文件
+      await fs.promises.writeFile(target, text).catch(() => {})
+      await fs.promises.rm(tmp, { force: true }).catch(() => {})
+    }
+  })()
+  return write
+    .catch(() => {})
+    .finally(() => {
+      healthWriteInFlight = false
+      const pending = healthWritePending
+      healthWritePending = undefined
+      // 补写请求：其 Promise 在补写完成时结束
+      if (pending) pending.finish(scheduleHealthWrite(true, pending.refs))
+    })
+    .then(() => undefined)
 }
 
 /** 进程内健康快照（深拷贝）：通道是否在工作、发了多少、丢了多少、最近一次成功 / 失败 */
-export function getHealth(): ProbeHealth {
-  syncMetricGauges()
+export function getHealth(refs?: HealthRefs): ProbeHealth {
+  syncMetricGauges(refs?.metrics, refs?.producer)
   syncTraceGauges()
   return healthSnapshot()
 }
@@ -1669,8 +1875,13 @@ function processTurn(turnId: string, events: TurnEventRecord[], handle: RootSpan
       }
       const failedResponse = [...events].reverse().find((e) => e["event.name"] === "llm.response" && e["error.type"])
       if (failedResponse) {
-        const errMsg = String(failedResponse["error.message"] || failedResponse["error.type"]).slice(0, 500)
+        const errMsg = String(failedResponse["error.message"] || failedResponse["error.type"]).slice(
+          0,
+          ERROR_MESSAGE_MAX_CHARS
+        )
         rootSpan.setAttribute("gen_ai.call.status", false)
+        // 失败原因同步到根 span：此前只置 call.status=false，属性里没有原因，平台列表上只能看到"失败"
+        applyRootFailureAttributes(rootSpan, failedResponse)
         applySpanStatus(rootSpan, false, errMsg)
         logDebug("[agentarts-dsh] OTel root agent span marked ERROR:", { turnId, errorMessage: errMsg })
       } else {
@@ -2051,7 +2262,6 @@ export function buildCommonSpanAttrs(event: TurnEventRecord) {
   attrs["probe_version"] = PROBE_VERSION
   if (event["gen_ai.resource.id"]) attrs["gen_ai.resource.id"] = event["gen_ai.resource.id"]
   if (event["gen_ai.resource.type"]) attrs["gen_ai.resource.type"] = event["gen_ai.resource.type"]
-  // 智能体项目 ID：指标的公共 Label agentarts_project_id 与之同源
   if (event["gen_ai.project.id"]) attrs["gen_ai.project.id"] = event["gen_ai.project.id"]
   if (event["gen_ai.call.status"]) attrs["gen_ai.call.status"] = event["gen_ai.call.status"]
   if (event["gen_ai.agent.type"]) attrs["gen_ai.agent.type"] = event["gen_ai.agent.type"]
@@ -2238,14 +2448,36 @@ function setAttr(span: Span, key: string, value: AttributeValue | null | undefin
  * OTel 的默认状态是 UNSET，必须在成功路径上显式置为 OK，否则平台侧无法区分
  * "成功"与"未设置"。失败路径统一置 ERROR，并附带截断后的错误信息。
  */
+/** 错误信息写入 span 时的长度上限（status message 与根 span 的 error.message 共用） */
+const ERROR_MESSAGE_MAX_CHARS = 500
+
 export function applySpanStatus(span: Span, ok: boolean, message?: unknown) {
   if (ok) {
     span.setStatus({ code: SpanStatusCode.OK })
     return
   }
   // ERROR 必须带 status_message，否则平台侧显示为空、无法据此排障
-  const text = message === undefined || message === null || message === "" ? "unknown error" : String(message).slice(0, 500)
+  const text =
+    message === undefined || message === null || message === ""
+      ? "unknown error"
+      : String(message).slice(0, ERROR_MESSAGE_MAX_CHARS)
   span.setStatus({ code: SpanStatusCode.ERROR, message: text })
+}
+
+/**
+ * 把导致整轮失败的 LLM 调用原因写到根 span 上。
+ *
+ * 根 span 此前只置 gen_ai.call.status=false 与 ERROR 状态，属性里没有任何原因，
+ * 平台列表与详情页只能看到一个"失败"，必须下钻到子 span 才知道原因。
+ * 这里补上与子 span 同名的 error.type / error.message；error.message 与
+ * status message 截断到相同长度。
+ */
+export function applyRootFailureAttributes(span: Span, failed: TurnEventRecord) {
+  setAttr(span, "error.type", failed["error.type"])
+  const message = failed["error.message"]
+  if (message !== undefined && message !== null && String(message) !== "") {
+    span.setAttribute("error.message", String(message).slice(0, ERROR_MESSAGE_MAX_CHARS))
+  }
 }
 
 /** 工具调用是否成功：无结果事件视为成功，结果显式标记失败或带 error.type 视为失败。 */
@@ -2368,12 +2600,14 @@ async function shutdownOtel(token?: symbol) {
   const producer = metricProducer
   const metrics = callMetrics
   const resend = traceResend
+  const cancelInFlightExport = cancelInFlightMetricExport
   tracerProvider = null
   tracer = null
   meterProvider = null
   legacyInstruments = null
   callMetrics = null
   metricProducer = null
+  cancelInFlightMetricExport = null
   batchSpanProcessor = null
   traceResend = null
   activeSessionsSupplier = null
@@ -2385,6 +2619,9 @@ async function shutdownOtel(token?: symbol) {
   const promises: Promise<void>[] = []
   if (meter) {
     log("[agentarts-dsh] OTel shutting down AOM (Metrics)...")
+    // 关闭时仍在重试中的本周期导出：取消它的重试，数据交回补发队列，由下面的最终导出补发。
+    // 否则 SDK 会先等这次导出的重试结束（最长到导出超时），而那个窗口既不会补发也不会计入丢弃。
+    if (cancelInFlightExport) cancelInFlightExport()
     promises.push(
       shutdownWithTimeout(() => meter.shutdown({ timeoutMillis: budgetMs }), budgetMs, "AOM (Metrics)")
         .then(() => {
@@ -2433,13 +2670,17 @@ async function shutdownOtel(token?: symbol) {
   // 关闭时仍未能重发的指标窗口只能丢弃：明确写出丢弃量，不静默
   const dropped = producer?.discardPending("shutdown before a successful re-export") ?? 0
   if (dropped > 0) {
-    logError(`[agentarts-dsh] ${dropped} metric window(s) failed to export and could not be re-sent before shutdown; their data is lost`)
+    logError(
+      `[agentarts-dsh] ${dropped} metric unit(s) (pending windows or re-export chunks still in flight) failed to export and could not be re-sent before shutdown; their data is lost`
+    )
   }
   // 期间已有新管线接管：健康快照与 health.json 属于新管线，不再用旧管线的计数覆盖
   if (pipelineToken !== null) return
-  syncMetricGauges(metrics, producer)
+  const finalRefs: HealthRefs = { metrics, producer }
+  syncMetricGauges(finalRefs.metrics, finalRefs.producer)
   log(`[agentarts-dsh] OTel shutdown complete in ${Date.now() - startedAt}ms;`, healthSummaryLine())
-  scheduleHealthWrite(true)
+  // 最终快照落盘后再返回（有界等待）：宿主可能在卸载完成后立刻退出进程
+  await waitForHealthWrite(scheduleHealthWrite(true, finalRefs), Math.min(remaining(), 2_000))
 }
 
 /**

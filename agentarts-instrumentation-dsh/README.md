@@ -13,6 +13,7 @@ DSH（DeepSeek Harness）可观测插件：采集 DSH 运行时的 **trace**（�
 │   ├── plugin.ts               # 插件入口：服务类默认导出，订阅 session 事件 + 拦截 llm/stream
 │   ├── coordinator.ts          # 事件协调器：session/turn/step/LLM/tool 生命周期 → AgentArts EventRecord
 │   ├── otel-reporter.ts        # OTel 层：APM trace span 层级构建与上报、导出重试与分批、失败批次缓冲补报、健康计数
+│   ├── project-attributes.ts   # 项目维度 span 属性：沙箱环境变量 → agentarts.* 属性，注入每一个 span
 │   ├── metrics/                # 指标聚合：周期增量累加器、error_type 映射、自定义 MetricProducer、状态指标采样
 │   ├── health.ts               # 探针自监控：通道计数与健康快照（health.json / 日志摘要）
 │   ├── export-resend.ts        # 调用链导出失败的内存缓冲：有界队列、退避补报、关闭时尽力清空
@@ -103,13 +104,17 @@ DSH 运行时 ── session/created|event|disposed、llm/stream ──▶ coord
 
 **启动校验**：插件加载时对 config.json 做字段校验，问题以 `[agentarts-dsh] config warning [字段]: ...` 形式输出到 DSH 主日志与文件日志：未知键给出最近键拼写建议（如 `agent_nam` → `agent_name`）、APM 开启但必填项缺失、已废弃的 `resource_version`（资源版本统一取 DSH 版本，配置里写了会被忽略）、`features` 字段类型错误等。均为告警级，不阻止运行。
 
-**热重载**：运行期修改 config.json 后（300ms 防抖），`features.*`（debug / captureMessageContent / linkSubagentTrace / logRetentionDays）与 `agent_name` 即时生效，无需重启；`otel`、`metrics`、`enabled`、`outputDir`、`user.id` 的变更只提示「需重启 DSH 生效」（OTel 管线、指标设置与 userId 在构造期绑定）。解析失败时保持当前配置并告警。
+**热重载**：运行期修改 config.json 后（300ms 防抖），`features.*`（debug / captureMessageContent / linkSubagentTrace / logRetentionDays）与 `agent_name` 即时生效，无需重启；`otel`、`metrics`、`enabled`、`outputDir`、`user.id` 的变更只提示「需重启 DSH 生效」（OTel 管线、指标设置与 userId 在构造期绑定）。解析失败时保持当前配置并告警。编辑器原子保存（临时文件 rename 覆盖）或先删除再重建 config.json 都能继续跟踪；文件长时间不存在时会提示热重载已失效，需重启 DSH。
 
 **故障隔离**：探针的任何异常都不会影响 DSH 会话——事件处理、span 构建、指标记录各自捕获异常；初始化失败时插件保持惰性并在 DSH 主日志给出原因；同一进程内若出现第二个探针实例，新实例会先让旧实例停止上报，避免双倍数据。关闭 DSH 时宿主只给插件 5 秒时间卸载，探针据此把最终导出的预算限制在 3 秒内，不会拖住退出。
 
-**自监控**：运行期间把健康快照写到 `<outputDir>/health.json`（每次导出后更新），内容包括两条通道各自「入队 / 已导出 / 导出成功与失败次数 / 重试次数 / 丢弃数 / 队列深度 / 最近一次成功与失败时间及原因」，以及探针自身的异常计数和指标基数折叠次数；字段说明见 [docs/接入指导.md](docs/接入指导.md) 的「健康自检」。导出失败不会立即丢失：指标导出失败的数据块保留原始时间范围，在下一次导出前逐块单独补发（分块部分成功时只补发未成功的块），连续失败的导出累积超过 50 个单元才丢弃；调用链重试耗尽的批次进入内存缓冲（默认最多 4096 条 / 32 MiB，缓存 30 分钟），网络恢复后按先进先出补报。两者都只有 `dropped` 增长才表示有数据丢失。
+**自监控**：运行期间把健康快照写到 `<outputDir>/health.json`（每次导出后更新），内容包括两条通道各自「入队 / 已导出 / 导出成功与失败次数 / 重试次数 / 丢弃数 / 队列深度 / 最近一次成功与失败时间及原因」，以及探针自身的异常计数和指标基数折叠次数；字段说明见 [docs/接入指导.md](docs/接入指导.md) 的「健康自检」。导出失败不会立即丢失：指标导出失败的数据块保留原始时间范围，在下一次导出前逐块单独补发（分块部分成功时只补发未成功的块），连续失败的导出累积超过 50 个单元才丢弃；被后端永久拒绝的数据（如 AOM 只接受时间戳递增的样本，补发时返回 `out of order sample`）不重试，直接丢弃并计入 `dropped`；调用链重试耗尽的批次进入内存缓冲（默认最多 4096 条 / 32 MiB，缓存 30 分钟），网络恢复后按先进先出补报。两者都只有 `dropped` 增长才表示有数据丢失。
 
 探针的 DFX（可靠性、可观测性、安全、性能、兼容性、可测试性、可维护性、可运维性）逐项评估与证据见 [docs/probe-dfx-checklist.md](docs/probe-dfx-checklist.md)。
+
+**项目维度属性**：插件初始化时从运行沙箱的环境变量读取 `AGENT_VERSION`、`AGENTARTS_PROJECT_ID`、`AGENTARTS_WORKSPACE_ID`、`AGENTARTS_USER_ID`、`AGENTARTS_CHANNEL_ID`，写入每一个上报 span 的 attributes（`agentarts.agent.version`、`agentarts.project.id`、`agentarts.workspace.id`、`agentarts.user.id`、`agentarts.channel.id`），根 span 与各级子 span 全部携带；未设置的变量不写空属性。配置项 `otel.agentarts_project_id` 另外写入 span 属性 `gen_ai.project.id`（指标 Label `agentarts_project_id` 对应的 span 属性），它与 `agentarts.project.id` 是两个独立属性，取值不一定相同。详见接入指导「项目维度属性」。
+
+**版本兼容**：项目维度属性是 **1.0.2 之后的版本**才具备的能力，**1.0.2 及更早的已发布版本不携带 `agentarts.*` 属性**（即使沙箱已设置环境变量）。平台侧按项目维度过滤、聚合时须容忍这些属性缺失；旧版本插件的 span 可按 `service.name` / `gen_ai.resource.id` 归属资源，或按会话标识 `gen_ai.conversation.id` 过滤。插件日志中的 `project span attributes:` 行只记录已读到的属性键名与缺失的变量名，不记录环境变量的值。
 
 配置由安装脚本从命令行参数生成/合并（保留无关字段，写入前备份）；也可手工维护。
 
@@ -145,6 +150,7 @@ span 属性、指标名与取值、鉴权 metadata、`health.json` 的计数，�
 | 工具调用 | `gen_ai.tool.call.arguments`、`gen_ai.tool.call.result` | 工具参数与返回结果原文 |
 | 设备标识 | `user.id` | 未配置时取主机名 |
 | 会话标识 | `gen_ai.session.id` | 会话 ID |
+| 项目维度标识 | `agentarts.user.id`、`agentarts.project.id`、`agentarts.workspace.id`、`agentarts.channel.id` | 来自沙箱环境变量 `AGENTARTS_*` 的用户/项目/工作空间/渠道标识（未设置则不上报） |
 | 指标 Label | `user_id`、`conversation_id` | 指标（AOM）同样携带用户标识与会话 ID；高基数，设有基数上限 |
 
 此外还会上报 span 结构、耗时、token 用量、模型名等运行指标——这些不含内容文本。

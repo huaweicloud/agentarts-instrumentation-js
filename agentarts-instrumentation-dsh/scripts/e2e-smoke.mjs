@@ -280,6 +280,8 @@ function main() {
     }
     const summary = JSON.parse(child.stdout.split("\n").find((line) => line.startsWith("{")) ?? "{}")
     ok(`子进程完成一轮对话：LLM 分片 ${summary.llmChunks} 个，卸载后残留监听 ${summary.leftoverListeners} 个`)
+    if (summary.probeRegistryCleared === true) ok("卸载后同进程探针登记项已清除")
+    else fail("卸载后同进程探针登记项未被清除")
 
     // 调用链
     const spans = traceRequests.flatMap((request) => decodeSpans(request.bytes))
