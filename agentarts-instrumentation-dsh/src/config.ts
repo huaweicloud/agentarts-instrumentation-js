@@ -592,21 +592,29 @@ function stripBom(text: string) {
 }
 
 /**
+ * V8 对 JSON 语法错误给出的、确定不含配置原文的消息：`at position` 之前的文字全部是 V8 的固定措辞。
+ * 不在此列的消息（带原文片段的 `Unexpected token 'x', ..."原文片段"... is not valid JSON`，
+ * 以及将来 V8 新增的措辞）在 describeConfigError 里只保留位置。
+ */
+const CONTENT_FREE_JSON_ERROR =
+  /^(?:Unexpected end of JSON input|(?:Expected (?:',' or '}' after property value|double-quoted property name|property name or '}'|':' after property name)|Unexpected non-whitespace character after JSON) in JSON at position \d+(?: \(line \d+ column \d+\))?)$/
+
+/**
  * 配置解析错误的安全描述：只保留错误类别与位置，不回显配置原文。
  *
- * V8 的解析错误会带出错位置附近的原文（`Unexpected token 'x', ..."原文片段"... is not valid JSON`），
- * 配置里有未加引号的凭据时，原文片段会随错误信息进入 DSH 主日志（该通道不经凭据脱敏）。
+ * V8 的部分 JSON 解析错误会在消息里带出错位置附近的原文片段（`Unexpected token 'x', ..."原文片段"... is not valid JSON`），
+ * 配置里有未加引号的凭据时，片段会随错误信息进入 DSH 主日志（该通道不经凭据脱敏）。
+ * 片段的宽度随 V8 版本变化，也无法靠匹配引号把它剥掉（JSON 片段本身几乎必然含引号），
+ * 因此对 SyntaxError 不信任消息正文：只有上表中确定不含原文的固定措辞原样保留，其余一律只取位置。
+ * 其他错误（如文件读取失败）的消息不含配置内容，原样输出。
  */
 export function describeConfigError(error: unknown): string {
   const name = error instanceof Error ? error.name : typeof error
   const raw = error instanceof Error ? error.message : String(error)
-  const summary = raw
-    // 新版 V8：去掉 `..."原文片段"...` 与出错的那个字符
-    .replace(/,\s*"[^"]*"(?=\s+is not valid JSON)/, "")
-    .replace(/^Unexpected token '.'/, "Unexpected token")
-    // 旧版 V8：`Unexpected token x in JSON at position N`
-    .replace(/^Unexpected token \S+ in JSON/, "Unexpected token in JSON")
-  return `${name}: ${summary}`
+  if (name !== "SyntaxError") return `${name}: ${raw}`
+  if (CONTENT_FREE_JSON_ERROR.test(raw)) return `${name}: ${raw}`
+  const position = raw.match(/at position \d+(?: \(line \d+ column \d+\))?/)?.[0]
+  return position ? `${name}: invalid JSON (${position})` : `${name}: invalid JSON`
 }
 
 /**

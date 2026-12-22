@@ -4,7 +4,7 @@ import assert from "node:assert/strict"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { describeConfigError, watchConfig } from "../config.js"
+import { describeConfigError, loadConfig, watchConfig } from "../config.js"
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -18,22 +18,70 @@ async function waitFor(condition: () => boolean, timeoutMs = 5_000) {
 }
 
 test("describeConfigError：解析错误只保留类别与位置，不回显配置原文", () => {
-  let parseError: unknown
+  const secret = "CODE-abcdefghij"
+  // 真实 V8 的消息形状：出错的 token 之外，还会带出错位置附近的原文片段。片段的宽度随 V8 版本变化，
+  // 所以手工构造一条确定包含完整凭据的消息——不能靠运行时 V8 恰好只显示凭据的前几个字符来通过断言
+  const withSnippet = `Unexpected token 'C', ..."ss_code": ${secret}"... is not valid JSON`
+  assert.ok(withSnippet.includes(secret), "前置：错误消息本身包含配置原文")
+  const described = describeConfigError(new SyntaxError(withSnippet))
+  assert.ok(!described.includes(secret), `不应包含配置原文：${described}`)
+  assert.equal(described, "SyntaxError: invalid JSON")
+
+  // 同一输入交给运行时的 V8：无论它的片段窗口多宽，结果都是确定的，不含凭据的任何部分
+  let runtimeError: unknown
   try {
-    // 凭据值未加引号：V8 的错误信息会带出错位置附近的原文
-    JSON.parse('{"aom_access_code": CODE-abcdefghij}')
+    JSON.parse(`{"aom_access_code": ${secret}}`)
+    assert.fail("凭据未加引号的 JSON 应解析失败")
   } catch (error) {
-    parseError = error
+    runtimeError = error
   }
-  const described = describeConfigError(parseError)
-  assert.ok(!described.includes("CODE-abcdef"), `不应包含配置原文：${described}`)
-  assert.match(described, /^SyntaxError: Unexpected token/)
+  assert.ok(runtimeError instanceof SyntaxError)
+  const runtimeDescribed = describeConfigError(runtimeError)
+  assert.ok(!runtimeDescribed.includes(secret.slice(0, 4)), `不应包含配置原文的任何片段：${runtimeDescribed}`)
+  assert.match(runtimeDescribed, /^SyntaxError: invalid JSON( \(at position \d+\))?$/)
+
+  // 确定不含原文的固定措辞原样保留（含位置），便于定位
   assert.equal(describeConfigError(new SyntaxError("Unexpected end of JSON input")), "SyntaxError: Unexpected end of JSON input")
   assert.equal(
-    describeConfigError(new SyntaxError("Unexpected token C in JSON at position 5")),
-    "SyntaxError: Unexpected token in JSON at position 5"
+    describeConfigError(new SyntaxError("Expected ',' or '}' after property value in JSON at position 44 (line 1 column 45)")),
+    "SyntaxError: Expected ',' or '}' after property value in JSON at position 44 (line 1 column 45)"
+  )
+  // 措辞不在已知范围内的消息只保留位置（如旧版 V8 的 `Unexpected token C in JSON at position 5`）
+  assert.equal(describeConfigError(new SyntaxError("Unexpected token C in JSON at position 5")), "SyntaxError: invalid JSON (at position 5)")
+
+  // 非 JSON 解析错误（如文件读取失败）的消息不含配置内容，原样输出
+  assert.equal(
+    describeConfigError(new Error("ENOENT: no such file or directory, open 'config.json'")),
+    "Error: ENOENT: no such file or directory, open 'config.json'"
   )
   assert.equal(describeConfigError("boom"), "string: boom")
+  assert.equal(describeConfigError(undefined), "undefined: undefined")
+})
+
+test("loadConfig：配置解析失败的告警不回显配置原文", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-config-error-"))
+  const file = path.join(dir, "config.json")
+  try {
+    // 凭据未加引号：V8 的错误消息会带出它开头的若干字符
+    const secret = "sk-live-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    fs.writeFileSync(file, `{"otel":{"agentarts_agentops_apm_token": ${secret}}}`)
+    const warnings: string[] = []
+    const originalWarn = console.warn
+    console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(" "))
+    try {
+      loadConfig(file)
+    } finally {
+      console.warn = originalWarn
+    }
+    const failure = warnings.find((text) => text.includes("Failed to load config"))
+    assert.ok(failure, `应有一条加载失败的告警：${JSON.stringify(warnings)}`)
+    for (const text of warnings) {
+      assert.ok(!text.includes(secret.slice(0, 4)), `告警不应包含配置原文：${text}`)
+    }
+    assert.match(failure, /Failed to load config, using defaults: SyntaxError: invalid JSON/)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test("watchConfig：原子保存（临时文件 rename 覆盖）两次之后仍能跟踪到每次修改", async () => {

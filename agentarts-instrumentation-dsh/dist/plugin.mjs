@@ -42115,11 +42115,14 @@ function resolveMetricsSettings(config) {
 function stripBom(text) {
   return text.charCodeAt(0) === 65279 ? text.slice(1) : text;
 }
+var CONTENT_FREE_JSON_ERROR = /^(?:Unexpected end of JSON input|(?:Expected (?:',' or '}' after property value|double-quoted property name|property name or '}'|':' after property name)|Unexpected non-whitespace character after JSON) in JSON at position \d+(?: \(line \d+ column \d+\))?)$/;
 function describeConfigError(error) {
   const name = error instanceof Error ? error.name : typeof error;
   const raw = error instanceof Error ? error.message : String(error);
-  const summary = raw.replace(/,\s*"[^"]*"(?=\s+is not valid JSON)/, "").replace(/^Unexpected token '.'/, "Unexpected token").replace(/^Unexpected token \S+ in JSON/, "Unexpected token in JSON");
-  return `${name}: ${summary}`;
+  if (name !== "SyntaxError") return `${name}: ${raw}`;
+  if (CONTENT_FREE_JSON_ERROR.test(raw)) return `${name}: ${raw}`;
+  const position = raw.match(/at position \d+(?: \(line \d+ column \d+\))?/)?.[0];
+  return position ? `${name}: invalid JSON (${position})` : `${name}: invalid JSON`;
 }
 function loadConfig(configPath = CONFIG_PATH) {
   try {
