@@ -4,7 +4,16 @@
 // 运行参数从 ~/.dsh/plugins/agentarts-instrumentation-dsh/config.json 读取。
 import * as os from "node:os"
 import * as path from "node:path"
-import { CONFIG_PATH, detectDshVersion, loadConfig, resolveOutputDir, resolveReportingState, validateConfig, watchConfig } from "./config.js"
+import {
+  CONFIG_PATH,
+  describeConfigError,
+  detectDshVersion,
+  loadConfig,
+  resolveOutputDir,
+  resolveReportingState,
+  validateConfig,
+  watchConfig
+} from "./config.js"
 import { initLogger, log, logError, redactEndpoint, setDebugEnabled, setLogRetentionDays, setRedactedValues } from "./logger.js"
 import { noteObserverError } from "./health.js"
 import { DshTraceCoordinator } from "./coordinator.js"
@@ -242,7 +251,14 @@ export default class DshMetricsPlugin {
         }
       },
       (error) => {
-        const message = `[agentarts-dsh] config.json changed but failed to parse; keeping current config: ${String(error)}`
+        // 只输出错误类别与位置：解析错误信息可能回显配置原文（含凭据片段）
+        const message = `[agentarts-dsh] config.json changed but failed to parse; keeping current config: ${describeConfigError(error)}`
+        dsh.logger.warn(message)
+        logError(message)
+      },
+      (error) => {
+        // 监听器出错后不再跟踪配置变更：明确提示热重载已失效，而不是静默
+        const message = `[agentarts-dsh] config file watcher stopped after an error; config changes will not be hot-applied until DSH restarts: ${String(error)}`
         dsh.logger.warn(message)
         logError(message)
       }
@@ -272,11 +288,20 @@ export default class DshMetricsPlugin {
     )
     /** 卸载：解除监听、收尾进行中的 span、flush 并关闭上报管线；可安全重复调用 */
     let unloaded = false
+    /** 本实例在同进程登记表中的句柄：卸载时按句柄身份清除登记（不能用函数相等比较） */
+    let handle: ProbeStopHandle
     const unload = async () => {
       if (unloaded) return
       unloaded = true
-      for (const dispose of disposers.reverse()) dispose()
-      if (stopRegistry[PROBE_STOP_KEY]?.stop === unload) delete stopRegistry[PROBE_STOP_KEY]
+      for (const dispose of disposers.reverse()) {
+        // 单个清理失败不能跳过其余订阅的取消与后面的最终导出
+        try {
+          dispose()
+        } catch (error) {
+          dsh.logger.warn(`[agentarts-dsh] failed to release a listener during unload: ${String(error)}`)
+        }
+      }
+      if (stopRegistry[PROBE_STOP_KEY] === handle) delete stopRegistry[PROBE_STOP_KEY]
       try {
         this.coordinator?.closeAll()
       } catch (error) {
@@ -288,7 +313,8 @@ export default class DshMetricsPlugin {
     this.unload = () => {
       void unload()
     }
-    stopRegistry[PROBE_STOP_KEY] = { version: PROBE_VERSION, stop: this.unload }
+    handle = { version: PROBE_VERSION, stop: this.unload }
+    stopRegistry[PROBE_STOP_KEY] = handle
     dsh.effect(
       () => unload,
       "agentarts-dsh: detach listeners and shutdown OTLP"

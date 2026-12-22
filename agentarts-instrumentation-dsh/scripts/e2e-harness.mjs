@@ -128,11 +128,14 @@ await sleep(50)
 await disposer()
 
 const leftover = [...listeners.values()].reduce((sum, list) => sum + list.length, 0)
+// 卸载后同进程登记项必须清除：否则同进程再次启用插件时会误报「已有另一实例在上报」
+const probeRegistryCleared = globalThis.__agentartsDshProbeStop__ === undefined
 console.log(
   JSON.stringify({
     ok: true,
     llmChunks: chunks,
     leftoverListeners: leftover,
+    probeRegistryCleared,
     warnings: warnings.length
   })
 )

@@ -104,11 +104,11 @@ DSH 运行时 ── session/created|event|disposed、llm/stream ──▶ coord
 
 **启动校验**：插件加载时对 config.json 做字段校验，问题以 `[agentarts-dsh] config warning [字段]: ...` 形式输出到 DSH 主日志与文件日志：未知键给出最近键拼写建议（如 `agent_nam` → `agent_name`）、APM 开启但必填项缺失、已废弃的 `resource_version`（资源版本统一取 DSH 版本，配置里写了会被忽略）、`features` 字段类型错误等。均为告警级，不阻止运行。
 
-**热重载**：运行期修改 config.json 后（300ms 防抖），`features.*`（debug / captureMessageContent / linkSubagentTrace / logRetentionDays）与 `agent_name` 即时生效，无需重启；`otel`、`metrics`、`enabled`、`outputDir`、`user.id` 的变更只提示「需重启 DSH 生效」（OTel 管线、指标设置与 userId 在构造期绑定）。解析失败时保持当前配置并告警。
+**热重载**：运行期修改 config.json 后（300ms 防抖），`features.*`（debug / captureMessageContent / linkSubagentTrace / logRetentionDays）与 `agent_name` 即时生效，无需重启；`otel`、`metrics`、`enabled`、`outputDir`、`user.id` 的变更只提示「需重启 DSH 生效」（OTel 管线、指标设置与 userId 在构造期绑定）。解析失败时保持当前配置并告警。编辑器原子保存（临时文件 rename 覆盖）或先删除再重建 config.json 都能继续跟踪；文件长时间不存在时会提示热重载已失效，需重启 DSH。
 
 **故障隔离**：探针的任何异常都不会影响 DSH 会话——事件处理、span 构建、指标记录各自捕获异常；初始化失败时插件保持惰性并在 DSH 主日志给出原因；同一进程内若出现第二个探针实例，新实例会先让旧实例停止上报，避免双倍数据。关闭 DSH 时宿主只给插件 5 秒时间卸载，探针据此把最终导出的预算限制在 3 秒内，不会拖住退出。
 
-**自监控**：运行期间把健康快照写到 `<outputDir>/health.json`（每次导出后更新），内容包括两条通道各自「入队 / 已导出 / 导出成功与失败次数 / 重试次数 / 丢弃数 / 队列深度 / 最近一次成功与失败时间及原因」，以及探针自身的异常计数和指标基数折叠次数；字段说明见 [docs/接入指导.md](docs/接入指导.md) 的「健康自检」。导出失败不会立即丢失：指标导出失败的数据块保留原始时间范围，在下一次导出前逐块单独补发（分块部分成功时只补发未成功的块），连续失败的导出累积超过 50 个单元才丢弃；调用链重试耗尽的批次进入内存缓冲（默认最多 4096 条 / 32 MiB，缓存 30 分钟），网络恢复后按先进先出补报。两者都只有 `dropped` 增长才表示有数据丢失。
+**自监控**：运行期间把健康快照写到 `<outputDir>/health.json`（每次导出后更新），内容包括两条通道各自「入队 / 已导出 / 导出成功与失败次数 / 重试次数 / 丢弃数 / 队列深度 / 最近一次成功与失败时间及原因」，以及探针自身的异常计数和指标基数折叠次数；字段说明见 [docs/接入指导.md](docs/接入指导.md) 的「健康自检」。导出失败不会立即丢失：指标导出失败的数据块保留原始时间范围，在下一次导出前逐块单独补发（分块部分成功时只补发未成功的块），连续失败的导出累积超过 50 个单元才丢弃；被后端永久拒绝的数据（如 AOM 只接受时间戳递增的样本，补发时返回 `out of order sample`）不重试，直接丢弃并计入 `dropped`；调用链重试耗尽的批次进入内存缓冲（默认最多 4096 条 / 32 MiB，缓存 30 分钟），网络恢复后按先进先出补报。两者都只有 `dropped` 增长才表示有数据丢失。
 
 探针的 DFX（可靠性、可观测性、安全、性能、兼容性、可测试性、可维护性、可运维性）逐项评估与证据见 [docs/probe-dfx-checklist.md](docs/probe-dfx-checklist.md)。
 

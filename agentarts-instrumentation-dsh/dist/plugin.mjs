@@ -42115,6 +42115,12 @@ function resolveMetricsSettings(config) {
 function stripBom(text) {
   return text.charCodeAt(0) === 65279 ? text.slice(1) : text;
 }
+function describeConfigError(error) {
+  const name = error instanceof Error ? error.name : typeof error;
+  const raw = error instanceof Error ? error.message : String(error);
+  const summary = raw.replace(/,\s*"[^"]*"(?=\s+is not valid JSON)/, "").replace(/^Unexpected token '.'/, "Unexpected token").replace(/^Unexpected token \S+ in JSON/, "Unexpected token in JSON");
+  return `${name}: ${summary}`;
+}
 function loadConfig(configPath = CONFIG_PATH) {
   try {
     if (fs.existsSync(configPath)) {
@@ -42123,7 +42129,7 @@ function loadConfig(configPath = CONFIG_PATH) {
       return applyEnvLayer(mergeConfig(userConfig));
     }
   } catch (error) {
-    console.warn("[agentarts-dsh] Failed to load config, using defaults:", error);
+    console.warn("[agentarts-dsh] Failed to load config, using defaults:", describeConfigError(error));
   }
   return applyEnvLayer(DEFAULT_CONFIG);
 }
@@ -42341,33 +42347,127 @@ function validateConfig(config) {
   }
   return issues;
 }
-function watchConfig(configPath, onChange, onError) {
+var REARM_RETRY_DELAYS_MS = [1e3, 2e3, 5e3];
+function isMissingFileError(error) {
+  return error?.code === "ENOENT";
+}
+function watchConfig(configPath, onChange, onError, onWatcherError, rearmRetryDelaysMs = REARM_RETRY_DELAYS_MS) {
   let last = JSON.stringify(readConfigStrict(configPath).config ?? loadConfig(configPath));
   let timer = null;
-  let watcher;
-  try {
-    watcher = fs.watch(configPath, () => {
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(() => {
+  let watcher = null;
+  let stopped = false;
+  let rearmWanted = false;
+  let lastRearmAt = 0;
+  const REARM_MIN_INTERVAL_MS = 1e3;
+  let rearmRetriesLeft = rearmRetryDelaysMs.length;
+  let rearmTimer = null;
+  let missedWhileMissing = false;
+  let failureReported = false;
+  const arm = () => {
+    try {
+      const created = fs.watch(configPath, (eventType) => {
+        if (stopped) return;
+        if (eventType === "rename") rearmWanted = true;
+        schedule();
+      });
+      created.on("error", (error) => {
+        if (watcher === created) watcher = null;
+        try {
+          created.close();
+        } catch {
+        }
+        if (!stopped) onWatcherError?.(error);
+      });
+      watcher = created;
+      return null;
+    } catch (error) {
+      watcher = null;
+      return error;
+    }
+  };
+  const clearRearmTimer = () => {
+    if (rearmTimer) clearTimeout(rearmTimer);
+    rearmTimer = null;
+  };
+  const rearm = () => {
+    lastRearmAt = Date.now();
+    rearmWanted = false;
+    const previous = watcher;
+    watcher = null;
+    try {
+      previous?.close();
+    } catch {
+    }
+    const error = arm();
+    if (error === null) {
+      rearmRetriesLeft = rearmRetryDelaysMs.length;
+      if (missedWhileMissing) {
+        missedWhileMissing = false;
+        schedule();
+      }
+      return;
+    }
+    missedWhileMissing = true;
+    if (rearmTimer) return;
+    if (rearmRetriesLeft > 0) {
+      const delay = rearmRetryDelaysMs[rearmRetryDelaysMs.length - rearmRetriesLeft];
+      rearmRetriesLeft -= 1;
+      rearmTimer = setTimeout(() => {
+        rearmTimer = null;
+        if (!stopped) rearm();
+      }, delay);
+      rearmTimer.unref?.();
+      return;
+    }
+    if (!failureReported) {
+      failureReported = true;
+      onWatcherError?.(error);
+    }
+  };
+  const schedule = () => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(
+      () => {
         timer = null;
+        if (stopped) return;
         const { config, error } = readConfigStrict(configPath);
         if (error) {
-          onError?.(error);
-          return;
+          if (!isMissingFileError(error)) onError?.(error);
+        } else {
+          const serialized = JSON.stringify(config);
+          if (serialized !== last) {
+            last = serialized;
+            onChange(config);
+          }
         }
-        const serialized = JSON.stringify(config);
-        if (serialized === last) return;
-        last = serialized;
-        onChange(config);
-      }, 300);
-    });
-  } catch {
+        if (rearmWanted || !watcher) {
+          const wait = Math.max(0, REARM_MIN_INTERVAL_MS - (Date.now() - lastRearmAt));
+          if (wait === 0) rearm();
+          else {
+            const late = setTimeout(() => {
+              if (!stopped && (rearmWanted || !watcher)) rearm();
+            }, wait + 50);
+            late.unref?.();
+          }
+        }
+      },
+      300
+    );
+  };
+  if (arm() !== null) {
     return () => {
     };
   }
   return () => {
+    stopped = true;
     if (timer) clearTimeout(timer);
-    watcher.close();
+    clearRearmTimer();
+    const current = watcher;
+    watcher = null;
+    try {
+      current?.close();
+    } catch {
+    }
   };
 }
 function resolveOutputDir(config) {
@@ -42471,7 +42571,7 @@ function redactText(text) {
   return output;
 }
 function redactEndpoint(endpoint) {
-  return String(endpoint ?? "").replace(/^(https?:\/\/)[^/@\s]*@/i, `$1${REDACTED_PLACEHOLDER}@`);
+  return String(endpoint ?? "").replace(/^([a-z][a-z0-9+.-]*:\/\/)?[^/@\s]*@/i, `$1${REDACTED_PLACEHOLDER}@`);
 }
 function formatArg(a) {
   if (a instanceof Error) return redactText(a.stack || a.message);
@@ -43612,8 +43712,8 @@ var DshTraceCoordinator = class {
       // 资源类型可配置（otel.resource_type），未配置时用默认值；
       // 资源版本统一取运行中的 DSH 版本
       "gen_ai.resource.type": otel?.resource_type || DEFAULT_RESOURCE_TYPE,
-      // 智能体项目 ID：指标公共 Label agentarts_project_id 的 span 侧来源
-      "gen_ai.project.id": otel?.agentarts_project_id ?? "",
+      // 智能体项目 ID 不作为 span 属性上报（与 domain.id 一同移除）；
+      // 指标公共 Label agentarts_project_id 由上报层直接取自配置 otel.agentarts_project_id
       "resource_version": detectDshVersion(),
       "gen_ai.call.status": true,
       "event.name": eventName
@@ -44256,6 +44356,11 @@ function buildProbeExportMetrics(common, userId, source, deltas, startTime, endT
   return groupGaugeMetrics(points, startTime, endTime);
 }
 var MAX_PENDING_WINDOWS = 50;
+var PERMANENT_REJECTION_REASON = "rejected by the backend (400); re-sending the same data cannot succeed";
+function isPermanentMetricRejection(error) {
+  const text = error instanceof Error ? `${error.name} ${error.message}` : String(error);
+  return /\bstatus:\s*400\b/.test(text) || /\bINVALID_ARGUMENT\b/.test(text);
+}
 var GenaiMetricProducer = class {
   constructor(options) {
     this.options = options;
@@ -44274,6 +44379,11 @@ var GenaiMetricProducer = class {
   discardReason = null;
   /** 上一次采集时的探针导出累计值：用于计算本周期的增量 */
   lastProbeCounters = null;
+  /**
+   * 已交给导出器、尚未得到结果（成功 / 放回）的补发块数。
+   * 关闭时这些块若仍未发出即为丢失，discardPending 把它们一并计入丢弃数。
+   */
+  inFlightResendChunks = 0;
   /** 最近一次交给导出器的窗口；导出包装层在调用 export 时取走引用，结束时连同未发送成功的数据块回传 */
   peekIssued() {
     return this.issued;
@@ -44281,6 +44391,10 @@ var GenaiMetricProducer = class {
   /** 当前等待补发的单元数（每个单元对应一次失败的导出） */
   get pendingWindowCount() {
     return this.pending.length;
+  }
+  /** 已交给导出器、尚未得到结果的补发块数 */
+  get inFlightResendChunkCount() {
+    return this.inFlightResendChunks;
   }
   /** 已取出等待补发的单元数 */
   get resentWindowCount() {
@@ -44294,14 +44408,18 @@ var GenaiMetricProducer = class {
   get lastDiscardReason() {
     return this.discardReason;
   }
-  /** 丢弃全部待补发数据（进程退出、无法再补发时调用），返回丢弃的单元数 */
+  /**
+   * 丢弃全部待补发数据（进程退出、无法再补发时调用），返回丢弃的单元数。
+   * 已交给导出器但尚未得到结果的补发块同样无法确认送达，一并计入。
+   */
   discardPending(reason) {
-    const dropped = this.pending.length;
+    const dropped = this.pending.length + this.inFlightResendChunks;
     if (dropped > 0) {
       this.droppedWindows += dropped;
       this.discardReason = reason;
     }
     this.pending = [];
+    this.inFlightResendChunks = 0;
     return dropped;
   }
   /**
@@ -44316,30 +44434,64 @@ var GenaiMetricProducer = class {
   }
   /**
    * 采集阶段构造失败时保留已取走的窗口：补发时再由快照构造数据点。
-   * 只有调用类指标会被补发；状态类与自监控指标是采集时刻的当前值，不补发。
+   * 由快照只能重建调用类指标（状态类与自监控指标是采集时构造的，不在快照里）；
+   * 经 settleUnsent 保留的已构造数据块则原样补发。
    */
   settle(snapshot, ok) {
     if (ok || snapshot === null) return;
     this.enqueue({ snapshot, chunks: null });
   }
+  /**
+   * 本次导出没有发送成功的数据被后端永久拒绝：计入丢弃，不进入补发队列。
+   * 一次导出记为一个单元，与 settleUnsent 的计数口径一致。
+   */
+  rejectUnsent(reason = PERMANENT_REJECTION_REASON) {
+    this.droppedWindows += 1;
+    this.discardReason = reason;
+  }
   /** 补发中途失败时，把剩余的数据块放回队列（保持原有顺序） */
   requeueUnsent(chunks) {
+    this.inFlightResendChunks = Math.max(0, this.inFlightResendChunks - chunks.length);
     if (chunks.length === 0) return;
     this.enqueue({ snapshot: null, chunks: [...chunks] });
   }
+  /** 补发块发送成功：不再属于本管线，关闭时不再计入可能丢失的数据 */
+  noteResendSuccess(count = 1) {
+    this.inFlightResendChunks = Math.max(0, this.inFlightResendChunks - count);
+  }
+  /** 补发块被后端永久拒绝：不再属于在途，计入丢弃，不放回队列 */
+  noteResendRejected(count = 1, reason = PERMANENT_REJECTION_REASON) {
+    this.inFlightResendChunks = Math.max(0, this.inFlightResendChunks - count);
+    this.droppedWindows += count;
+    this.discardReason = reason;
+  }
   /**
    * 取走全部待补发的数据块（按失败先后排列），由导出器在下一次导出之前逐块补发。
-   * 每个数据块都保留原始的时间范围；取走后队列清空，补发失败的部分由 requeueUnsent 放回。
+   * 取走后队列清空，补发失败的部分由 requeueUnsent 放回。
+   * 某个单元无法重建时只丢弃该单元并计数，不影响其余单元——否则一个坏单元会让之后
+   * 每个周期的数据都发不出去。
    */
   takeResendChunks() {
     if (this.pending.length === 0) return [];
-    const chunks = [];
-    for (const unit of this.pending) {
-      if (unit.chunks !== null) chunks.push(...unit.chunks);
-      else if (unit.snapshot) chunks.push(this.buildSnapshotPayload(unit.snapshot));
-    }
-    this.resentWindows += this.pending.length;
+    const units = this.pending;
     this.pending = [];
+    const chunks = [];
+    let failed = 0;
+    for (const unit of units) {
+      try {
+        if (unit.chunks !== null) chunks.push(...unit.chunks);
+        else if (unit.snapshot) chunks.push(this.buildSnapshotPayload(unit.snapshot));
+      } catch (error) {
+        failed += 1;
+        this.options.onStateError?.(error);
+      }
+    }
+    if (failed > 0) {
+      this.droppedWindows += failed;
+      this.discardReason = "a retained window could not be rebuilt for re-export";
+    }
+    this.resentWindows += units.length - failed;
+    this.inFlightResendChunks += chunks.length;
     return chunks;
   }
   enqueue(unit) {
@@ -44350,7 +44502,7 @@ var GenaiMetricProducer = class {
       this.discardReason = `more than ${MAX_PENDING_WINDOWS} failed exports pending`;
     }
   }
-  /** 由保留的窗口快照构造补发数据（调用类指标，保留原始时间范围） */
+  /** 由保留的窗口快照构造补发数据（只含调用类指标） */
   buildSnapshotPayload(snapshot) {
     return {
       resource: EMPTY_RESOURCE,
@@ -44766,6 +44918,7 @@ var callMetrics = null;
 var activeSessionsSupplier = null;
 var batchSpanProcessor = null;
 var metricProducer = null;
+var cancelInFlightMetricExport = null;
 var traceResend = null;
 var traceInFlightSpans = 0;
 var healthFilePath = null;
@@ -44810,18 +44963,36 @@ function resolveExportBatchSize(raw = process.env.OTEL_BSP_MAX_EXPORT_BATCH_SIZE
   }
   return Math.floor(parsed);
 }
+var ExportCancelledError = class extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "ExportCancelledError";
+  }
+};
+function isExportCancelled(error) {
+  return error instanceof ExportCancelledError;
+}
 function exportWithRetry(rawExport, payload, callback, label, describe, onSuccess, channel, backoffMs = EXPORT_RETRY_BACKOFF_MS) {
   const maxAttempts = hostShutdown ? Math.min(HOST_SHUTDOWN_MAX_ATTEMPTS, EXPORT_MAX_ATTEMPTS) : EXPORT_MAX_ATTEMPTS;
   const delays = hostShutdown && backoffMs === EXPORT_RETRY_BACKOFF_MS ? HOST_SHUTDOWN_RETRY_BACKOFF_MS : backoffMs;
   let attempt = 0;
+  let settled = false;
+  let cancelled = false;
+  let retryTimer = null;
+  const finish = (result) => {
+    if (settled) return;
+    settled = true;
+    callback(result);
+  };
   const run = () => {
     attempt += 1;
     if (attempt === 1) log(`[agentarts-dsh] ${label} exporting`, describe());
     const handleResult = (result) => {
+      if (cancelled) return;
       if (result.code === import_core6.ExportResultCode.SUCCESS) {
         log(`[agentarts-dsh] ${label} export SUCCESS`, { ...describe(), attempt });
         onSuccess?.();
-        callback(result);
+        finish(result);
         return;
       }
       const detail = {
@@ -44835,12 +45006,15 @@ function exportWithRetry(rawExport, payload, callback, label, describe, onSucces
         const delay = delays[Math.min(attempt - 1, delays.length - 1)];
         log(`[agentarts-dsh] ${label} export failed, retrying in ${delay}ms`, detail);
         if (channel) recordExportRetry(channel, result.error);
-        const timer = setTimeout(run, delay);
-        timer.unref?.();
+        retryTimer = setTimeout(() => {
+          retryTimer = null;
+          if (!cancelled) run();
+        }, delay);
+        retryTimer.unref?.();
         return;
       }
       logError(`[agentarts-dsh] ${label} export FAILED`, detail);
-      callback(result);
+      finish(result);
     };
     try {
       rawExport(payload, handleResult);
@@ -44852,6 +45026,15 @@ function exportWithRetry(rawExport, payload, callback, label, describe, onSucces
     }
   };
   run();
+  return () => {
+    if (settled || cancelled) return;
+    cancelled = true;
+    if (retryTimer) clearTimeout(retryTimer);
+    finish({
+      code: import_core6.ExportResultCode.FAILED,
+      error: new ExportCancelledError("export cancelled because the reporting pipeline is shutting down")
+    });
+  };
 }
 var CountingSpanProcessor = class {
   constructor(inner) {
@@ -44918,20 +45101,44 @@ function createResendingMetricExport(rawExport, maxExportDataPoints, producer, h
     const describe = (chunk) => hooks.describe({ totalDataPoints, metricNames, chunk });
     const describeDetails = () => hooks.describeDetails?.(metrics2);
     let exportedPoints = 0;
+    let cancelledForShutdown = false;
     const settleMetricExport = (result, unsent) => {
-      controller?.settleUnsent(issued, unsent);
+      if (result.code !== import_core6.ExportResultCode.SUCCESS && unsent.length > 0 && isPermanentMetricRejection(result.error)) {
+        controller?.rejectUnsent(PERMANENT_REJECTION_REASON);
+        logErrorLimited(
+          "metric-rejected",
+          `[agentarts-dsh] ${label} rejected ${unsent.reduce((sum, chunk) => sum + countDataPoints(chunk), 0)} data point(s) permanently; they are dropped instead of being re-sent:`,
+          result.error
+        );
+      } else {
+        controller?.settleUnsent(issued, unsent);
+        if (isExportCancelled(result.error)) {
+          cancelledForShutdown = true;
+          log(
+            `[agentarts-dsh] ${label} export cancelled for shutdown; ${unsent.reduce((sum, chunk) => sum + countDataPoints(chunk), 0)} data point(s) are kept for the final export`
+          );
+        }
+      }
       const exported = result.code === import_core6.ExportResultCode.SUCCESS ? totalDataPoints : exportedPoints;
       hooks.onSettled(result, exported, totalDataPoints);
+    };
+    const resultForSdk = (result) => cancelledForShutdown ? { code: import_core6.ExportResultCode.SUCCESS } : result;
+    let cancelCurrent = null;
+    const beginInFlight = () => hooks.onInFlightChange?.(cancelCurrent);
+    const endInFlight = () => {
+      cancelCurrent = null;
+      hooks.onInFlightChange?.(null);
     };
     const chunks = splitResourceMetricsByDataPoints(metrics2, maxExportDataPoints);
     const sendCurrent = () => {
       if (chunks.length <= 1) {
-        exportWithRetry(
+        cancelCurrent = exportWithRetry(
           rawExport,
           metrics2,
           (result) => {
+            endInFlight();
             settleMetricExport(result, result.code === import_core6.ExportResultCode.SUCCESS ? [] : [metrics2]);
-            callback(result);
+            callback(resultForSdk(result));
           },
           label,
           describe,
@@ -44939,6 +45146,7 @@ function createResendingMetricExport(rawExport, maxExportDataPoints, producer, h
           "metrics",
           retryBackoffMs
         );
+        beginInFlight();
         return;
       }
       log(`[agentarts-dsh] ${label} splitting export by data points`, {
@@ -44951,18 +45159,19 @@ function createResendingMetricExport(rawExport, maxExportDataPoints, producer, h
         if (index >= chunks.length) {
           const result = { code: import_core6.ExportResultCode.SUCCESS };
           settleMetricExport(result, []);
-          callback(result);
+          callback(resultForSdk(result));
           return;
         }
         const chunk = chunks[index];
         index += 1;
-        exportWithRetry(
+        cancelCurrent = exportWithRetry(
           rawExport,
           chunk,
           (result) => {
+            endInFlight();
             if (result.code !== import_core6.ExportResultCode.SUCCESS) {
               settleMetricExport(result, chunks.slice(index - 1));
-              callback(result);
+              callback(resultForSdk(result));
               return;
             }
             exportedPoints += countDataPoints(chunk);
@@ -44974,10 +45183,16 @@ function createResendingMetricExport(rawExport, maxExportDataPoints, producer, h
           "metrics",
           retryBackoffMs
         );
+        beginInFlight();
       };
       sendNext();
     };
-    const resends = controller?.takeResendChunks() ?? [];
+    let resends = [];
+    try {
+      resends = controller?.takeResendChunks() ?? [];
+    } catch (error) {
+      hooks.onResendError?.(error);
+    }
     const sendResends = (index) => {
       if (index >= resends.length) {
         sendCurrent();
@@ -44996,6 +45211,17 @@ function createResendingMetricExport(rawExport, maxExportDataPoints, producer, h
         settled = true;
         hooks.onResendSettled(result, countDataPoints(chunk));
         if (result.code === import_core6.ExportResultCode.SUCCESS) {
+          controller?.noteResendSuccess();
+          sendResends(index + 1);
+          return;
+        }
+        if (isPermanentMetricRejection(result.error)) {
+          controller?.noteResendRejected(1, PERMANENT_REJECTION_REASON);
+          logErrorLimited(
+            "metric-rejected",
+            `[agentarts-dsh] ${label} rejected a re-exported chunk permanently; its ${countDataPoints(chunk)} data point(s) are dropped:`,
+            result.error
+          );
           sendResends(index + 1);
           return;
         }
@@ -45251,6 +45477,7 @@ function initOtel(config, options = {}) {
   syncedDroppedWindows = 0;
   resetHostShutdown();
   traceInFlightSpans = 0;
+  cancelInFlightMetricExport = null;
   const apmEnabled = config.agentarts_agentops_otel_agent_apm_enable === true;
   const aomEnabled = config.agentarts_agentops_otel_agent_aom_enable === true;
   if (!apmEnabled && !aomEnabled) {
@@ -45425,10 +45652,11 @@ function initOtel(config, options = {}) {
       });
       const origMetricExport = metricExporter.export.bind(metricExporter);
       const maxExportDataPoints = resolveExportMaxDataPoints();
+      const pipeline = { producer: null };
       metricExporter.export = createResendingMetricExport(
         origMetricExport,
         maxExportDataPoints,
-        () => metricProducer,
+        () => pipeline.producer,
         {
           describe: ({ chunk }) => ({ chunk, endpoint: redactEndpoint(aomEndpoint), health: healthSummaryLine() }),
           // 仅在 debug 日志开启时收集全量 datapoint 明细：
@@ -45449,7 +45677,8 @@ function initOtel(config, options = {}) {
           // 一次导出调用（可能含多个分块）的最终结果 → 健康计数
           onSettled: (result, exportedPoints, totalDataPoints) => {
             if (result.code === import_core6.ExportResultCode.SUCCESS) recordExportSuccess("metrics", totalDataPoints);
-            else recordExportPartial("metrics", exportedPoints, result.error);
+            else if (isExportCancelled(result.error)) {
+            } else recordExportPartial("metrics", exportedPoints, result.error);
             syncMetricGauges();
             scheduleHealthWrite(true);
           },
@@ -45458,6 +45687,12 @@ function initOtel(config, options = {}) {
             if (result.code === import_core6.ExportResultCode.SUCCESS) recordExportSuccess("metrics", dataPoints);
             else recordExportFailure("metrics", result.error);
             syncMetricGauges();
+          },
+          onResendError: (error) => {
+            reportObserverError("metric-resend", "taking metric re-export chunks failed (current export continues):", error);
+          },
+          onInFlightChange: (cancel) => {
+            cancelInFlightMetricExport = cancel;
           }
         },
         EXPORT_RETRY_BACKOFF_MS
@@ -45500,6 +45735,7 @@ function initOtel(config, options = {}) {
           instanceId: sampler.instanceId
         }
       });
+      pipeline.producer = producer;
       metricProducer = producer;
       const exportIntervalMillis = settings.exportIntervalSeconds * 1e3;
       const metricReader = new import_sdk_metrics2.PeriodicExportingMetricReader({
@@ -45563,22 +45799,67 @@ function syncTraceGauges() {
   setTracePending(traceInFlightSpans, stats?.spans ?? 0, stats?.resentSpans ?? 0);
 }
 var HEALTH_WRITE_MIN_INTERVAL_MS = 5e3;
-function scheduleHealthWrite(force = false) {
-  const target = healthFilePath;
-  if (!target) return;
-  const now = Date.now();
-  if (!force && now - lastHealthWriteTs < HEALTH_WRITE_MIN_INTERVAL_MS) return;
-  lastHealthWriteTs = now;
-  try {
-    const text = JSON.stringify(getHealth(), null, 2);
-    fs4.promises.writeFile(target, `${text}
-`).catch(() => {
-    });
-  } catch {
-  }
+var healthWriteInFlight = false;
+var healthWritePending;
+function waitForHealthWrite(write, timeoutMs) {
+  let timer;
+  const timeout = new Promise((resolve2) => {
+    timer = setTimeout(() => resolve2(), timeoutMs);
+  });
+  return Promise.race([write, timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
 }
-function getHealth() {
-  syncMetricGauges();
+function scheduleHealthWrite(force = false, refs) {
+  const target = healthFilePath;
+  if (!target) return Promise.resolve();
+  if (healthWriteInFlight) {
+    if (!force) return Promise.resolve();
+    if (!healthWritePending) {
+      let finish = () => {
+      };
+      const done = new Promise((resolve2) => {
+        finish = resolve2;
+      });
+      healthWritePending = { refs, done, finish };
+    } else {
+      healthWritePending.refs = refs;
+    }
+    return healthWritePending.done;
+  }
+  const now = Date.now();
+  if (!force && now - lastHealthWriteTs < HEALTH_WRITE_MIN_INTERVAL_MS) return Promise.resolve();
+  lastHealthWriteTs = now;
+  let text;
+  try {
+    text = `${JSON.stringify(getHealth(refs), null, 2)}
+`;
+  } catch {
+    return Promise.resolve();
+  }
+  healthWriteInFlight = true;
+  const tmp = `${target}.tmp`;
+  const write = (async () => {
+    try {
+      await fs4.promises.writeFile(tmp, text);
+      await fs4.promises.rename(tmp, target);
+    } catch {
+      await fs4.promises.writeFile(target, text).catch(() => {
+      });
+      await fs4.promises.rm(tmp, { force: true }).catch(() => {
+      });
+    }
+  })();
+  return write.catch(() => {
+  }).finally(() => {
+    healthWriteInFlight = false;
+    const pending = healthWritePending;
+    healthWritePending = void 0;
+    if (pending) pending.finish(scheduleHealthWrite(true, pending.refs));
+  }).then(() => void 0);
+}
+function getHealth(refs) {
+  syncMetricGauges(refs?.metrics, refs?.producer);
   syncTraceGauges();
   return healthSnapshot();
 }
@@ -46008,8 +46289,12 @@ function processTurn(turnId, events, handle) {
       }
       const failedResponse = [...events].reverse().find((e) => e["event.name"] === "llm.response" && e["error.type"]);
       if (failedResponse) {
-        const errMsg = String(failedResponse["error.message"] || failedResponse["error.type"]).slice(0, 500);
+        const errMsg = String(failedResponse["error.message"] || failedResponse["error.type"]).slice(
+          0,
+          ERROR_MESSAGE_MAX_CHARS
+        );
         rootSpan.setAttribute("gen_ai.call.status", false);
+        applyRootFailureAttributes(rootSpan, failedResponse);
         applySpanStatus(rootSpan, false, errMsg);
         logDebug("[agentarts-dsh] OTel root agent span marked ERROR:", { turnId, errorMessage: errMsg });
       } else {
@@ -46352,7 +46637,6 @@ function buildCommonSpanAttrs(event) {
   attrs["probe_version"] = PROBE_VERSION;
   if (event["gen_ai.resource.id"]) attrs["gen_ai.resource.id"] = event["gen_ai.resource.id"];
   if (event["gen_ai.resource.type"]) attrs["gen_ai.resource.type"] = event["gen_ai.resource.type"];
-  if (event["gen_ai.project.id"]) attrs["gen_ai.project.id"] = event["gen_ai.project.id"];
   if (event["gen_ai.call.status"]) attrs["gen_ai.call.status"] = event["gen_ai.call.status"];
   if (event["gen_ai.agent.type"]) attrs["gen_ai.agent.type"] = event["gen_ai.agent.type"];
   if (event["gen_ai.agent.name"]) attrs["gen_ai.agent.name"] = event["gen_ai.agent.name"];
@@ -46503,13 +46787,21 @@ function setAttr(span, key, value) {
     span.setAttribute(key, value);
   }
 }
+var ERROR_MESSAGE_MAX_CHARS = 500;
 function applySpanStatus(span, ok, message) {
   if (ok) {
     span.setStatus({ code: SpanStatusCode.OK });
     return;
   }
-  const text = message === void 0 || message === null || message === "" ? "unknown error" : String(message).slice(0, 500);
+  const text = message === void 0 || message === null || message === "" ? "unknown error" : String(message).slice(0, ERROR_MESSAGE_MAX_CHARS);
   span.setStatus({ code: SpanStatusCode.ERROR, message: text });
+}
+function applyRootFailureAttributes(span, failed) {
+  setAttr(span, "error.type", failed["error.type"]);
+  const message = failed["error.message"];
+  if (message !== void 0 && message !== null && String(message) !== "") {
+    span.setAttribute("error.message", String(message).slice(0, ERROR_MESSAGE_MAX_CHARS));
+  }
 }
 function toolCallSucceeded(resultEvent) {
   if (!resultEvent) return true;
@@ -46573,12 +46865,14 @@ async function shutdownOtel(token) {
   const producer = metricProducer;
   const metrics2 = callMetrics;
   const resend = traceResend;
+  const cancelInFlightExport = cancelInFlightMetricExport;
   tracerProvider = null;
   tracer = null;
   meterProvider = null;
   legacyInstruments = null;
   callMetrics = null;
   metricProducer = null;
+  cancelInFlightMetricExport = null;
   batchSpanProcessor = null;
   traceResend = null;
   activeSessionsSupplier = null;
@@ -46590,6 +46884,7 @@ async function shutdownOtel(token) {
   const promises3 = [];
   if (meter) {
     log("[agentarts-dsh] OTel shutting down AOM (Metrics)...");
+    if (cancelInFlightExport) cancelInFlightExport();
     promises3.push(
       shutdownWithTimeout(() => meter.shutdown({ timeoutMillis: budgetMs }), budgetMs, "AOM (Metrics)").then(() => {
         log("[agentarts-dsh] OTel AOM shutdown complete");
@@ -46631,12 +46926,15 @@ async function shutdownOtel(token) {
   }
   const dropped = producer?.discardPending("shutdown before a successful re-export") ?? 0;
   if (dropped > 0) {
-    logError(`[agentarts-dsh] ${dropped} metric window(s) failed to export and could not be re-sent before shutdown; their data is lost`);
+    logError(
+      `[agentarts-dsh] ${dropped} metric unit(s) (pending windows or re-export chunks still in flight) failed to export and could not be re-sent before shutdown; their data is lost`
+    );
   }
   if (pipelineToken !== null) return;
-  syncMetricGauges(metrics2, producer);
+  const finalRefs = { metrics: metrics2, producer };
+  syncMetricGauges(finalRefs.metrics, finalRefs.producer);
   log(`[agentarts-dsh] OTel shutdown complete in ${Date.now() - startedAt}ms;`, healthSummaryLine());
-  scheduleHealthWrite(true);
+  await waitForHealthWrite(scheduleHealthWrite(true, finalRefs), Math.min(remaining(), 2e3));
 }
 function recordCallMetric(event) {
   if (!callMetrics) return;
@@ -46788,10 +47086,10 @@ var DshMetricsPlugin = class {
     coordinator.onTurnStart = (startTime, parentContext, subagentName, isSubagent) => {
       return beginRootSpan(startTime, parentContext, subagentName, isSubagent);
     };
-    coordinator.onTurnComplete = (events, handle) => {
+    coordinator.onTurnComplete = (events, handle2) => {
       if (events.length === 0) return void 0;
-      log("[agentarts-dsh] reporting turn events:", events.length, handle ? "(pre-created root span)" : "");
-      return reportEvents(events, handle);
+      log("[agentarts-dsh] reporting turn events:", events.length, handle2 ? "(pre-created root span)" : "");
+      return reportEvents(events, handle2);
     };
     coordinator.onMetricEvent = recordCallMetric;
     coordinator.onObserverError = (message) => noteObserverError(new Error(message));
@@ -46838,7 +47136,12 @@ var DshMetricsPlugin = class {
         }
       },
       (error) => {
-        const message = `[agentarts-dsh] config.json changed but failed to parse; keeping current config: ${String(error)}`;
+        const message = `[agentarts-dsh] config.json changed but failed to parse; keeping current config: ${describeConfigError(error)}`;
+        dsh.logger.warn(message);
+        logError(message);
+      },
+      (error) => {
+        const message = `[agentarts-dsh] config file watcher stopped after an error; config changes will not be hot-applied until DSH restarts: ${String(error)}`;
         dsh.logger.warn(message);
         logError(message);
       }
@@ -46865,11 +47168,18 @@ var DshMetricsPlugin = class {
       dsh.on("llm/stream", (options, next) => this.coordinator.interceptLlm(options, next))
     );
     let unloaded = false;
+    let handle;
     const unload = async () => {
       if (unloaded) return;
       unloaded = true;
-      for (const dispose of disposers.reverse()) dispose();
-      if (stopRegistry[PROBE_STOP_KEY]?.stop === unload) delete stopRegistry[PROBE_STOP_KEY];
+      for (const dispose of disposers.reverse()) {
+        try {
+          dispose();
+        } catch (error) {
+          dsh.logger.warn(`[agentarts-dsh] failed to release a listener during unload: ${String(error)}`);
+        }
+      }
+      if (stopRegistry[PROBE_STOP_KEY] === handle) delete stopRegistry[PROBE_STOP_KEY];
       try {
         this.coordinator?.closeAll();
       } catch (error) {
@@ -46881,7 +47191,8 @@ var DshMetricsPlugin = class {
     this.unload = () => {
       void unload();
     };
-    stopRegistry[PROBE_STOP_KEY] = { version: PROBE_VERSION, stop: this.unload };
+    handle = { version: PROBE_VERSION, stop: this.unload };
+    stopRegistry[PROBE_STOP_KEY] = handle;
     dsh.effect(
       () => unload,
       "agentarts-dsh: detach listeners and shutdown OTLP"

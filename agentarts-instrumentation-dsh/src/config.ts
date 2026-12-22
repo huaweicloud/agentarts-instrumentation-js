@@ -592,6 +592,24 @@ function stripBom(text: string) {
 }
 
 /**
+ * 配置解析错误的安全描述：只保留错误类别与位置，不回显配置原文。
+ *
+ * V8 的解析错误会带出错位置附近的原文（`Unexpected token 'x', ..."原文片段"... is not valid JSON`），
+ * 配置里有未加引号的凭据时，原文片段会随错误信息进入 DSH 主日志（该通道不经凭据脱敏）。
+ */
+export function describeConfigError(error: unknown): string {
+  const name = error instanceof Error ? error.name : typeof error
+  const raw = error instanceof Error ? error.message : String(error)
+  const summary = raw
+    // 新版 V8：去掉 `..."原文片段"...` 与出错的那个字符
+    .replace(/,\s*"[^"]*"(?=\s+is not valid JSON)/, "")
+    .replace(/^Unexpected token '.'/, "Unexpected token")
+    // 旧版 V8：`Unexpected token x in JSON at position N`
+    .replace(/^Unexpected token \S+ in JSON/, "Unexpected token in JSON")
+  return `${name}: ${summary}`
+}
+
+/**
  * 启动加载：解析失败或文件缺失时回退默认配置（保持原有行为）。
  */
 export function loadConfig(configPath = CONFIG_PATH) {
@@ -602,7 +620,7 @@ export function loadConfig(configPath = CONFIG_PATH) {
       return applyEnvLayer(mergeConfig(userConfig))
     }
   } catch (error) {
-    console.warn("[agentarts-dsh] Failed to load config, using defaults:", error)
+    console.warn("[agentarts-dsh] Failed to load config, using defaults:", describeConfigError(error))
   }
   // 文件不存在时仍允许完全由环境变量提供配置
   return applyEnvLayer(DEFAULT_CONFIG)
@@ -871,38 +889,167 @@ export function validateConfig(config: Record<string, any>): ConfigIssue[] {
 /**
  * 监听配置文件变更（300ms 防抖）。仅在内容真正变化且解析成功时回调 onChange；
  * 解析失败回调 onError（保持当前配置不动）。返回停止函数。
+ *
+ * - 监听器异步出错（inotify 队列溢出、文件所在目录被删除等）时经 onWatcherError 上报并停止监听，
+ *   不会成为宿主进程的未捕获异常。
+ * - 收到 rename 事件后重新建立监听：编辑器「写临时文件 + rename 覆盖」的原子保存会让监听
+ *   仍绑在旧文件上，Linux / macOS 上之后的热重载会静默失效。
+ * - 文件被删除后重新建立监听会失败：按 rearmRetryDelaysMs 间隔重试（覆盖「先删旧文件再写新文件」
+ *   的保存方式），期间文件重新出现则恢复监听并读取一次当前内容；重试用尽仍失败时经 onWatcherError
+ *   上报，热重载失效不会被静默吞掉。文件暂时不存在不视为解析错误。
  */
+/** 重新建立监听失败后的重试间隔 */
+const REARM_RETRY_DELAYS_MS = [1_000, 2_000, 5_000]
+
+function isMissingFileError(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException | null)?.code === "ENOENT"
+}
+
 export function watchConfig(
   configPath: string,
   onChange: (nextConfig: Record<string, any>) => void,
-  onError?: (error: unknown) => void
+  onError?: (error: unknown) => void,
+  onWatcherError?: (error: unknown) => void,
+  rearmRetryDelaysMs: readonly number[] = REARM_RETRY_DELAYS_MS
 ): () => void {
   let last = JSON.stringify(readConfigStrict(configPath).config ?? loadConfig(configPath))
   let timer: NodeJS.Timeout | null = null
-  let watcher: fs.FSWatcher
-  try {
-    watcher = fs.watch(configPath, () => {
-      if (timer) clearTimeout(timer)
-      timer = setTimeout(() => {
+  let watcher: fs.FSWatcher | null = null
+  let stopped = false
+  /** 收到过 rename 但尚未重新监听 */
+  let rearmWanted = false
+  /** 上次重新监听时刻：限制频率，避免个别平台在建立监听时立刻上报 rename 造成循环 */
+  let lastRearmAt = 0
+  const REARM_MIN_INTERVAL_MS = 1000
+  /** 重新建立监听失败后的剩余重试次数 */
+  let rearmRetriesLeft = rearmRetryDelaysMs.length
+  let rearmTimer: NodeJS.Timeout | null = null
+  /**
+   * 监听曾因文件不存在而中断：中断期间没有事件，恢复后要主动读一次文件，
+   * 否则「删除后重建」写入的新配置要等到下一次修改才生效
+   */
+  let missedWhileMissing = false
+  /** 监听失效只上报一次 */
+  let failureReported = false
+
+  /** 建立监听；失败时返回错误（通常是文件不存在） */
+  const arm = (): unknown => {
+    try {
+      const created = fs.watch(configPath, (eventType) => {
+        if (stopped) return
+        if (eventType === "rename") rearmWanted = true
+        schedule()
+      })
+      created.on("error", (error) => {
+        if (watcher === created) watcher = null
+        try {
+          created.close()
+        } catch {
+          // 已关闭
+        }
+        if (!stopped) onWatcherError?.(error)
+      })
+      watcher = created
+      return null
+    } catch (error) {
+      watcher = null
+      return error
+    }
+  }
+
+  const clearRearmTimer = () => {
+    if (rearmTimer) clearTimeout(rearmTimer)
+    rearmTimer = null
+  }
+
+  /** 关闭当前监听并重新建立，以跟踪被替换后的新文件 */
+  const rearm = (): void => {
+    lastRearmAt = Date.now()
+    rearmWanted = false
+    const previous = watcher
+    watcher = null
+    try {
+      previous?.close()
+    } catch {
+      // 已关闭
+    }
+    const error = arm()
+    if (error === null) {
+      rearmRetriesLeft = rearmRetryDelaysMs.length
+      if (missedWhileMissing) {
+        missedWhileMissing = false
+        schedule()
+      }
+      return
+    }
+    // 文件不存在（被删除）等原因无法重建监听：稍后重试，覆盖「先删旧文件再写新文件」的保存方式
+    missedWhileMissing = true
+    // 已有重试在等待时不再重复安排，避免重试次数被重复扣减
+    if (rearmTimer) return
+    if (rearmRetriesLeft > 0) {
+      const delay = rearmRetryDelaysMs[rearmRetryDelaysMs.length - rearmRetriesLeft]
+      rearmRetriesLeft -= 1
+      rearmTimer = setTimeout(() => {
+        rearmTimer = null
+        if (!stopped) rearm()
+      }, delay)
+      rearmTimer.unref?.()
+      return
+    }
+    if (!failureReported) {
+      failureReported = true
+      onWatcherError?.(error)
+    }
+  }
+
+  const schedule = () => {
+    if (timer) clearTimeout(timer)
+    timer = setTimeout(
+      () => {
         timer = null
+        if (stopped) return
         const { config, error } = readConfigStrict(configPath)
         if (error) {
-          onError?.(error)
-          return
+          // 文件暂时不存在不算解析失败：等它重新出现后由重建的监听读取
+          if (!isMissingFileError(error)) onError?.(error)
+        } else {
+          const serialized = JSON.stringify(config)
+          if (serialized !== last) {
+            last = serialized
+            onChange(config!)
+          }
         }
-        const serialized = JSON.stringify(config)
-        if (serialized === last) return
-        last = serialized
-        onChange(config!)
-      }, 300)
-    })
-  } catch {
+        // 文件被替换后重新监听；rename 时新文件可能尚未就位，这里再试一次
+        if (rearmWanted || !watcher) {
+          const wait = Math.max(0, REARM_MIN_INTERVAL_MS - (Date.now() - lastRearmAt))
+          if (wait === 0) rearm()
+          else {
+            const late = setTimeout(() => {
+              if (!stopped && (rearmWanted || !watcher)) rearm()
+            }, wait + 50)
+            late.unref?.()
+          }
+        }
+      },
+      300
+    )
+  }
+
+  if (arm() !== null) {
     // 文件不存在或平台不支持：不监听
     return () => {}
   }
   return () => {
+    stopped = true
     if (timer) clearTimeout(timer)
-    watcher.close()
+    clearRearmTimer()
+    const current = watcher
+    watcher = null
+    try {
+      current?.close()
+    } catch {
+      // 已关闭
+    }
   }
 }
 

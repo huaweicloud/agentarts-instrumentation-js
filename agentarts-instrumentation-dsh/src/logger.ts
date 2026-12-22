@@ -106,10 +106,12 @@ export function redactText(text: string): string {
 
 /**
  * 端点脱敏：去掉 URL 中的 userinfo（`https://user:pass@host` → `https://***@host`）。
- * 上报地址允许各种写法，使用者可能把账号写进地址；启动摘要与导出日志只应出现主机部分。
+ * 上报地址允许各种写法（含不带协议头的 `user:pass@host:443`），使用者可能把账号写进地址；
+ * 启动摘要与导出日志只应出现主机部分。
  */
 export function redactEndpoint(endpoint: unknown): string {
-  return String(endpoint ?? "").replace(/^(https?:\/\/)[^/@\s]*@/i, `$1${REDACTED_PLACEHOLDER}@`)
+  // 协议头可选；userinfo 部分不含 / @ 和空白，因此不会越过主机去匹配路径或查询串里的 @
+  return String(endpoint ?? "").replace(/^([a-z][a-z0-9+.-]*:\/\/)?[^/@\s]*@/i, `$1${REDACTED_PLACEHOLDER}@`)
 }
 
 function formatArg(a: unknown) {

@@ -107,6 +107,10 @@ test("redactEndpoint：去掉地址中的 userinfo，其余写法原样保留", 
   assert.equal(redactEndpoint("http://ak:sk@10.0.0.1:4317"), `http://${REDACTED_PLACEHOLDER}@10.0.0.1:4317`)
   assert.equal(redactEndpoint("https://apm-access.cn-southwest-2.myhuaweicloud.com"), "https://apm-access.cn-southwest-2.myhuaweicloud.com")
   assert.equal(redactEndpoint("10.0.0.1:4317"), "10.0.0.1:4317")
+  // 不带协议头的 userinfo 写法同样脱敏；路径 / 查询串里的 @ 不受影响
+  assert.equal(redactEndpoint("user:pass@apm.example.com:443"), `${REDACTED_PLACEHOLDER}@apm.example.com:443`)
+  assert.equal(redactEndpoint("grpc://ak:sk@10.0.0.1:4317"), `grpc://${REDACTED_PLACEHOLDER}@10.0.0.1:4317`)
+  assert.equal(redactEndpoint("https://apm.example.com/cb?x=a@b"), "https://apm.example.com/cb?x=a@b")
   assert.equal(redactEndpoint(undefined), "")
   assert.equal(redactEndpoint(null), "")
 })

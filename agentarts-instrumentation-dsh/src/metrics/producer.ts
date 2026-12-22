@@ -382,6 +382,21 @@ export function buildProbeExportMetrics(
 /** 等待补发的单元数上限：超过后整体丢弃并计数（连续长时间导出失败才会触发） */
 export const MAX_PENDING_WINDOWS = 50
 
+/** 后端永久拒绝时的丢弃原因（health.json / 日志） */
+export const PERMANENT_REJECTION_REASON = "rejected by the backend (400); re-sending the same data cannot succeed"
+
+/**
+ * 是否为后端对这批数据的永久拒绝（重试同样的数据不会成功）。
+ *
+ * AOM 把底层 Prometheus / Cortex 的写入错误原样放在 gRPC 错误详情里（状态码为 UNKNOWN），
+ * 例如 `cortex returned error status: 400 ... out of order sample`：AOM 只接受时间戳递增的样本，
+ * 按原始时间补发的数据块一旦晚于已有样本就会被这样拒绝。gRPC 的 INVALID_ARGUMENT 同理。
+ */
+export function isPermanentMetricRejection(error: unknown): boolean {
+  const text = error instanceof Error ? `${error.name} ${error.message}` : String(error)
+  return /\bstatus:\s*400\b/.test(text) || /\bINVALID_ARGUMENT\b/.test(text)
+}
+
 /** 一个等待补发的单元：一次失败的导出中没有发送成功的数据 */
 interface PendingResend {
   /** 对应的窗口快照；采集阶段构造失败时由它补发（现场构造数据点） */
@@ -397,7 +412,8 @@ interface PendingResend {
  * （已按单次导出大小切好的 ResourceMetrics，保留各自原始的时间范围）。它们不会并入下一个窗口——
  * 合并会让这些数据在时间轴上挪到后来的位置——而是在下一次导出之前逐块单独补发，每块一个导出请求。
  * 分块导出部分成功时只保留未成功的块，已经入库的部分不会被重复发送。
- * 语义仍是至少一次（at-least-once）：平台实际已入库但回调报告失败时，补发会造成重复计数。
+ * 后端永久拒绝的数据（见 isPermanentMetricRejection，例如 AOM 的 out of order sample）不重试、
+ * 不进入补发队列，直接丢弃并计数：同样的数据再发一次也不会被接受。
  */
 export class GenaiMetricProducer implements MetricProducer {
   private readonly scope: { name: string; version?: string }
@@ -412,6 +428,11 @@ export class GenaiMetricProducer implements MetricProducer {
   private discardReason: string | null = null
   /** 上一次采集时的探针导出累计值：用于计算本周期的增量 */
   private lastProbeCounters: Record<ProbeChannel, { ok: number; fail: number }> | null = null
+  /**
+   * 已交给导出器、尚未得到结果（成功 / 放回）的补发块数。
+   * 关闭时这些块若仍未发出即为丢失，discardPending 把它们一并计入丢弃数。
+   */
+  private inFlightResendChunks = 0
 
   constructor(private readonly options: GenaiMetricProducerOptions) {
     this.scope = options.scope ?? { name: "agentarts-instrumentation-dsh" }
@@ -425,6 +446,11 @@ export class GenaiMetricProducer implements MetricProducer {
   /** 当前等待补发的单元数（每个单元对应一次失败的导出） */
   get pendingWindowCount(): number {
     return this.pending.length
+  }
+
+  /** 已交给导出器、尚未得到结果的补发块数 */
+  get inFlightResendChunkCount(): number {
+    return this.inFlightResendChunks
   }
 
   /** 已取出等待补发的单元数 */
@@ -442,14 +468,18 @@ export class GenaiMetricProducer implements MetricProducer {
     return this.discardReason
   }
 
-  /** 丢弃全部待补发数据（进程退出、无法再补发时调用），返回丢弃的单元数 */
+  /**
+   * 丢弃全部待补发数据（进程退出、无法再补发时调用），返回丢弃的单元数。
+   * 已交给导出器但尚未得到结果的补发块同样无法确认送达，一并计入。
+   */
   discardPending(reason: string): number {
-    const dropped = this.pending.length
+    const dropped = this.pending.length + this.inFlightResendChunks
     if (dropped > 0) {
       this.droppedWindows += dropped
       this.discardReason = reason
     }
     this.pending = []
+    this.inFlightResendChunks = 0
     return dropped
   }
 
@@ -466,32 +496,70 @@ export class GenaiMetricProducer implements MetricProducer {
 
   /**
    * 采集阶段构造失败时保留已取走的窗口：补发时再由快照构造数据点。
-   * 只有调用类指标会被补发；状态类与自监控指标是采集时刻的当前值，不补发。
+   * 由快照只能重建调用类指标（状态类与自监控指标是采集时构造的，不在快照里）；
+   * 经 settleUnsent 保留的已构造数据块则原样补发。
    */
   settle(snapshot: WindowSnapshot | null, ok: boolean): void {
     if (ok || snapshot === null) return
     this.enqueue({ snapshot, chunks: null })
   }
 
+  /**
+   * 本次导出没有发送成功的数据被后端永久拒绝：计入丢弃，不进入补发队列。
+   * 一次导出记为一个单元，与 settleUnsent 的计数口径一致。
+   */
+  rejectUnsent(reason: string = PERMANENT_REJECTION_REASON): void {
+    this.droppedWindows += 1
+    this.discardReason = reason
+  }
+
   /** 补发中途失败时，把剩余的数据块放回队列（保持原有顺序） */
   requeueUnsent(chunks: readonly ResourceMetrics[]): void {
+    // 放回的块都已交出过：不再属于「在途」
+    this.inFlightResendChunks = Math.max(0, this.inFlightResendChunks - chunks.length)
     if (chunks.length === 0) return
     this.enqueue({ snapshot: null, chunks: [...chunks] })
   }
 
+  /** 补发块发送成功：不再属于本管线，关闭时不再计入可能丢失的数据 */
+  noteResendSuccess(count = 1): void {
+    this.inFlightResendChunks = Math.max(0, this.inFlightResendChunks - count)
+  }
+
+  /** 补发块被后端永久拒绝：不再属于在途，计入丢弃，不放回队列 */
+  noteResendRejected(count = 1, reason: string = PERMANENT_REJECTION_REASON): void {
+    this.inFlightResendChunks = Math.max(0, this.inFlightResendChunks - count)
+    this.droppedWindows += count
+    this.discardReason = reason
+  }
+
   /**
    * 取走全部待补发的数据块（按失败先后排列），由导出器在下一次导出之前逐块补发。
-   * 每个数据块都保留原始的时间范围；取走后队列清空，补发失败的部分由 requeueUnsent 放回。
+   * 取走后队列清空，补发失败的部分由 requeueUnsent 放回。
+   * 某个单元无法重建时只丢弃该单元并计数，不影响其余单元——否则一个坏单元会让之后
+   * 每个周期的数据都发不出去。
    */
   takeResendChunks(): ResourceMetrics[] {
     if (this.pending.length === 0) return []
-    const chunks: ResourceMetrics[] = []
-    for (const unit of this.pending) {
-      if (unit.chunks !== null) chunks.push(...unit.chunks)
-      else if (unit.snapshot) chunks.push(this.buildSnapshotPayload(unit.snapshot))
-    }
-    this.resentWindows += this.pending.length
+    const units = this.pending
     this.pending = []
+    const chunks: ResourceMetrics[] = []
+    let failed = 0
+    for (const unit of units) {
+      try {
+        if (unit.chunks !== null) chunks.push(...unit.chunks)
+        else if (unit.snapshot) chunks.push(this.buildSnapshotPayload(unit.snapshot))
+      } catch (error) {
+        failed += 1
+        this.options.onStateError?.(error)
+      }
+    }
+    if (failed > 0) {
+      this.droppedWindows += failed
+      this.discardReason = "a retained window could not be rebuilt for re-export"
+    }
+    this.resentWindows += units.length - failed
+    this.inFlightResendChunks += chunks.length
     return chunks
   }
 
@@ -504,7 +572,7 @@ export class GenaiMetricProducer implements MetricProducer {
     }
   }
 
-  /** 由保留的窗口快照构造补发数据（调用类指标，保留原始时间范围） */
+  /** 由保留的窗口快照构造补发数据（只含调用类指标） */
   private buildSnapshotPayload(snapshot: WindowSnapshot): ResourceMetrics {
     return {
       resource: EMPTY_RESOURCE,
