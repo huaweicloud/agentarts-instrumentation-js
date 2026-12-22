@@ -32,8 +32,7 @@ test("buildCommonSpanAttrs：已移除的属性不再出现在 span 上", () => 
     "dsh.agent.preset": "preset-standard",
     "dsh.session.delegation_depth": 2,
     "event.id": "e1",
-    "domain.id": "d1",
-    "gen_ai.project.id": "p1"
+    "domain.id": "d1"
   })
   for (const key of [
     "agent.dsh.cwd",
@@ -43,8 +42,7 @@ test("buildCommonSpanAttrs：已移除的属性不再出现在 span 上", () => 
     "event.name",
     "gen_ai.turn.id",
     "gen_ai.call.type",
-    "domain.id",
-    "gen_ai.project.id"
+    "domain.id"
   ]) {
     assert.equal(key in attrs, false, `${key} 不应再作为 span 属性上报`)
   }
@@ -64,7 +62,7 @@ test("buildCommonSpanAttrs：保留的公共属性不受影响", () => {
   assert.equal("domain.id" in attrs, false, "domain.id 不再上报")
   assert.equal(attrs["gen_ai.resource.id"], "r1")
   assert.equal(attrs["gen_ai.resource.type"], "deepseekharness")
-  assert.equal("gen_ai.project.id" in attrs, false, "gen_ai.project.id 不再上报（指标 Label agentarts_project_id 直接取自配置）")
+  assert.equal(attrs["gen_ai.project.id"], "p1", "gen_ai.project.id 随配置上报（指标 agentarts_project_id 的来源）")
   assert.equal(attrs["resource_version"], "1.0.0")
   assert.equal(attrs["probe_version"], PROBE_VERSION)
 })
@@ -72,4 +70,9 @@ test("buildCommonSpanAttrs：保留的公共属性不受影响", () => {
 test("buildCommonSpanAttrs：conversation.id 存在时优先于 session.id", () => {
   const attrs = buildCommonSpanAttrs({ ...baseEvent, "gen_ai.conversation.id": "conv-9" })
   assert.equal(attrs["gen_ai.conversation.id"], "conv-9")
+})
+
+test("buildCommonSpanAttrs：未配置项目 ID 时不写空的 gen_ai.project.id", () => {
+  const attrs = buildCommonSpanAttrs({ ...baseEvent, "gen_ai.project.id": "" })
+  assert.equal("gen_ai.project.id" in attrs, false)
 })

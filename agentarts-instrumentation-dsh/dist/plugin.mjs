@@ -43715,8 +43715,8 @@ var DshTraceCoordinator = class {
       // 资源类型可配置（otel.resource_type），未配置时用默认值；
       // 资源版本统一取运行中的 DSH 版本
       "gen_ai.resource.type": otel?.resource_type || DEFAULT_RESOURCE_TYPE,
-      // 智能体项目 ID 不作为 span 属性上报（与 domain.id 一同移除）；
-      // 指标公共 Label agentarts_project_id 由上报层直接取自配置 otel.agentarts_project_id
+      // 智能体项目 ID：指标公共 Label agentarts_project_id 的 span 侧来源
+      "gen_ai.project.id": otel?.agentarts_project_id ?? "",
       "resource_version": detectDshVersion(),
       "gen_ai.call.status": true,
       "event.name": eventName
@@ -46640,6 +46640,7 @@ function buildCommonSpanAttrs(event) {
   attrs["probe_version"] = PROBE_VERSION;
   if (event["gen_ai.resource.id"]) attrs["gen_ai.resource.id"] = event["gen_ai.resource.id"];
   if (event["gen_ai.resource.type"]) attrs["gen_ai.resource.type"] = event["gen_ai.resource.type"];
+  if (event["gen_ai.project.id"]) attrs["gen_ai.project.id"] = event["gen_ai.project.id"];
   if (event["gen_ai.call.status"]) attrs["gen_ai.call.status"] = event["gen_ai.call.status"];
   if (event["gen_ai.agent.type"]) attrs["gen_ai.agent.type"] = event["gen_ai.agent.type"];
   if (event["gen_ai.agent.name"]) attrs["gen_ai.agent.name"] = event["gen_ai.agent.name"];

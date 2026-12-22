@@ -2262,7 +2262,7 @@ export function buildCommonSpanAttrs(event: TurnEventRecord) {
   attrs["probe_version"] = PROBE_VERSION
   if (event["gen_ai.resource.id"]) attrs["gen_ai.resource.id"] = event["gen_ai.resource.id"]
   if (event["gen_ai.resource.type"]) attrs["gen_ai.resource.type"] = event["gen_ai.resource.type"]
-  // gen_ai.project.id 与 domain.id 不再作为 span 属性上报（1846fd1）；项目标识见需求要求的项目维度属性 agentarts.project.id
+  if (event["gen_ai.project.id"]) attrs["gen_ai.project.id"] = event["gen_ai.project.id"]
   if (event["gen_ai.call.status"]) attrs["gen_ai.call.status"] = event["gen_ai.call.status"]
   if (event["gen_ai.agent.type"]) attrs["gen_ai.agent.type"] = event["gen_ai.agent.type"]
   if (event["gen_ai.agent.name"]) attrs["gen_ai.agent.name"] = event["gen_ai.agent.name"]
