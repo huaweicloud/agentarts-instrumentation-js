@@ -111,6 +111,65 @@ test("成功轮次的根 span 不带 error.* 属性，状态为 OK", async () =>
   assert.equal(root.status.code, SpanStatusCode.OK)
 })
 
+test("LLM 限流后重试成功：失败的 chat span 为 ERROR，react step 与根 span 为 OK", async () => {
+  const exporter = new CapturingSpanExporter()
+  initOtel(APM_CONFIG, { traceExporter: exporter })
+  try {
+    const base = Date.now() - 10_000
+    const root = beginRootSpan(base, undefined, "agent-a")
+    assert.ok(root, "应创建根 span")
+    reportEvents(
+      [
+        ev(base + 0, { "event.name": "other" }),
+        ev(base + 100, {
+          "event.name": "llm.request",
+          "gen_ai.step.id": "step-1",
+          "gen_ai.request.model": "gpt-x",
+          "dsh.llm.attempt": 1
+        }),
+        ev(base + 150, {
+          "event.name": "llm.response",
+          "gen_ai.step.id": "step-1",
+          "gen_ai.request.model": "gpt-x",
+          "dsh.llm.attempt": 1,
+          "error.type": "RATE_LIMITED",
+          "error.message": "slow down",
+          // 协调器在重试成功时打的标记
+          "dsh.llm.retry_recovered": true
+        }),
+        ev(base + 200, {
+          "event.name": "llm.request",
+          "gen_ai.step.id": "step-1",
+          "gen_ai.request.model": "gpt-x",
+          "dsh.llm.attempt": 2
+        }),
+        ev(base + 400, {
+          "event.name": "llm.response",
+          "gen_ai.step.id": "step-1",
+          "gen_ai.request.model": "gpt-x",
+          "dsh.llm.attempt": 2,
+          "gen_ai.usage.input_tokens": 5,
+          "gen_ai.usage.output_tokens": 1,
+          "gen_ai.usage.total_tokens": 6
+        })
+      ],
+      root
+    )
+  } finally {
+    await shutdownOtel()
+  }
+  const chatStatuses = exporter.exported.filter((span) => span.name === "chat gpt-x").map((span) => span.status.code)
+  // sort() 按字符串排序：OK(1) 在前、ERROR(2) 在后
+  assert.deepEqual(chatStatuses.sort(), [SpanStatusCode.OK, SpanStatusCode.ERROR], "失败的 attempt 自身仍为 ERROR")
+  const step = exporter.exported.find((span) => span.name === "react step")
+  assert.ok(step, "应有 react step span")
+  assert.equal(step.status.code, SpanStatusCode.OK, "重试成功的步骤不算失败")
+  const rootSpan = exporter.exported.find((span) => span.name === "invoke_agent agent-a")
+  assert.ok(rootSpan, "应导出根 span")
+  assert.equal(rootSpan.status.code, SpanStatusCode.OK, "根 span 与 AGENT 指标口径一致：最终成功")
+  assert.equal("error.type" in rootSpan.attributes, false)
+})
+
 /** 只记录 setAttribute 调用的假 span */
 function fakeSpan() {
   const attrs: Record<string, unknown> = {}

@@ -2,7 +2,11 @@
 //
 // - 每个上报周期结束时由采集回调 takeWindow() 取走当前窗口并开始新窗口（双缓冲 swap），
 //   保证每个事件只被计入一个周期。
-// - 空闲周期对「基础 Label 集合」补 0，用于区分「无数据」与「调用量为零」。
+// - 开启窗口对齐（windowIntervalMillis）时，周期边界固定为自 Unix 纪元（UTC）起的等间隔时刻
+//   （整除 60 秒的间隔即整分），采集只取走已经结束的窗口：定时器的抖动只影响窗口何时发出，
+//   不影响窗口的时间范围，相邻周期不会重复或遗漏。
+// - 空闲周期对「基础 Label 集合」补 0，用于区分「无数据」与「调用量为零」
+//   （genai_call_errors_count 除外，只在周期内出现失败调用时上报，见 producer.ts）。
 // - conversation_id / user_id 设基数上限，超限归并为 other，避免时间序列数随会话量膨胀。
 // - 另有两道硬上限：单窗口序列总数上限（maxSeriesPerWindow）与 Label 取值的字节上限
 //   （maxLabelValueBytes），保证任何输入下窗口内存都有界。
@@ -169,6 +173,12 @@ export interface AggregatorOptions {
   maxSeriesPerWindow?: number
   /** Label 取值的 UTF-8 字节上限（<= 0 表示不限制） */
   maxLabelValueBytes?: number
+  /**
+   * 窗口长度（毫秒）。> 0 时开启窗口对齐：边界为自 Unix 纪元起每 windowIntervalMillis 一个时刻，
+   * 事件按发生时刻归入所在窗口，采集只取走已经结束的窗口。
+   * 缺省或 <= 0 表示不对齐：每次采集取走当前窗口（关闭时的最终导出也是如此）。
+   */
+  windowIntervalMillis?: number
 }
 
 /** 累加器的运行计数（供健康快照使用） */
@@ -183,6 +193,25 @@ export interface AggregatorStats {
 
 /** 单窗口序列总数上限的默认值 */
 export const DEFAULT_MAX_SERIES_PER_WINDOW = 2000
+
+/**
+ * 一次采集最多带出多少个已结束的窗口。进程长时间挂起后恢复时会一次跨过很多边界，
+ * 这些窗口里只有心跳，只保留最近的若干个。
+ */
+export const MAX_CATCH_UP_WINDOWS = 10
+
+/**
+ * timeMs 之后的下一个窗口边界（毫秒时间戳）：自 Unix 纪元（UTC）起每 intervalMs 一个。
+ * intervalMs 整除 60000 或是 60000 的整数倍时，边界即整分时刻。
+ */
+export function nextWindowBoundary(timeMs: number, intervalMs: number): number {
+  return (Math.floor(timeMs / intervalMs) + 1) * intervalMs
+}
+
+/** HrTime 转毫秒时间戳 */
+function hrTimeToMillis(time: HrTime): number {
+  return time[0] * 1000 + time[1] / 1e6
+}
 /** Label 取值字节上限的默认值 */
 export const DEFAULT_MAX_LABEL_VALUE_BYTES = 128
 
@@ -218,12 +247,17 @@ export class CallMetricsAggregator {
   private window = new Map<string, SeriesAccumulator>()
   private readonly baseLabelSets = new Map<string, BaseLabelSet>()
   private windowStart: HrTime
+  /** 已结束、等待下一次采集取走的窗口（按时间顺序） */
+  private completed: WindowSnapshot[] = []
+  /** 下一次采集是否为最终导出：把未满的当前窗口也取走 */
+  private finalWindowRequested = false
   private readonly conversationLimiter: CardinalityLimiter
   private readonly userLimiter: CardinalityLimiter
   /** 当前窗口序号：每次 takeWindow 递增 */
   private windowIndex = 0
   private readonly maxSeriesPerWindow: number
   private readonly maxLabelValueBytes: number
+  private readonly windowIntervalMs: number
   private seriesCapFolded = 0
   private labelsTruncated = 0
 
@@ -236,6 +270,7 @@ export class CallMetricsAggregator {
     this.userLimiter = new CardinalityLimiter(options.maxUserCardinality ?? 100)
     this.maxSeriesPerWindow = options.maxSeriesPerWindow ?? DEFAULT_MAX_SERIES_PER_WINDOW
     this.maxLabelValueBytes = options.maxLabelValueBytes ?? DEFAULT_MAX_LABEL_VALUE_BYTES
+    this.windowIntervalMs = options.windowIntervalMillis ?? 0
     // DSH 一定能产出的调用类型在启动时即登记心跳；LLM 按模型在实际用到时登记，
     // 避免出现一条「空模型名」的心跳序列。DSH 没有记忆读写，不登记 MEMORY。
     for (const spanKind of ["AGENT", "TOOL", "STEP"] as const) this.registerBaseLabelSet(spanKind, "")
@@ -264,7 +299,9 @@ export class CallMetricsAggregator {
   }
 
   /** 记录一次调用（由 coordinator 在调用结束时调用） */
-  record(event: CallMetricEvent): void {
+  record(event: CallMetricEvent, nowMs: number = Date.now()): void {
+    // 先把已经跨过的边界封成已结束的窗口，事件才能落进它所属的窗口
+    this.advance(nowMs)
     const spanKind = event.spanKind
     const modelName = spanKind === "LLM" ? this.truncateLabel(String(event.modelName ?? "")) : ""
     const identity: SeriesIdentity = {
@@ -307,8 +344,8 @@ export class CallMetricsAggregator {
     this.registerBaseLabelSet(spanKind, modelName)
   }
 
-  /** 取走当前窗口并开始新窗口（每个上报周期调用一次） */
-  takeWindow(endTime: HrTime = nowHrTime()): WindowSnapshot {
+  /** 关闭当前窗口（结束时刻为 endTime）并开始新窗口 */
+  private closeWindow(endTime: HrTime): WindowSnapshot {
     const snapshot: WindowSnapshot = {
       startTime: this.windowStart,
       endTime,
@@ -321,6 +358,60 @@ export class CallMetricsAggregator {
     this.conversationLimiter.sweep(this.windowIndex)
     this.userLimiter.sweep(this.windowIndex)
     return snapshot
+  }
+
+  /** 取走当前窗口并开始新窗口（不对齐时每个上报周期调用一次；对齐时用于关闭时的最终导出） */
+  takeWindow(endTime: HrTime = nowHrTime()): WindowSnapshot {
+    return this.closeWindow(endTime)
+  }
+
+  /** 关闭管线前的最终导出：下一次采集把未满的当前窗口也取走（它的时间范围到关闭时刻为止，不对齐） */
+  requestFinalWindow(): void {
+    this.finalWindowRequested = true
+  }
+
+  /**
+   * 采集时取走应导出的窗口。
+   * 对齐模式：返回 nowMs 之前已经结束的窗口；请求了最终导出时再加上未满的当前窗口。
+   * 不对齐：返回当前窗口（在 nowMs 结束）。
+   */
+  takeWindowsForExport(nowMs: number = Date.now()): WindowSnapshot[] {
+    if (this.windowIntervalMs <= 0) {
+      this.finalWindowRequested = false
+      return [this.closeWindow(millisToHrTime(nowMs))]
+    }
+    this.advance(nowMs)
+    const windows = this.completed
+    this.completed = []
+    if (this.finalWindowRequested) {
+      this.finalWindowRequested = false
+      windows.push(this.closeWindow(millisToHrTime(nowMs)))
+    }
+    return windows
+  }
+
+  /**
+   * 推进到 nowMs：把 nowMs 之前已经跨过的每个边界封成一个已结束的窗口（没有事件的窗口只含心跳）。
+   */
+  private advance(nowMs: number): void {
+    const interval = this.windowIntervalMs
+    if (interval <= 0) return
+    let startMs = hrTimeToMillis(this.windowStart)
+    // 不大于 nowMs 的最后一个边界
+    const lastBoundaryMs = nowMs - (nowMs % interval)
+    if (lastBoundaryMs <= startMs) return
+    // 一次跨过太多边界（进程挂起后恢复）：只为最近的窗口补心跳，更早的不补
+    const skipBeforeMs = lastBoundaryMs - MAX_CATCH_UP_WINDOWS * interval
+    if (startMs < skipBeforeMs) {
+      startMs = skipBeforeMs
+      this.windowStart = millisToHrTime(startMs)
+    }
+    while (startMs < lastBoundaryMs) {
+      // 首个窗口从启动时刻开始、不在网格上：边界按网格计算，而不是「起点 + 间隔」
+      const boundaryMs = nextWindowBoundary(startMs, interval)
+      this.completed.push(this.closeWindow(millisToHrTime(boundaryMs)))
+      startMs = boundaryMs
+    }
   }
 
   /** 当前窗口内已累计的 Label 集合数（调试用） */

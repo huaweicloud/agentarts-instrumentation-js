@@ -129,7 +129,7 @@ console.log('written: ' + configPath + ' (' + (existed ? 'merged' : 'generated')
 const mergedOtel = config.otel
 if (mergedOtel && mergedOtel.agentarts_agentops_otel_agent_aom_enable === true) {
   const missing = ['agentarts_agentops_aom_exporter_endpoint', 'agentarts_agentops_aom_access_code',
-    'agentarts_agentops_aom_prometheus_id', 'agentarts_project_id'].filter((k) => !mergedOtel[k])
+    'agentarts_agentops_aom_prometheus_id', 'agentarts_project_id', 'agent_resource_id'].filter((k) => !mergedOtel[k])
   if (missing.length) console.log('WARN: AOM (metrics) is enabled but missing: ' + missing.join(', ') +
     '; the metrics channel stays disabled until they are set')
 }
@@ -370,7 +370,8 @@ Usage:
   .\dsh-agentarts-plugin.ps1 help
 
 Required when config.json does not exist (merge mode keeps existing fields):
-  -AgentId <id>          AgentArts agent resource ID
+  -AgentId <id>          AgentArts agent resource ID (also the resource_id label on
+                         metrics; required for AOM)
   -Endpoint <addr>       APM OTLP gRPC endpoint
   -Token <token>         APM authentication token
 
@@ -382,7 +383,7 @@ Optional:
                         agentarts_project_id label on metrics and the
                         gen_ai.project.id span attribute)
   -EnableAom             Turn on metrics (AOM) reporting. Requires the AOM
-                        parameters and -ProjectId when config.json is new; when
+                         parameters, -ProjectId and -AgentId when config.json is new; when
                         merging into an existing config.json, a warning is printed
                         if any of them is still missing afterwards.
   -AgentName <name>      Agent name (gen_ai.agent.name)

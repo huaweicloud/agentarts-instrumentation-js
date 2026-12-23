@@ -167,7 +167,7 @@ test("buildWindowMetrics：非 LLM 调用的 model_name 为空，TOOL / STEP 不
   assert.equal(tool.attributes[LABELS.modelName], "", "非 LLM 调用按空模型名聚合")
 })
 
-test("buildWindowMetrics：空闲周期对基础 Label 集合补 0（conversation_id / error_type 为空）", () => {
+test("buildWindowMetrics：空闲周期对基础 Label 集合补 0（conversation_id 为空；错误数不补 0）", () => {
   const aggregator = new CallMetricsAggregator({}, millisToHrTime(0))
   aggregator.record(llmEvent({})) // 登记 LLM/deepseek-v4
   const active = buildWindowMetrics(aggregator.takeWindow(millisToHrTime(60_000)), common, "hb-user")
@@ -177,7 +177,11 @@ test("buildWindowMetrics：空闲周期对基础 Label 集合补 0（conversatio
   for (const spanKind of ["AGENT", "TOOL", "STEP", "LLM"]) {
     const attrs = { span_kind: spanKind, conversation_id: "" }
     assert.equal(value(idle, METRIC_NAMES.callCount, attrs), 0)
-    assert.equal(value(idle, METRIC_NAMES.callErrors, { ...attrs, error_type: "" }), 0)
+    assert.equal(
+      points(idle, METRIC_NAMES.callErrors, attrs).length,
+      0,
+      `${spanKind} 空闲心跳不产出 genai_call_errors_count（没有失败调用时不补 0）`
+    )
     assert.equal(value(idle, METRIC_NAMES.durationSum, attrs), 0)
     assert.equal(value(idle, METRIC_NAMES.durationBucket, { ...attrs, le: "+Inf" }), 0)
     assert.equal(points(idle, METRIC_NAMES.durationBucket, attrs).length, 15)

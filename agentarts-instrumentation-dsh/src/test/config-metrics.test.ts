@@ -125,7 +125,7 @@ test("loadConfig：metrics 段与默认值浅合并", () => {
     assert.equal(config.metrics.maxConversationCardinality, 100, "未覆盖项取默认值")
     assert.equal(config.metrics.legacyMetrics, false)
     assert.equal(config.metrics.stateMetrics, true)
-    assert.equal(config.metrics.stateScope, "process")
+    assert.equal(config.metrics.stateScope, "system")
   })
 })
 
@@ -137,7 +137,7 @@ test("resolveMetricsSettings：缺省与非法取值回退默认值", () => {
     maxSeriesPerWindow: 2000,
     legacyMetrics: false,
     stateMetrics: true,
-    stateScope: "process"
+    stateScope: "system"
   })
   assert.deepEqual(
     resolveMetricsSettings({

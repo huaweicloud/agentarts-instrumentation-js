@@ -15,7 +15,7 @@ import type {
   ResourceMetrics
 } from "@opentelemetry/sdk-metrics"
 import { emptyResource } from "@opentelemetry/resources"
-import { nowHrTime } from "./aggregator.js"
+import { millisToHrTime, nowHrTime } from "./aggregator.js"
 import type { BaseLabelSet, SeriesAccumulator, WindowSnapshot } from "./aggregator.js"
 import type { StateMetricsSampler, StateSample } from "./state.js"
 import {
@@ -86,7 +86,11 @@ export interface GenaiMetricProducerOptions {
   commonLabels: CommonLabels
   /** 进程级用户标识：用于空闲心跳序列与状态类指标 */
   userId: string
-  aggregator: { takeWindow(endTime?: HrTime): WindowSnapshot }
+  /** 调用类指标累加器：采集时取走应导出的窗口（对齐模式下为已经结束的窗口） */
+  aggregator: {
+    takeWindowsForExport(nowMs?: number): WindowSnapshot[]
+    requestFinalWindow(): void
+  }
   scope?: { name: string; version?: string }
   /** 未提供时不上报状态类指标 */
   state?: StateMetricsSource
@@ -94,6 +98,8 @@ export interface GenaiMetricProducerOptions {
   onStateError?: (error: unknown) => void
   /** 未提供时不上报探针自监控指标 */
   probeExport?: ProbeExportCountersSource
+  /** 当前时刻（毫秒时间戳）的来源，默认取系统时间；测试时可注入固定时刻 */
+  now?: () => number
 }
 
 const INT = ValueType.INT
@@ -195,12 +201,13 @@ function accumulatorValues(series: SeriesAccumulator): SeriesValues {
 
 /**
  * 空闲心跳序列的取值：恒为 0。本周期增量由活动序列承载，心跳只用来区分「无数据」与「调用量为零」。
+ * 错误数不补 0：genai_call_errors_count 只在周期内出现失败调用时才上报（errors 为空表示不产出数据点），
+ * 这样空闲周期不会产生 error_type 为空的 0 值序列。
  */
 function heartbeatValues(): SeriesValues {
   return {
     count: 0,
-    // 空闲心跳的错误数恒为 0，error_type 取空串
-    errors: [["", 0]],
+    errors: [],
     durationSum: 0,
     durationBuckets: new Array<number>(CALL_DURATION_BUCKET_BOUNDARIES.length + 1).fill(0),
     ttftSum: 0,
@@ -219,7 +226,7 @@ function identityKey(identity: SeriesIdentity): string {
  * 把一个周期的快照构造成调用类指标（纯函数）。
  *
  * 有活动的 Label 集合按实际值上报；已登记的基础 Label 集合每周期固定上报 0，
- * 其中 conversation_id 与 error_type 取空串，user_id 取进程级用户标识。
+ * 其中 conversation_id 取空串，user_id 取进程级用户标识；genai_call_errors_count 不参与补 0。
  * 心跳与某条活动序列的 Label 完全相同时只保留活动序列：同一次导出里出现属性相同的两个数据点，
  * 后端会拒绝整批或任意取其一。
  */
@@ -406,7 +413,8 @@ interface PendingResend {
 }
 
 /**
- * 周期增量 Gauge 的 MetricProducer：每次 collect 取走累加器的当前窗口。
+ * 周期增量 Gauge 的 MetricProducer：每次 collect 取走累加器里已经结束的窗口
+ *（窗口边界与上报周期对齐；关闭时的最终导出再加上未满的当前窗口）。
  *
  * 导出失败的数据保留：导出器通过 settleUnsent() 交回一次导出中没有发送成功的数据块
  * （已按单次导出大小切好的 ResourceMetrics，保留各自原始的时间范围）。它们不会并入下一个窗口——
@@ -422,8 +430,8 @@ export class GenaiMetricProducer implements MetricProducer {
   private pending: PendingResend[] = []
   private resentWindows = 0
   private droppedWindows = 0
-  /** 最近一次交给导出器的窗口（导出器据此回传未发送成功的数据块） */
-  private issued: WindowSnapshot | null = null
+  /** 最近一次交给导出器的窗口（导出器据此回传未发送成功的数据块）；一次采集可能包含多个窗口 */
+  private issued: WindowSnapshot[] = []
   /** 最近一次丢弃待补发数据的原因 */
   private discardReason: string | null = null
   /** 上一次采集时的探针导出累计值：用于计算本周期的增量 */
@@ -440,7 +448,12 @@ export class GenaiMetricProducer implements MetricProducer {
 
   /** 最近一次交给导出器的窗口；导出包装层在调用 export 时取走引用，结束时连同未发送成功的数据块回传 */
   peekIssued(): WindowSnapshot | null {
-    return this.issued
+    return this.issued.length > 0 ? this.issued[this.issued.length - 1] : null
+  }
+
+  /** 关闭管线前的最终导出：下一次采集把未满的当前窗口也取走 */
+  requestFinalWindow(): void {
+    this.options.aggregator.requestFinalWindow()
   }
 
   /** 当前等待补发的单元数（每个单元对应一次失败的导出） */
@@ -607,14 +620,19 @@ export class GenaiMetricProducer implements MetricProducer {
   }
 
   async collect(): Promise<CollectionResult> {
-    const endTime = nowHrTime()
-    // 本次交给导出器的窗口：构造失败时据此把已取走的数据留给下一次重发
-    let issued: WindowSnapshot | null = null
+    const nowMs = (this.options.now ?? Date.now)()
+    const endTime = millisToHrTime(nowMs)
     try {
-      const snapshot = this.options.aggregator.takeWindow(endTime)
-      issued = snapshot
-      this.issued = snapshot
-      const metrics = buildWindowMetrics(snapshot, this.options.commonLabels, this.options.userId)
+      // 本次交给导出器的窗口：构造失败时据此把已取走的数据留给下一次重发。
+      // 对齐模式下只有已经结束的窗口才会被取走，每个窗口各自带原始的时间范围。
+      const windows = this.options.aggregator.takeWindowsForExport(nowMs)
+      this.issued = windows
+      const metrics: MetricData[] = []
+      for (const window of windows) {
+        metrics.push(...buildWindowMetrics(window, this.options.commonLabels, this.options.userId))
+      }
+      // 状态类与自监控指标是采集时刻的当前值 / 自上次采集以来的增量：时间范围从本次最早窗口的起点算起
+      const rangeStart = windows.length > 0 ? windows[0].startTime : this.startedAt
       const state = this.options.state
       if (state) {
         try {
@@ -636,7 +654,7 @@ export class GenaiMetricProducer implements MetricProducer {
       const probe = this.options.probeExport
       if (probe) {
         try {
-          metrics.push(...this.takeProbeExportMetrics(probe, snapshot.startTime, endTime))
+          metrics.push(...this.takeProbeExportMetrics(probe, rangeStart, endTime))
         } catch (error) {
           // 自监控指标同样只是附加信息：构造失败不能带走已取走的调用指标窗口
           this.options.onStateError?.(error)
@@ -652,7 +670,7 @@ export class GenaiMetricProducer implements MetricProducer {
       }
     } catch (error) {
       // 单次采集失败不能拖垮整条导出链路：返回空结果、上报错误，并保留已取走的窗口待重发
-      if (issued !== null) this.settle(issued, false)
+      for (const window of this.issued) this.settle(window, false)
       return {
         resourceMetrics: { resource: EMPTY_RESOURCE, scopeMetrics: [] },
         errors: [error]

@@ -18,6 +18,7 @@
     "config.example.json",
     "configure",
     "docs",
+    "CHANGELOG.md",
     "SECURITY-NOTES.md",
     "README.md",
     "LICENSE"

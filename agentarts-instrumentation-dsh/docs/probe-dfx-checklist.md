@@ -45,7 +45,7 @@ DSH 宿主进程
 │    └─ 初始化失败 → 回收已启动资源、保持惰性，DSH 主日志给出原因
 ├─ 数据面（宿主事件回调）
 │    ├─ coordinator.ts：session / turn / step / LLM / tool 生命周期 → EventRecord；映射失败回退（不丢事件）
-│    ├─ otel-reporter.ts：EventRecord → invoke_agent / react step / chat / execute_tool span
+│    ├─ otel/spans.ts：EventRecord → invoke_agent / react step / chat / execute_tool span（上报层入口 otel-reporter.ts）
 │    │    └─ content-limit.ts：内容属性按字符预算截断（保留最新内容，结构字段不动，结果仍是合法 JSON）
 │    └─ metrics/aggregator.ts：调用结束时即时累计（周期增量，双缓冲窗口，基数 / 序列 / 字节上限）
 ├─ 导出面（SDK 后台定时器）
@@ -66,7 +66,7 @@ DSH 宿主进程
 | 项 | 优先级 | 状态 | 说明与证据 |
 |---|---|---|---|
 | 延迟注入 | P0 | ✅ | cordis 按需加载插件；无可用配置时在创建日志、协调器与事件订阅之前直接返回，对未接入的 profile 零开销（`src/plugin.ts` 构造函数、`resolveReportingState`） |
-| 幂等 | P0 | ✅ | 同一模块内重复 `initOtel` 会先分离并关闭旧管线再重建，归属令牌保证旧实例的卸载不会关掉新管线；`shutdownOtel`、卸载函数、`adoptSession` 均幂等；`turn.ended` 防止重复上报；context manager 以 globalThis 标记防止重复注册（`src/otel-reporter.ts` `initOtel` / `shutdownOtel` / `ensureContextManager`） |
+| 幂等 | P0 | ✅ | 同一模块内重复 `initOtel` 会先分离并关闭旧管线再重建，归属令牌保证旧实例的卸载不会关掉新管线；`shutdownOtel`、卸载函数、`adoptSession` 均幂等；`turn.ended` 防止重复上报；context manager 以 globalThis 标记防止重复注册（`src/otel-reporter.ts` `initOtel`、`src/otel/shutdown.ts` `shutdownOtel`、`src/otel/trace.ts` `ensureContextManager`） |
 | 冲突检测 | P0 | ✅ | DSH 宿主无原生 OTLP 导出；探针只用私有 provider，不会与宿主或第三方 OTel 叠加；同一进程出现第二个探针实例时，新实例先调用旧实例登记的停止函数再接管（`src/plugin.ts` `PROBE_STOP_KEY`） |
 | 多进程 / 沙箱传播 | P0 | ✅ / ➖ | LLM 调用全部经过宿主 `llm/stream`，工具子进程不产生 LLM 调用，无需重新布防；子 agent 会话在同一进程内经 `parentSession` 识别；配置可完全由同名环境变量提供，不依赖父进程内存（`src/config.ts` `applyDirectEnvOverrides`） |
 | 失败不影响宿主 | P0 | ✅ | 构造函数整体兜底：初始化异常时回收已登记的监听与管线、插件保持惰性并输出原因；每个事件回调、LLM chunk、span 构建、指标记录各自捕获异常；LLM 流自身的错误原样抛回宿主，不吞错（`src/plugin.ts`、`src/coordinator.ts` `onSessionEvent`） |
@@ -139,18 +139,18 @@ DSH 宿主进程
 | 一键安装 / 卸载 / 回滚 | P0 | ✅ | `dsh plugin --profile <p> add / remove` 或插件市场；加载后输出 `plugin starting` / `plugin loaded successfully` / 通道 `initialized` 自检日志 |
 | 配置文档与示例 | P0 | ✅ | `config.example.json`（带注释的 JSONC）、`docs/接入指导.md`（参数表、环境变量、容器部署、常见问题、`health.json` 说明）、`docs/指标上报说明.md` |
 | 启动健康自检 | P0 | ✅ | 日志可确认插件已加载、通道已初始化、首轮导出成功；`health.json` 持续反映通道状态 |
-| 纯净环境端到端回归 | P0 | ✅ | `npm run e2e`（`scripts/e2e-smoke.mjs`）：在隔离 HOME 的全新子进程里加载真实的 `dist/plugin.mjs`，用环境变量配置双通道指向本地 OTLP gRPC 接收端，模拟一轮对话后卸载插件，断言调用链层级、span 属性、指标名与取值、鉴权 metadata、`health.json` 与日志脱敏。不需要凭据、不访问真实网络；平台侧是否入库仍需按接入指导手工验证一次 |
+| 纯净环境端到端回归 | P0 | ✅ | `npm run e2e`（`scripts/e2e-smoke.mjs`）：在隔离 HOME 的全新子进程里加载真实的 `dist/plugin.mjs`，用环境变量配置双通道指向本地 OTLP gRPC 接收端，模拟一轮对话后卸载插件，断言调用链层级、span 属性、指标名与取值、鉴权 metadata、`health.json` 与日志脱敏。第二轮按平台注入沙箱的方式设置 5 个项目维度环境变量，断言每个导出的 span 都带 `agentarts.*` 属性、与配置项产生的 `gen_ai.project.id` 互不覆盖、日志不记录变量值；第一轮不注入这些变量，断言 span 上不出现 `agentarts.*` 属性。不需要凭据、不访问真实网络；平台侧是否入库、真实沙箱是否注入了环境变量仍需按接入指导手工验证一次 |
 | 升级兼容 / 发布自动化 | P1 | ⚠️ | `scripts/release.mjs` 提供构建 → 产物漂移校验 → 测试 → 打包清单校验 → 市场索引的发布流水线；仓库 CI 仍是占位脚本 |
 
 ### H. 可测试性
 
 | 项 | 优先级 | 状态 | 说明与证据 |
 |---|---|---|---|
-| 单元测试覆盖 | P0 | ✅ | 265 个用例（`node --test`）：配置加载与校验、环境变量、配置文件监听（原子保存后重新建立监听、删除后重建自动恢复、重试用尽上报监听失效、解析错误描述不含配置原文）、导出重试与分批、调用链失败批次内存缓冲与补报、指标失败数据按块补发（保留原始时间范围、后端永久拒绝时丢弃并计数、关闭时补发、关闭时取消在途重试）、聚合与基数、producer、自监控指标、协调器口径、项目 ID span 属性（`gen_ai.project.id` 随配置写入事件与 span）、映射、脱敏、限频、投影回退、健康计数 |
+| 单元测试覆盖 | P0 | ✅ | 276 个用例（`node --test`）：配置加载与校验（含 AOM 必填项）、环境变量、配置文件监听（原子保存后重新建立监听、删除后重建自动恢复、重试用尽上报监听失效、解析错误描述不含配置原文）、导出重试与分批、调用链失败批次内存缓冲与补报、指标失败数据按块补发（保留原始时间范围、后端永久拒绝时丢弃并计数、关闭时补发、关闭时取消在途重试）、上报周期边界对齐 UTC 整分、聚合与基数、producer、自监控指标、协调器口径（含 LLM 重试成功不计步骤 / AGENT 失败）、项目 ID span 属性（`gen_ai.project.id` 随配置写入事件与 span）、映射、脱敏、限频、投影回退、健康计数 |
 | 故障注入测试 | P0 | ✅ | 已覆盖：导出失败 / 重试耗尽 / 重试后成功、导出器同步抛错（照常重试并计入健康计数）、导出器永不回调（不安排重试）、延迟失败（模拟导出超时）、分块导出中同步抛错（未发送的分块进入内存缓冲）、状态指标采样抛错、采集构造失败、畸形事件负载、关闭永不结束（按预算超时）与关闭抛异常（保留原始错误）、黑洞端点下宿主关闭预算（3s 内返回） |
 | 契约测试 | P0 | ✅ | 指标名、公共 Label、`le` 边界、`error_type` 受控枚举与失败码映射、span 公共属性都有断言 |
 | 安全测试 | P0 | ✅ | 断言 token / access code 不出现在日志文件、告警不回显凭据、CR / LF 被清理、端点 userinfo 脱敏 |
-| 端到端测试 | P0 | ✅ | `npm run e2e` 在纯净子进程中经真实 gRPC 验证 trace + metrics 双通道的导出内容（见 G4）；对真实 AgentArts 平台的入库验证仍为手工步骤 |
+| 端到端测试 | P0 | ✅ | `npm run e2e` 在纯净子进程中经真实 gRPC 验证 trace + metrics 双通道的导出内容，以及沙箱环境变量 → 项目维度属性的正反两个场景（见 G4）；对真实 AgentArts 平台的入库验证与真实沙箱的验证仍为手工步骤 |
 | 混沌 / 长稳 | P1 | ❌ | 没有断网、DNS 抖动、5xx、token 过期、SIGKILL 与内存 soak 测试 |
 | 多版本 CI 矩阵 | P1 | ❌ | CI 为占位脚本 |
 
@@ -158,11 +158,11 @@ DSH 宿主进程
 
 | 项 | 优先级 | 状态 | 说明与证据 |
 |---|---|---|---|
-| 分层解耦 | P0 | ✅ | 入口（plugin）→ 协调器（事件聚合）→ 映射（纯函数）→ 上报层（span / 导出）→ 指标层（聚合 / 产出 / 采样）→ 自监控（health），层间通过回调注入，协调器与指标层不依赖 OTel SDK |
+| 分层解耦 | P0 | ✅ | 入口（plugin）→ 协调器（事件聚合）→ 映射（纯函数）→ 上报层（span / 导出）→ 指标层（聚合 / 产出 / 采样）→ 自监控（health），层间通过回调注入，协调器与指标层不依赖 OTel SDK。上报层按 trace / 指标 / 关闭流程拆分为 `src/otel/` 下的 5 个模块（最大的 `metrics.ts` 约 920 行；拆分前 `otel-reporter.ts` 为 2719 行），模块间无循环依赖，`otel-reporter.ts` 只保留 `initOtel` 的编排与再导出 |
 | 注册机制 | P0 | ⚠️ | 协调器通过 `onTurnStart / onTurnComplete / onMetricEvent / onObserverError` 回调扩展；单框架探针没有框架适配注册表的需求 |
 | 语义常量集中 | P0 | ✅ | 指标名、Label、桶边界集中在 `src/metrics/types.ts`，失败码映射集中在 `src/metrics/error-type.ts`，配置键集中在 `src/config.ts` |
 | 文档同步 | P0 | ✅ | README、接入指导、指标上报说明、SECURITY-NOTES 与代码同步；本文档记录 DFX 现状 |
-| 版本化契约 / CHANGELOG | P1 | ❌ | 没有 CHANGELOG 与指标契约的版本化策略 |
+| 版本化契约 / CHANGELOG | P1 | ⚠️ | 已新增 `CHANGELOG.md`（Keep a Changelog 格式，回溯至 1.0.0-rc.1）：指标名、Label、`error_type` 口径的变化在「指标契约」小节按版本记录，候选版的验证状态单独列出；指标定义文档本身尚未标注版本 |
 
 ## 4. DSH 宿主接入适配要点
 
@@ -208,7 +208,9 @@ DSH 宿主进程
 - 初始化隔离、同进程冲突接管、卸载清理：[plugin.ts](../src/plugin.ts)
 - 配置加载、环境变量、启动校验、凭据输入校验：[config.ts](../src/config.ts)
 - 事件聚合与投影失败回退：[coordinator.ts](../src/coordinator.ts)、[mapping.ts](../src/mapping.ts)
-- 导出重试、按大小分批、导出超时对齐、关闭协调：[otel-reporter.ts](../src/otel-reporter.ts)
+- 导出重试、按大小分批、导出超时对齐、调用链补报：[trace.ts](../src/otel/trace.ts)、[pipeline.ts](../src/otel/pipeline.ts)（入口 [otel-reporter.ts](../src/otel-reporter.ts)）
+- EventRecord → span 层级构建：[spans.ts](../src/otel/spans.ts)
+- 关闭流程（宿主关闭预算、最终导出）：[shutdown.ts](../src/otel/shutdown.ts)
 - 周期增量聚合、基数 / 序列 / 字节上限、失败窗口合并：[aggregator.ts](../src/metrics/aggregator.ts)、[producer.ts](../src/metrics/producer.ts)
 - 自监控计数与健康快照：[health.ts](../src/health.ts)
 - 日志脱敏与告警限频：[logger.ts](../src/logger.ts)
@@ -233,7 +235,7 @@ DSH 宿主进程
 4. **过载降级**：按优先级丢弃（例如先丢低价值 span）或采样开关。
 5. **字段级 PII 策略**：在总开关与长度截断之外，提供按字段的 drop / redact 规则。
 6. **平台侧入库自动化**：端到端冒烟验证的是「数据按 OTLP 协议发出且结构正确」；对真实 AgentArts 平台的入库验证仍需凭据，目前是手工步骤。
-7. **制品签名 / SBOM、CHANGELOG 与指标契约版本化**。
+7. **制品签名 / SBOM、指标定义文档的版本标注**（CHANGELOG 与按版本记录的指标契约变化已补齐）。
 
 ## 9. 本次改动与验证
 
@@ -245,7 +247,7 @@ DSH 宿主进程
 | 自监控指标上报 | `GenaiMetricProducer` 的 `probeExport`：导出次数与导出失败次数按周期增量经 AOM 上报 |
 | 凭据强制脱敏、端点脱敏、告警限频 | `src/logger.ts`；协调器与上报层接入 |
 | 指标失败数据保留补发 | `GenaiMetricProducer.settleUnsent` / `takeResendChunks` 与 `createResendingMetricExport`：失败的数据块保留原始时间范围、逐块单独补发，部分成功只补发未成功的块；后端永久拒绝（`isPermanentMetricRejection`）的数据直接丢弃并计数 |
-| 调用链失败批次内存缓冲与补报 | `src/export-resend.ts`；`createBufferedTraceExport`（`otel-reporter.ts`） |
+| 调用链失败批次内存缓冲与补报 | `src/export-resend.ts`；`createBufferedTraceExport`（`src/otel/trace.ts`） |
 | 单窗口序列总数上限、Label 字节上限 | `CallMetricsAggregator`（新配置键 `metrics.maxSeriesPerWindow`） |
 | 初始化失败隔离、重复初始化保护、同进程冲突接管 | `src/plugin.ts`、`initOtel` / `shutdownOtel` 的归属令牌；`shutdownOtel` 在 await 之后只使用关闭开始时捕获的引用，不再清掉新管线的 producer |
 | 投影失败回退 | `src/mapping.ts` 对畸形输入设防 |

@@ -8,6 +8,11 @@
 //      用环境变量配置 APM / AOM 两路通道指向本地接收端，模拟一轮对话后卸载插件；
 //   3. 解码收到的 OTLP protobuf：断言调用链层级（invoke_agent → react step → chat / execute_tool）、
 //      关键 span 属性、指标名与取值、鉴权 metadata，以及 health.json 的计数。
+//   4. 再跑一遍「沙箱环境变量」场景：按 AgentArts 平台注入运行沙箱的方式设置 5 个项目维度
+//      环境变量（AGENT_VERSION、AGENTARTS_*），断言每一个导出的 span 都带 agentarts.* 属性、
+//      取值与环境变量一致、日志不记录变量值；第一轮不注入这些变量，断言 span 上不出现 agentarts.* 属性。
+//      这是「沙箱环境变量 → 项目维度属性」在构建产物级（真实 gRPC 导出）上的验证；
+//      对真实沙箱与平台入库的验证仍需按接入指导手工完成一次。
 //
 // 用法（在 agentarts-instrumentation-dsh 目录下）：
 //   npm run build && npm run e2e          # 或 node scripts/e2e-smoke.mjs
@@ -29,6 +34,26 @@ const ok = (message) => console.log(`  ok   ${message}`)
 const fail = (message) => {
   console.error(`  FAIL ${message}`)
   process.exitCode = 1
+}
+
+/**
+ * 模拟 AgentArts 平台注入运行沙箱的项目维度环境变量。
+ * 变量名与 span attribute key 的对应关系是与平台约定的契约（src/project-attributes.ts），
+ * 这里独立再写一份，契约被误改时冒烟会失败。
+ */
+const SANDBOX_PROJECT_ENV = {
+  AGENT_VERSION: "e2e-agent-1.2.3",
+  AGENTARTS_PROJECT_ID: "e2e-sandbox-project",
+  AGENTARTS_WORKSPACE_ID: "e2e-sandbox-workspace",
+  AGENTARTS_USER_ID: "e2e-sandbox-user",
+  AGENTARTS_CHANNEL_ID: "e2e-sandbox-channel"
+}
+const SANDBOX_ENV_TO_ATTRIBUTE = {
+  AGENT_VERSION: "agentarts.agent.version",
+  AGENTARTS_PROJECT_ID: "agentarts.project.id",
+  AGENTARTS_WORKSPACE_ID: "agentarts.workspace.id",
+  AGENTARTS_USER_ID: "agentarts.user.id",
+  AGENTARTS_CHANNEL_ID: "agentarts.channel.id"
 }
 
 // ── 1. 本地 OTLP gRPC 接收端 ───────────────────────────────────────────────
@@ -91,7 +116,11 @@ async function startReceiver() {
 }
 
 // ── 2. 子进程：隔离 HOME + 环境变量配置 ────────────────────────────────────
-function runHarness(port, home) {
+/**
+ * projectEnv：模拟沙箱注入的项目维度环境变量；不传则不注入（沙箱未设置这些变量的情况）。
+ * configJson：写入隔离 HOME 的 config.json（合并到环境变量配置之上）。
+ */
+function runHarness(port, home, { projectEnv = {}, configJson } = {}) {
   const endpoint = `http://127.0.0.1:${port}`
   const env = {
     ...process.env,
@@ -109,9 +138,16 @@ function runHarness(port, home) {
     agent_resource_id: "agent-e2e",
     exportIntervalSeconds: "10"
   }
-  // 父进程里可能设置了同名变量，显式删掉避免干扰
+  // 父进程里可能设置了同名变量（包括开发机上模拟的沙箱变量），显式删掉避免干扰
   for (const key of Object.keys(env)) {
-    if (key.startsWith("AGENTARTS_") || key === "OTEL_BSP_MAX_EXPORT_BATCH_SIZE") delete env[key]
+    if (key.startsWith("AGENTARTS_") || key === "AGENT_VERSION" || key === "OTEL_BSP_MAX_EXPORT_BATCH_SIZE")
+      delete env[key]
+  }
+  Object.assign(env, projectEnv)
+  if (configJson) {
+    const configDir = path.join(home, ".dsh", "plugins", "agentarts-instrumentation-dsh")
+    fs.mkdirSync(configDir, { recursive: true })
+    fs.writeFileSync(path.join(configDir, "config.json"), JSON.stringify(configJson, null, 2))
   }
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [HARNESS], { cwd: PKG_DIR, env, stdio: ["ignore", "pipe", "pipe"] })
@@ -249,6 +285,19 @@ function decodeMetrics(buffer) {
 }
 
 // ── 断言 ───────────────────────────────────────────────────────────────────
+/** 读取隔离 HOME 下插件日志目录的全部文本 */
+function readPluginLogs(home) {
+  const logDir = path.join(home, ".dsh", "plugins", "agentarts-instrumentation-dsh", "data", "logs")
+  if (!fs.existsSync(logDir)) return ""
+  return fs
+    .readdirSync(logDir)
+    .flatMap((file) => fs.readFileSync(path.join(logDir, file), "utf8"))
+    .join("\n")
+}
+
+/** span 上的项目维度属性键（agentarts.*） */
+const projectAttributeKeys = (span) => Object.keys(span.attributes).filter((key) => key.startsWith("agentarts."))
+
 function main() {
   console.log("== DSH 探针端到端冒烟 ==")
   if (!fs.existsSync(BUNDLE)) {
@@ -257,14 +306,15 @@ function main() {
   }
 
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-e2e-home-"))
+  const homes = [home]
   let receiver
   run()
     .then(() => receiver.stop())
-    .then(() => fs.rmSync(home, { recursive: true, force: true }))
+    .then(() => homes.forEach((dir) => fs.rmSync(dir, { recursive: true, force: true })))
     .catch((error) => {
       fail(`执行异常：${error && error.stack ? error.stack : error}`)
       if (receiver) receiver.stop()
-      fs.rmSync(home, { recursive: true, force: true })
+      homes.forEach((dir) => fs.rmSync(dir, { recursive: true, force: true }))
     })
 
   async function run() {
@@ -318,6 +368,10 @@ function main() {
     if (traceAuth.length > 0 && traceAuth.every((value) => value && value[0] === "e2e-apm-token-000000"))
       ok("调用链请求携带 authentication metadata")
     else fail(`调用链请求的 authentication metadata 不符：${JSON.stringify(traceAuth)}`)
+    // 沙箱没有注入项目维度环境变量时：不写空属性，span 上不出现任何 agentarts.*
+    const withProjectAttrs = spans.filter((span) => projectAttributeKeys(span).length > 0)
+    if (spans.length > 0 && withProjectAttrs.length === 0) ok("未注入沙箱环境变量时 span 不带 agentarts.* 属性")
+    else fail(`未注入沙箱环境变量，却有 ${withProjectAttrs.length} 个 span 带了 agentarts.* 属性`)
 
     // 指标
     const points = metricRequests.flatMap((request) => decodeMetrics(request.bytes))
@@ -325,7 +379,6 @@ function main() {
     ok(`收到 ${metricRequests.length} 次指标导出，共 ${points.length} 个数据点：${metricNames.join(", ")}`)
     const expectedMetrics = [
       "genai_call_count",
-      "genai_call_errors_count",
       "genai_call_duration_seconds_bucket",
       "genai_call_duration_seconds_sum",
       "genai_time_to_first_token_seconds_bucket",
@@ -338,6 +391,10 @@ function main() {
       if (metricNames.includes(name)) ok(`指标 ${name}`)
       else fail(`缺少指标 ${name}`)
     }
+    // 本轮对话没有失败调用：genai_call_errors_count 只在有失败时上报，空闲心跳也不为它补 0
+    const errorPoints = points.filter((point) => point.name === "genai_call_errors_count")
+    if (errorPoints.length === 0) ok("没有失败调用时不产出 genai_call_errors_count（心跳不补 0）")
+    else fail(`没有失败调用却产出了 ${errorPoints.length} 个 genai_call_errors_count 数据点`)
     const callCount = (spanKind) =>
       points.filter((point) => point.name === "genai_call_count" && point.attributes.span_kind === spanKind)
     for (const [spanKind, expected] of [
@@ -380,10 +437,79 @@ function main() {
       else fail(`health.json 的指标计数不符：${JSON.stringify(health.channels.metrics)}`)
     } else fail(`未生成 ${healthPath}`)
 
-    const logDir = path.join(home, ".dsh", "plugins", "agentarts-instrumentation-dsh", "data", "logs")
-    const logs = fs.existsSync(logDir) ? fs.readdirSync(logDir).flatMap((file) => fs.readFileSync(path.join(logDir, file), "utf8")) : ""
+    const logs = readPluginLogs(home)
     if (!logs.includes("e2e-apm-token-000000") && !logs.includes("e2e-aom-access-code")) ok("插件日志中没有出现凭据")
     else fail("插件日志中出现了凭据明文")
+
+    // ── 沙箱环境变量 → 项目维度属性（第二轮，隔离 HOME，注入 5 个变量） ──────────
+    const traceMark = traceRequests.length
+    const metricMark = metricRequests.length
+    const sandboxHome = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-e2e-sandbox-"))
+    homes.push(sandboxHome)
+    // 配置项 agentarts_project_id 写在隔离 HOME 的 config.json 里，而不是同名环境变量：
+    // Windows 的环境块不区分大小写，agentarts_project_id 与沙箱注入的 AGENTARTS_PROJECT_ID
+    // 同时放进环境变量时只有一个能传给子进程（Node 按字典序保留第一个）。
+    const sandboxChild = await runHarness(receiver.port, sandboxHome, {
+      projectEnv: SANDBOX_PROJECT_ENV,
+      configJson: { otel: { agentarts_project_id: "project-e2e" } }
+    })
+    if (sandboxChild.code !== 0) {
+      fail(`沙箱场景子进程退出码 ${sandboxChild.code}${sandboxChild.signal ? `（信号 ${sandboxChild.signal}）` : ""}`)
+      if (sandboxChild.stderr.trim()) console.error(sandboxChild.stderr.trim())
+      return
+    }
+    const sandboxSpans = traceRequests.slice(traceMark).flatMap((request) => decodeSpans(request.bytes))
+    const sandboxRoot = sandboxSpans.find((span) => span.name === "invoke_agent dsh_agent")
+    const sandboxStep = sandboxSpans.find((span) => span.name === "react step")
+    const sandboxChat = sandboxSpans.find((span) => span.name === "chat e2e-model")
+    const sandboxTool = sandboxSpans.find((span) => span.name === "execute_tool e2e-tool")
+    if (sandboxRoot && sandboxStep && sandboxChat && sandboxTool)
+      ok(`沙箱场景：收到 ${sandboxSpans.length} 个 span（invoke_agent / react step / chat / execute_tool 齐全）`)
+    else {
+      fail(`沙箱场景的调用链层级不完整：${sandboxSpans.map((span) => span.name).join(" | ") || "(没有收到 span)"}`)
+      return
+    }
+    // 根 span、各级子 span 必须全部携带 5 个属性，取值与注入的环境变量一致
+    for (const [envName, attributeKey] of Object.entries(SANDBOX_ENV_TO_ATTRIBUTE)) {
+      const mismatched = sandboxSpans.filter((span) => span.attributes[attributeKey] !== SANDBOX_PROJECT_ENV[envName])
+      if (mismatched.length === 0) ok(`每个 span 都带 ${attributeKey}`)
+      else
+        fail(
+          `${attributeKey} 在 ${mismatched.length}/${sandboxSpans.length} 个 span 上缺失或取值不符（期望 ${SANDBOX_PROJECT_ENV[envName]}）`
+        )
+    }
+    // agentarts.project.id（沙箱环境变量）与 gen_ai.project.id（配置项）是两个独立属性
+    if (
+      sandboxRoot.attributes["agentarts.project.id"] === SANDBOX_PROJECT_ENV.AGENTARTS_PROJECT_ID &&
+      sandboxRoot.attributes["gen_ai.project.id"] === "project-e2e"
+    )
+      ok("agentarts.project.id（沙箱环境变量）与 gen_ai.project.id（配置项）各自上报、互不覆盖")
+    else
+      fail(
+        `项目 ID 属性不符：agentarts.project.id=${JSON.stringify(
+          sandboxRoot.attributes["agentarts.project.id"]
+        )} gen_ai.project.id=${JSON.stringify(sandboxRoot.attributes["gen_ai.project.id"])}`
+      )
+    // 沙箱注入的 AGENTARTS_PROJECT_ID 不会被当成本插件的配置项 agentarts_project_id：
+    // AOM 请求的 projectid 头仍然取自配置项
+    const sandboxMetricMeta = metricRequests.slice(metricMark).at(-1)?.metadata
+    if (sandboxMetricMeta && sandboxMetricMeta.projectid?.[0] === "project-e2e")
+      ok("沙箱场景：AOM 请求的 projectid 取自配置项 agentarts_project_id，而不是沙箱环境变量")
+    else fail(`沙箱场景的 AOM metadata 不符：${JSON.stringify(sandboxMetricMeta)}`)
+    // 日志只记录已读到的属性键名与缺失的变量名，不记录环境变量的值
+    const sandboxLogs = readPluginLogs(sandboxHome)
+    const attributeLine = sandboxLogs.split("\n").findLast((line) => line.includes("project span attributes:"))
+    const expectedPresent = Object.values(SANDBOX_ENV_TO_ATTRIBUTE)
+    if (
+      attributeLine &&
+      expectedPresent.every((key) => attributeLine.includes(`"${key}"`)) &&
+      attributeLine.includes('"missingEnv":[]')
+    )
+      ok("插件日志的 project span attributes 行：5 个属性均已读到、没有缺失的变量")
+    else fail(`插件日志的 project span attributes 行不符：${attributeLine ?? "(没有这一行)"}`)
+    const leakedValues = Object.values(SANDBOX_PROJECT_ENV).filter((value) => sandboxLogs.includes(value))
+    if (leakedValues.length === 0) ok("插件日志没有出现沙箱环境变量的值")
+    else fail(`插件日志中出现了沙箱环境变量的值：${leakedValues.join(", ")}`)
   }
 }
 

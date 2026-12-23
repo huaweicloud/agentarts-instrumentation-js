@@ -1,9 +1,9 @@
 // 状态类指标采样：CPU / 内存使用率（当前值，不做窗口求和）。
 //
 // 口径可配置（metrics.stateScope）：
-// - process（默认）：DSH 进程自身。CPU 为进程占用的 CPU 时间占整机全部核心的比例，
+// - system（默认）：整机 CPU / 内存使用率。
+// - process：DSH 进程自身。CPU 为进程占用的 CPU 时间占整机全部核心的比例，
 //   内存为进程 RSS 占整机总内存的比例。
-// - system：整机 CPU / 内存使用率。
 //
 // Node.js 没有跨平台的系统网络字节数 API，DSH 也没有知识库概念，因此
 // agent_network_io_bytes_interval 与 knowledge_base_remaining_capacity_bytes 不上报。

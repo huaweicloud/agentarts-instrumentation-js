@@ -38,7 +38,7 @@ const DEFAULT_CONFIG = {
     maxSeriesPerWindow: 2000, // 单个上报周期内的序列总数上限，超限的新序列折叠到 other（0 表示不限制）
     legacyMetrics: false, // 过渡期双发旧的累计型指标（gen_ai.* / gen_ai_*）
     stateMetrics: true, // 上报状态类指标（活跃会话、实例数、CPU、内存）
-    stateScope: "process" // CPU / 内存口径：process（DSH 进程）| system（整机）
+    stateScope: "system" // CPU / 内存口径：system（整机，默认）| process（DSH 进程）
   }
 }
 
@@ -522,8 +522,10 @@ export function resolveReportingState(config: Record<string, any> | undefined): 
   if (apmWanted && !apmEnabled) missing.push("APM (endpoint + token)")
 
   const aomWanted = otel.agentarts_agentops_otel_agent_aom_enable === true
-  // agentarts_project_id 既是 AOM 的 gRPC projectid 头，也是指标的必填公共 Label
-  // （agentarts_project_id），缺失时数据无法归属项目，因此与端点/凭证同样视为必填。
+  // 开启 AOM 时，除端点与凭证外还有两项必填：
+  // - agentarts_project_id 既是 AOM 的 gRPC projectid 头，也是指标的必填公共 Label
+  //   （agentarts_project_id），缺失时数据无法归属项目；
+  // - agent_resource_id 是指标的必填公共 Label resource_id，缺失时数据无法按智能体资源聚合。
   const aomEnabled =
     aomWanted &&
     typeof otel.agentarts_agentops_aom_exporter_endpoint === "string" &&
@@ -533,8 +535,12 @@ export function resolveReportingState(config: Record<string, any> | undefined): 
     typeof otel.agentarts_agentops_aom_prometheus_id === "string" &&
     otel.agentarts_agentops_aom_prometheus_id !== "" &&
     typeof otel.agentarts_project_id === "string" &&
-    otel.agentarts_project_id !== ""
-  if (aomWanted && !aomEnabled) missing.push("AOM (endpoint + access code + prometheus id + project id)")
+    otel.agentarts_project_id !== "" &&
+    typeof otel.agent_resource_id === "string" &&
+    otel.agent_resource_id !== ""
+  if (aomWanted && !aomEnabled) {
+    missing.push("AOM (endpoint + access code + prometheus id + project id + resource id)")
+  }
 
   const enabled = config?.enabled !== false
   return { apmEnabled, aomEnabled, ready: enabled && (apmEnabled || aomEnabled), missing }
@@ -855,8 +861,7 @@ export function validateConfig(config: Record<string, any>): ConfigIssue[] {
     if (!otel.agentarts_agentops_aom_exporter_endpoint) missing.push("agentarts_agentops_aom_exporter_endpoint")
     if (!otel.agentarts_agentops_aom_prometheus_id) missing.push("agentarts_agentops_aom_prometheus_id")
     if (!otel.agentarts_project_id) missing.push("agentarts_project_id")
-    // resource_id 是指标的必填公共 Label；未配置时 service.name 回退 AgentArts.default.default，
-    // 指标仍可上报但无法按智能体资源聚合，因此只告警不阻止
+    // resource_id 是指标的必填公共 Label：开启 AOM 时必填，未配置时指标通道不会启用
     if (!otel.agent_resource_id) missing.push("agent_resource_id")
     if (missing.length > 0) {
       issues.push({
