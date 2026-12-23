@@ -5,8 +5,8 @@
 // - 开启窗口对齐（windowIntervalMillis）时，周期边界固定为自 Unix 纪元（UTC）起的等间隔时刻
 //   （整除 60 秒的间隔即整分），采集只取走已经结束的窗口：定时器的抖动只影响窗口何时发出，
 //   不影响窗口的时间范围，相邻周期不会重复或遗漏。
-// - 空闲周期对「基础 Label 集合」补 0，用于区分「无数据」与「调用量为零」
-//   （genai_call_errors_count 除外，只在周期内出现失败调用时上报，见 producer.ts）。
+// - 空闲周期对「基础 Label 集合」补一条 genai_call_count = 0 的心跳，用于区分「无数据」与「调用量为零」；
+//   其余指标（错误数、耗时、TTFT、Token）不补 0，只在周期内有调用时上报（见 producer.ts）。
 // - conversation_id / user_id 设基数上限，超限归并为 other，避免时间序列数随会话量膨胀。
 // - 另有两道硬上限：单窗口序列总数上限（maxSeriesPerWindow）与 Label 取值的字节上限
 //   （maxLabelValueBytes），保证任何输入下窗口内存都有界。
@@ -145,7 +145,7 @@ export interface SeriesAccumulator extends SeriesIdentity {
 
 /**
  * 空闲心跳使用的基础 Label 集合：公共 Label + span_kind（LLM 再加 model_name），
- * 其中 conversation_id 取空串。每个周期固定上报（空闲为 0）。
+ * 其中 conversation_id 取空串。每个周期固定为 genai_call_count 上报一条心跳（空闲为 0）。
  */
 export interface BaseLabelSet {
   spanKind: SpanKind

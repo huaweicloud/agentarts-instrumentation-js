@@ -117,7 +117,7 @@ if (!existed) {
       agentarts_agentops_apm_token: '', agentarts_agentops_apm_exporter_endpoint: '',
       agentarts_agentops_aom_access_code: '', agentarts_agentops_aom_exporter_endpoint: '', agentarts_agentops_aom_prometheus_id: '' },
     metrics: { exportIntervalSeconds: 60, maxConversationCardinality: 100, maxUserCardinality: 100,
-      legacyMetrics: false, stateMetrics: true, stateScope: 'process' }
+      legacyMetrics: false, stateMetrics: true, stateScope: 'system' }
   }
   const merged = JSON.parse(JSON.stringify(defaults))
   deepMerge(merged, JSON.parse(JSON.stringify(updates)))
@@ -332,7 +332,7 @@ function Invoke-Status {
             Write-Host ("project id   : {0}" -f $(if ($otel.agentarts_project_id) { "(set, " + $otel.agentarts_project_id.Length + " chars)" } else { "(not set)" }))
             $metrics = $cfg.metrics
             if ($metrics) {
-                Write-Host ("metrics      : interval={0}s scope={1} legacy={2} state={3}" -f $(if ($metrics.exportIntervalSeconds) { $metrics.exportIntervalSeconds } else { 60 }), $(if ($metrics.stateScope) { $metrics.stateScope } else { "process" }), $(if ($metrics.legacyMetrics -eq $true) { "on" } else { "off" }), $(if ($metrics.stateMetrics -eq $false) { "off" } else { "on" }))
+                Write-Host ("metrics      : interval={0}s scope={1} legacy={2} state={3}" -f $(if ($metrics.exportIntervalSeconds) { $metrics.exportIntervalSeconds } else { 60 }), $(if ($metrics.stateScope) { $metrics.stateScope } else { "system" }), $(if ($metrics.legacyMetrics -eq $true) { "on" } else { "off" }), $(if ($metrics.stateMetrics -eq $false) { "off" } else { "on" }))
             }
         }
     } else {
@@ -380,16 +380,16 @@ Optional:
   -AomAccessCode <code>  AOM access code (required for AOM)
   -AomPrometheusId <id>  AOM Prometheus instance ID (required for AOM)
   -ProjectId <id>        AgentArts project ID (required for AOM; also the
-                        agentarts_project_id label on metrics and the
-                        gen_ai.project.id span attribute)
+                         agentarts_project_id label on metrics and the
+                         gen_ai.project.id span attribute)
   -EnableAom             Turn on metrics (AOM) reporting. Requires the AOM
                          parameters, -ProjectId and -AgentId when config.json is new; when
-                        merging into an existing config.json, a warning is printed
-                        if any of them is still missing afterwards.
+                         merging into an existing config.json, a warning is printed
+                         if any of them is still missing afterwards.
   -AgentName <name>      Agent name (gen_ai.agent.name)
   -ResourceType <type>   Resource type: agent (default) | deepseekharness |
                          multiagents | workflow
-  -UserId <id>                    User identifier (user.id; hostname when empty)
+  -UserId <id>           User identifier (user.id; hostname when empty)
   -LinkSubagentTrace <true|false>       Link subagent traces to the parent trace
   -CaptureMessageContent <true|false>   Report conversation content: messages, system
                                         instructions, tool arguments and results

@@ -24,7 +24,7 @@ import type { TurnEventRecord } from "../coordinator.js"
 /** 平台注入运行沙箱的 5 个环境变量（测试样例值） */
 const SANDBOX_ENV = {
   AGENT_VERSION: "1.4.0",
-  AGENTARTS_PROJECT_ID: "project-1",
+  AGENTARTS_AGENT_PROJECT_ID: "project-1",
   AGENTARTS_WORKSPACE_ID: "workspace-1",
   AGENTARTS_USER_ID: "user-1",
   AGENTARTS_CHANNEL_ID: "channel-1"
@@ -150,7 +150,7 @@ function memoryProvider(attributes: Readonly<Record<string, string>>) {
 test("环境变量与 span attribute key 的映射符合平台约定", () => {
   assert.deepEqual(PROJECT_ATTRIBUTE_ENV_KEYS, {
     AGENT_VERSION: "agentarts.agent.version",
-    AGENTARTS_PROJECT_ID: "agentarts.project.id",
+    AGENTARTS_AGENT_PROJECT_ID: "agentarts.project.id",
     AGENTARTS_WORKSPACE_ID: "agentarts.workspace.id",
     AGENTARTS_USER_ID: "agentarts.user.id",
     AGENTARTS_CHANNEL_ID: "agentarts.channel.id"
@@ -168,13 +168,13 @@ test("resolveProjectSpanAttributes：5 个环境变量全部写入对应属性�
 test("resolveProjectSpanAttributes：未设置或空白的环境变量不写空属性，并列入 missingEnv", () => {
   const { attributes, missingEnv } = resolveProjectSpanAttributes({
     AGENT_VERSION: "1.4.0",
-    AGENTARTS_PROJECT_ID: "",
+    AGENTARTS_AGENT_PROJECT_ID: "",
     AGENTARTS_WORKSPACE_ID: "   "
     // AGENTARTS_USER_ID / AGENTARTS_CHANNEL_ID 未设置
   })
   assert.deepEqual(attributes, { "agentarts.agent.version": "1.4.0" })
   assert.deepEqual(missingEnv, [
-    "AGENTARTS_PROJECT_ID",
+    "AGENTARTS_AGENT_PROJECT_ID",
     "AGENTARTS_WORKSPACE_ID",
     "AGENTARTS_USER_ID",
     "AGENTARTS_CHANNEL_ID"
@@ -193,15 +193,16 @@ test("resolveProjectSpanAttributes：缺省读取 process.env", async () => {
 test("resolveProjectSpanAttributes：非字符串的取值按缺失处理，不抛异常", () => {
   const { attributes, missingEnv } = resolveProjectSpanAttributes({
     AGENT_VERSION: "1.4.0",
-    AGENTARTS_PROJECT_ID: 123 as unknown as string,
+    AGENTARTS_AGENT_PROJECT_ID: 123 as unknown as string,
     AGENTARTS_USER_ID: null as unknown as string
   })
   assert.deepEqual(attributes, { "agentarts.agent.version": "1.4.0" })
-  assert.deepEqual(missingEnv, ["AGENTARTS_PROJECT_ID", "AGENTARTS_WORKSPACE_ID", "AGENTARTS_USER_ID", "AGENTARTS_CHANNEL_ID"])
+  assert.deepEqual(missingEnv, ["AGENTARTS_AGENT_PROJECT_ID", "AGENTARTS_WORKSPACE_ID", "AGENTARTS_USER_ID", "AGENTARTS_CHANNEL_ID"])
 })
 
-test("resolveProjectSpanAttributes：变量名按大小写精确匹配，配置项 agentarts_project_id 不会被当作 AGENTARTS_PROJECT_ID", () => {
-  // 模拟 Windows 的 process.env：属性访问不区分大小写，但变量名保留原始大小写
+test("resolveProjectSpanAttributes：配置项 agentarts_project_id 不会被当作沙箱变量 AGENTARTS_AGENT_PROJECT_ID", () => {
+  // 模拟 Windows 的 process.env：属性访问不区分大小写，但变量名保留原始大小写。
+  // 沙箱变量与配置键名字不同，在这样不区分大小写的环境里也不会混淆
   const windowsLikeEnv = new Proxy<Record<string, string>>(
     { agentarts_project_id: "config-project" },
     {
@@ -214,7 +215,13 @@ test("resolveProjectSpanAttributes：变量名按大小写精确匹配，配置�
   )
   const { attributes, missingEnv } = resolveProjectSpanAttributes(windowsLikeEnv)
   assert.deepEqual(attributes, {})
-  assert.equal(missingEnv.includes("AGENTARTS_PROJECT_ID"), true, "沙箱变量未注入时应记为缺失")
+  assert.equal(missingEnv.includes("AGENTARTS_AGENT_PROJECT_ID"), true, "沙箱变量未注入时应记为缺失")
+})
+
+test("resolveProjectSpanAttributes：旧变量名 AGENTARTS_PROJECT_ID 不再读取（已改名为 AGENTARTS_AGENT_PROJECT_ID）", () => {
+  const { attributes, missingEnv } = resolveProjectSpanAttributes({ AGENTARTS_PROJECT_ID: "old-name" })
+  assert.deepEqual(attributes, {}, "旧变量名不应写入 agentarts.project.id")
+  assert.equal(missingEnv.includes("AGENTARTS_AGENT_PROJECT_ID"), true, "新变量名未注入时应记为缺失")
 })
 
 test("resolveProjectSpanAttributesSafely：解析抛异常时退化为不注入任何属性，并通过 onError 上报", () => {
@@ -364,7 +371,7 @@ test("initOtel 初始化日志只记录属性键名与缺失变量名，不写�
   // 取值足够独特，避免与日志中的其他内容（版本号、端点等）偶然重合
   const markerEnv = {
     AGENT_VERSION: "LOGVALUE-VERSION-5d1e7b",
-    AGENTARTS_PROJECT_ID: "LOGVALUE-PROJECT-9f3c1a",
+    AGENTARTS_AGENT_PROJECT_ID: "LOGVALUE-PROJECT-9f3c1a",
     AGENTARTS_WORKSPACE_ID: "LOGVALUE-WORKSPACE-c4a82d",
     AGENTARTS_USER_ID: "LOGVALUE-USER-e7b60f",
     AGENTARTS_CHANNEL_ID: "LOGVALUE-CHANNEL-2a9d53"
@@ -395,7 +402,7 @@ test("initOtel 初始化日志只记录属性键名与缺失变量名，不写�
     // 不落日志只针对日志：变量值仍应完整写入 span
     const root = exporter.exported.find((span) => span.name === "invoke_agent agent-a")
     assert.ok(root, "应导出 root span")
-    assert.equal(root!.attributes["agentarts.project.id"], markerEnv.AGENTARTS_PROJECT_ID)
+    assert.equal(root!.attributes["agentarts.project.id"], markerEnv.AGENTARTS_AGENT_PROJECT_ID)
     assert.equal(root!.attributes["agentarts.user.id"], markerEnv.AGENTARTS_USER_ID)
   } finally {
     fs.rmSync(logsDir, { recursive: true, force: true })

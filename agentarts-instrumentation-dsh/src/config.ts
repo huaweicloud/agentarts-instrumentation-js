@@ -284,9 +284,10 @@ export function expandEnvPlaceholders(value: any, missing: Set<string> = new Set
  * 按大小写精确匹配读取环境变量。
  *
  * Windows 上 process.env 的属性访问不区分大小写：读取 agentarts_project_id 也能读到
- * AGENTARTS_PROJECT_ID。两者含义不同——前者是本插件"同名环境变量覆盖配置项"的配置键
- * （AOM 的 projectid），后者是平台注入沙箱的项目标识（写入 span 属性 agentarts.project.id）。
- * Object.keys 保留环境块里的原始大小写，据此做精确匹配，使各平台行为与 Linux 一致。
+ * Agentarts_Project_Id 这类仅大小写不同的变量。配置键的"同名环境变量覆盖配置项"只应命中
+ * 大小写完全一致的变量（例如 agentarts_project_id 是 AOM projectid 的配置键），否则各平台
+ * 行为不一致。Object.keys 保留环境块里的原始大小写，据此做精确匹配，使 Windows 与 Linux 一致。
+ * 沙箱环境变量（如 AGENTARTS_AGENT_PROJECT_ID）按同样的规则读取。
  */
 export function readEnvExact(
   name: string,

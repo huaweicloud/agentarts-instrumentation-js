@@ -44079,7 +44079,7 @@ var import_exporter_trace_otlp_grpc = __toESM(require_src12(), 1);
 // src/project-attributes.ts
 var PROJECT_ATTRIBUTE_ENV_KEYS = {
   AGENT_VERSION: "agentarts.agent.version",
-  AGENTARTS_PROJECT_ID: "agentarts.project.id",
+  AGENTARTS_AGENT_PROJECT_ID: "agentarts.project.id",
   AGENTARTS_WORKSPACE_ID: "agentarts.workspace.id",
   AGENTARTS_USER_ID: "agentarts.user.id",
   AGENTARTS_CHANNEL_ID: "agentarts.channel.id"
@@ -45119,20 +45119,11 @@ function accumulatorValues(series) {
     outputTokens: series.outputTokens
   };
 }
-function heartbeatValues() {
-  return {
-    count: 0,
-    errors: [],
-    durationSum: 0,
-    durationBuckets: new Array(CALL_DURATION_BUCKET_BOUNDARIES.length + 1).fill(0),
-    ttftSum: 0,
-    ttftBuckets: new Array(TTFT_BUCKET_BOUNDARIES.length + 1).fill(0),
-    inputTokens: 0,
-    outputTokens: 0
-  };
-}
 function identityKey(identity) {
   return `${identity.spanKind}\0${identity.modelName}\0${identity.conversationId}\0${identity.userId}`;
+}
+function pushHeartbeatPoint(points, common, identity) {
+  points.push({ name: METRIC_NAMES.callCount, value: 0, attributes: seriesAttributes(common, identity), valueType: INT });
 }
 function buildWindowMetrics(snapshot, common, heartbeatUserId) {
   const points = [];
@@ -45143,7 +45134,7 @@ function buildWindowMetrics(snapshot, common, heartbeatUserId) {
   }
   for (const base of heartbeatIdentities(snapshot.baseLabelSets, heartbeatUserId)) {
     if (activeIdentities.has(identityKey(base))) continue;
-    pushSeriesPoints(points, common, base, heartbeatValues());
+    pushHeartbeatPoint(points, common, base);
   }
   return groupGaugeMetrics(points, snapshot.startTime, snapshot.endTime);
 }
@@ -45495,7 +45486,7 @@ function clampRatio(value) {
   return Math.min(1, Math.max(0, value));
 }
 var StateMetricsSampler = class {
-  constructor(scope = "process", startedAtMs = Date.now()) {
+  constructor(scope = "system", startedAtMs = Date.now()) {
     this.scope = scope;
     this.startedAtMs = startedAtMs;
     this.instanceId = `dsh-${process.pid}-${startedAtMs}`;

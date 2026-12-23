@@ -43,14 +43,14 @@ const fail = (message) => {
  */
 const SANDBOX_PROJECT_ENV = {
   AGENT_VERSION: "e2e-agent-1.2.3",
-  AGENTARTS_PROJECT_ID: "e2e-sandbox-project",
+  AGENTARTS_AGENT_PROJECT_ID: "e2e-sandbox-project",
   AGENTARTS_WORKSPACE_ID: "e2e-sandbox-workspace",
   AGENTARTS_USER_ID: "e2e-sandbox-user",
   AGENTARTS_CHANNEL_ID: "e2e-sandbox-channel"
 }
 const SANDBOX_ENV_TO_ATTRIBUTE = {
   AGENT_VERSION: "agentarts.agent.version",
-  AGENTARTS_PROJECT_ID: "agentarts.project.id",
+  AGENTARTS_AGENT_PROJECT_ID: "agentarts.project.id",
   AGENTARTS_WORKSPACE_ID: "agentarts.workspace.id",
   AGENTARTS_USER_ID: "agentarts.user.id",
   AGENTARTS_CHANNEL_ID: "agentarts.channel.id"
@@ -411,6 +411,21 @@ function main() {
     const heartbeat = callCount("AGENT").filter((point) => point.attributes.conversation_id === "")
     if (heartbeat.length === 1 && heartbeat[0].value === 0) ok("空闲心跳序列 conversation_id 为空、值为 0")
     else fail("缺少空闲心跳序列")
+    // 心跳只上报 genai_call_count：conversation_id 为空的 genai_* 数据点不应出现在其他指标上
+    //（此前心跳会为错误数、耗时、TTFT、Token 一并补 0，平台上 Token 看起来恒为 0）
+    const paddedGenai = points.filter(
+      (point) =>
+        point.name.startsWith("genai_") &&
+        point.name !== "genai_call_count" &&
+        point.attributes.conversation_id === ""
+    )
+    if (paddedGenai.length === 0) ok("心跳只为 genai_call_count 补 0（错误数 / 耗时 / TTFT / Token 不补 0）")
+    else
+      fail(
+        `心跳不应为其他指标补 0，实际出现 ${paddedGenai.length} 个 conversation_id 为空的数据点：${[
+          ...new Set(paddedGenai.map((point) => point.name))
+        ].join(", ")}`
+      )
     const tokens = points.filter((point) => point.name === "genai_token_usage_count" && point.attributes.conversation_id === "e2e-session")
     const tokenTotal = Object.fromEntries(tokens.map((point) => [point.attributes.usage_type, point.value]))
     if (tokenTotal.input === 15 && tokenTotal.output === 7) ok("genai_token_usage_count：input 15、output 7")
@@ -446,9 +461,8 @@ function main() {
     const metricMark = metricRequests.length
     const sandboxHome = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-e2e-sandbox-"))
     homes.push(sandboxHome)
-    // 配置项 agentarts_project_id 写在隔离 HOME 的 config.json 里，而不是同名环境变量：
-    // Windows 的环境块不区分大小写，agentarts_project_id 与沙箱注入的 AGENTARTS_PROJECT_ID
-    // 同时放进环境变量时只有一个能传给子进程（Node 按字典序保留第一个）。
+    // 配置项 agentarts_project_id 写在隔离 HOME 的 config.json 里，而不是同名环境变量；
+    // 沙箱注入的 AGENTARTS_AGENT_PROJECT_ID 走环境变量，两者分开提供，下面分别断言各自生效。
     const sandboxChild = await runHarness(receiver.port, sandboxHome, {
       projectEnv: SANDBOX_PROJECT_ENV,
       configJson: { otel: { agentarts_project_id: "project-e2e" } }
@@ -480,7 +494,7 @@ function main() {
     }
     // agentarts.project.id（沙箱环境变量）与 gen_ai.project.id（配置项）是两个独立属性
     if (
-      sandboxRoot.attributes["agentarts.project.id"] === SANDBOX_PROJECT_ENV.AGENTARTS_PROJECT_ID &&
+      sandboxRoot.attributes["agentarts.project.id"] === SANDBOX_PROJECT_ENV.AGENTARTS_AGENT_PROJECT_ID &&
       sandboxRoot.attributes["gen_ai.project.id"] === "project-e2e"
     )
       ok("agentarts.project.id（沙箱环境变量）与 gen_ai.project.id（配置项）各自上报、互不覆盖")
@@ -490,7 +504,7 @@ function main() {
           sandboxRoot.attributes["agentarts.project.id"]
         )} gen_ai.project.id=${JSON.stringify(sandboxRoot.attributes["gen_ai.project.id"])}`
       )
-    // 沙箱注入的 AGENTARTS_PROJECT_ID 不会被当成本插件的配置项 agentarts_project_id：
+    // 沙箱注入的 AGENTARTS_AGENT_PROJECT_ID 不会被当成本插件的配置项 agentarts_project_id：
     // AOM 请求的 projectid 头仍然取自配置项
     const sandboxMetricMeta = metricRequests.slice(metricMark).at(-1)?.metadata
     if (sandboxMetricMeta && sandboxMetricMeta.projectid?.[0] === "project-e2e")

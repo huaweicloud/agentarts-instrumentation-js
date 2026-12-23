@@ -76,7 +76,8 @@ DSH 运行时 ── session/created|event|disposed、llm/stream ──▶ coord
   `agentarts_probe_export_failure_count`，按 `channel` 区分），用于对导出失败告警。
   公共 Label 为 Span 属性的去点号投影（`resource_id`、`resource_type`、`user_id`、`conversation_id`、
   `agentarts_project_id`、`probe_version`），并用 `span_kind` 区分 `AGENT` / `LLM` / `TOOL` / `STEP`。
-  空闲周期对基础 Label 集合补 0（`genai_call_errors_count` 除外，只在本周期有失败调用时上报），`conversation_id` / `user_id` 有基数上限。指标随 AOM 通道上报，
+  空闲周期只为 `genai_call_count` 上报值为 0 的心跳序列（区分「无数据」与「调用量为零」）；错误数、耗时、TTFT 与 Token 只在周期内出现对应调用时上报，
+  不补 0。`conversation_id` / `user_id` 有基数上限。指标随 AOM 通道上报，
   完整口径、`error_type` 映射与配置见 [docs/指标上报说明.md](docs/指标上报说明.md)。
 
 #### 子 agent trace 串联的边界
@@ -120,7 +121,7 @@ DSH 运行时 ── session/created|event|disposed、llm/stream ──▶ coord
 
 探针的 DFX（可靠性、可观测性、安全、性能、兼容性、可测试性、可维护性、可运维性）逐项评估与证据见 [docs/probe-dfx-checklist.md](docs/probe-dfx-checklist.md)。
 
-**项目维度属性**：插件初始化时从运行沙箱的环境变量读取 `AGENT_VERSION`、`AGENTARTS_PROJECT_ID`、`AGENTARTS_WORKSPACE_ID`、`AGENTARTS_USER_ID`、`AGENTARTS_CHANNEL_ID`，写入每一个上报 span 的 attributes（`agentarts.agent.version`、`agentarts.project.id`、`agentarts.workspace.id`、`agentarts.user.id`、`agentarts.channel.id`），根 span 与各级子 span 全部携带；未设置的变量不写空属性。配置项 `otel.agentarts_project_id` 另外写入 span 属性 `gen_ai.project.id`（指标 Label `agentarts_project_id` 对应的 span 属性），它与 `agentarts.project.id` 是两个独立属性，取值不一定相同。详见接入指导「项目维度属性」。
+**项目维度属性**：插件初始化时从运行沙箱的环境变量读取 `AGENT_VERSION`、`AGENTARTS_AGENT_PROJECT_ID`、`AGENTARTS_WORKSPACE_ID`、`AGENTARTS_USER_ID`、`AGENTARTS_CHANNEL_ID`，写入每一个上报 span 的 attributes（`agentarts.agent.version`、`agentarts.project.id`、`agentarts.workspace.id`、`agentarts.user.id`、`agentarts.channel.id`），根 span 与各级子 span 全部携带；未设置的变量不写空属性。配置项 `otel.agentarts_project_id` 另外写入 span 属性 `gen_ai.project.id`（指标 Label `agentarts_project_id` 对应的 span 属性），它与 `agentarts.project.id` 是两个独立属性，取值不一定相同。详见接入指导「项目维度属性」。
 
 **版本兼容**：项目维度属性是 **1.0.2 之后的版本**才具备的能力，**1.0.2 及更早的已发布版本不携带 `agentarts.*` 属性**（即使沙箱已设置环境变量）。平台侧按项目维度过滤、聚合时须容忍这些属性缺失；旧版本插件的 span 可按 `service.name` / `gen_ai.resource.id` 归属资源，或按会话标识 `gen_ai.conversation.id` 过滤。插件日志中的 `project span attributes:` 行只记录已读到的属性键名与缺失的变量名，不记录环境变量的值。
 

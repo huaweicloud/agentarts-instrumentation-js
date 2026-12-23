@@ -101,15 +101,15 @@ Optional:
   --aom-access-code <code>   AOM access code (required for AOM)
   --aom-prometheus-id <id>   AOM Prometheus instance ID (required for AOM)
   --project-id <id>          AgentArts project ID (required for AOM; also the
-                            agentarts_project_id label on metrics and the
-                            gen_ai.project.id span attribute)
+                             agentarts_project_id label on metrics and the
+                             gen_ai.project.id span attribute)
   --enable-aom               Turn on metrics (AOM) reporting. Requires the AOM
                              parameters, --project-id and --agent-id when config.json is new; when
-                            merging into an existing config.json, a warning is printed
-                            if any of them is still missing afterwards.
+                             merging into an existing config.json, a warning is printed
+                             if any of them is still missing afterwards.
   --agent-name <name>        Agent name (gen_ai.agent.name)
   --resource-type <type>     agent (default) | deepseekharness | multiagents | workflow
-  --user-id <id>            User identifier (user.id; hostname when empty, so
+  --user-id <id>             User identifier (user.id; hostname when empty, so
                              setting it is recommended)
   --link-subagent-trace <true|false>      Link subagent traces to the parent trace
   --capture-message-content <true|false>  Report conversation content (messages,
@@ -286,7 +286,7 @@ if (!existed) {
       agentarts_agentops_apm_token: '', agentarts_agentops_apm_exporter_endpoint: '',
       agentarts_agentops_aom_access_code: '', agentarts_agentops_aom_exporter_endpoint: '', agentarts_agentops_aom_prometheus_id: '' },
     metrics: { exportIntervalSeconds: 60, maxConversationCardinality: 100, maxUserCardinality: 100,
-      legacyMetrics: false, stateMetrics: true, stateScope: 'process' }
+      legacyMetrics: false, stateMetrics: true, stateScope: 'system' }
   }
   const merged = JSON.parse(JSON.stringify(defaults))
   deepMerge(merged, JSON.parse(JSON.stringify(updates)))
@@ -358,7 +358,7 @@ if (otel) {
     console.log('access code  : ' + (otel.agentarts_agentops_aom_access_code ? '(set, ' + String(otel.agentarts_agentops_aom_access_code).length + ' chars)' : '(not set)'))
     console.log('project id   : ' + (otel.agentarts_project_id ? '(set, ' + String(otel.agentarts_project_id).length + ' chars)' : '(not set)'))
     const m = cfg.metrics
-    if (m) console.log('metrics      : interval=' + (m.exportIntervalSeconds || 60) + 's scope=' + (m.stateScope || 'process') + ' legacy=' + (m.legacyMetrics === true ? 'on' : 'off') + ' state=' + (m.stateMetrics === false ? 'off' : 'on'))
+    if (m) console.log('metrics      : interval=' + (m.exportIntervalSeconds || 60) + 's scope=' + (m.stateScope || 'system') + ' legacy=' + (m.legacyMetrics === true ? 'on' : 'off') + ' state=' + (m.stateMetrics === false ? 'off' : 'on'))
   }
 } else {
   console.log('WARN: otel section missing, nothing will be reported')

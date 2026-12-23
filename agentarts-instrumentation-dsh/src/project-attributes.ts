@@ -12,7 +12,7 @@ import { readEnvExact } from "./config.js"
  */
 export const PROJECT_ATTRIBUTE_ENV_KEYS = {
   AGENT_VERSION: "agentarts.agent.version",
-  AGENTARTS_PROJECT_ID: "agentarts.project.id",
+  AGENTARTS_AGENT_PROJECT_ID: "agentarts.project.id",
   AGENTARTS_WORKSPACE_ID: "agentarts.workspace.id",
   AGENTARTS_USER_ID: "agentarts.user.id",
   AGENTARTS_CHANNEL_ID: "agentarts.channel.id"
@@ -37,8 +37,9 @@ export function resolveProjectSpanAttributes(
   const attributes: Record<string, string> = {}
   const missingEnv: string[] = []
   for (const [envName, attributeKey] of Object.entries(PROJECT_ATTRIBUTE_ENV_KEYS)) {
-    // 变量名按大小写精确匹配：Windows 上 process.env 不区分大小写，否则用户为覆盖配置项设置的
-    // agentarts_project_id 会被误当成沙箱注入的 AGENTARTS_PROJECT_ID 写进 span 属性。
+    // 变量名按大小写精确匹配，与配置项同名环境变量的读取规则一致（Windows 上 process.env 不区分
+    // 大小写，直接按属性名读取会命中仅大小写不同的变量）。沙箱变量 AGENTARTS_AGENT_PROJECT_ID 与
+    // 配置项 agentarts_project_id 名字不同，即使不区分大小写也不会互相混淆。
     // 只接受字符串：process.env 的值恒为字符串；非字符串（只可能来自调用方显式传入）
     // 按缺失处理，避免对任意类型调用 .trim() 抛错
     const raw = readEnvExact(envName, env)

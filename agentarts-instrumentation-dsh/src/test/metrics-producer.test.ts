@@ -160,40 +160,51 @@ test("buildWindowMetrics：非 LLM 调用的 model_name 为空，TOOL / STEP 不
   assert.equal(names.includes(METRIC_NAMES.tokenUsage), false, "没有 LLM 调用就不产出 Token 指标")
   assert.equal(points(metrics, METRIC_NAMES.ttftSum, { span_kind: "TOOL" }).length, 0, "TOOL 无 TTFT（含心跳）")
   assert.equal(points(metrics, METRIC_NAMES.ttftSum, { span_kind: "STEP" }).length, 0, "STEP 无 TTFT（含心跳）")
-  assert.equal(points(metrics, METRIC_NAMES.ttftSum, { span_kind: "AGENT" }).length, 1, "AGENT 心跳带 TTFT 补 0")
+  assert.equal(points(metrics, METRIC_NAMES.ttftSum, { span_kind: "AGENT" }).length, 0, "心跳不为 TTFT 补 0")
   assert.equal(value(metrics, METRIC_NAMES.callCount, { span_kind: "TOOL", conversation_id: "conv-1" }), 1)
   assert.equal(value(metrics, METRIC_NAMES.callCount, { span_kind: "STEP", conversation_id: "conv-1" }), 1)
   const tool = points(metrics, METRIC_NAMES.callCount, { span_kind: "TOOL", conversation_id: "conv-1" })[0]
   assert.equal(tool.attributes[LABELS.modelName], "", "非 LLM 调用按空模型名聚合")
 })
 
-test("buildWindowMetrics：空闲周期对基础 Label 集合补 0（conversation_id 为空；错误数不补 0）", () => {
+test("buildWindowMetrics：心跳只上报一条值为 0 的 genai_call_count，不为错误数 / 耗时 / TTFT / Token 补 0", () => {
   const aggregator = new CallMetricsAggregator({}, millisToHrTime(0))
   aggregator.record(llmEvent({})) // 登记 LLM/deepseek-v4
   const active = buildWindowMetrics(aggregator.takeWindow(millisToHrTime(60_000)), common, "hb-user")
   assert.equal(points(active, METRIC_NAMES.callCount, { conversation_id: "" }).length, 4, "活动周期同样上报心跳序列")
+  // 活动周期里，心跳序列（conversation_id 为空）也只出现在 genai_call_count 上
+  for (const metric of active) {
+    if (metric.descriptor.name === METRIC_NAMES.callCount) continue
+    assert.equal(
+      points(active, metric.descriptor.name, { conversation_id: "" }).length,
+      0,
+      `活动周期的心跳序列不应出现在 ${metric.descriptor.name} 上`
+    )
+  }
   const idle = buildWindowMetrics(aggregator.takeWindow(millisToHrTime(120_000)), common, "hb-user")
   assert.equal(points(idle, METRIC_NAMES.callCount, { conversation_id: "conv-1" }).length, 0, "无活动序列不再上报")
   for (const spanKind of ["AGENT", "TOOL", "STEP", "LLM"]) {
     const attrs = { span_kind: spanKind, conversation_id: "" }
     assert.equal(value(idle, METRIC_NAMES.callCount, attrs), 0)
-    assert.equal(
-      points(idle, METRIC_NAMES.callErrors, attrs).length,
-      0,
-      `${spanKind} 空闲心跳不产出 genai_call_errors_count（没有失败调用时不补 0）`
-    )
-    assert.equal(value(idle, METRIC_NAMES.durationSum, attrs), 0)
-    assert.equal(value(idle, METRIC_NAMES.durationBucket, { ...attrs, le: "+Inf" }), 0)
-    assert.equal(points(idle, METRIC_NAMES.durationBucket, attrs).length, 15)
     const heartbeat = points(idle, METRIC_NAMES.callCount, attrs)[0]
     assert.equal(heartbeat.attributes[LABELS.userId], "hb-user", "心跳序列携带进程级用户标识")
   }
-  assert.equal(value(idle, METRIC_NAMES.ttftSum, { span_kind: "AGENT", conversation_id: "" }), 0, "AGENT 心跳含 TTFT")
-  assert.equal(points(idle, METRIC_NAMES.ttftBucket, { span_kind: "TOOL", conversation_id: "" }).length, 0, "TOOL 无 TTFT")
-  assert.equal(
-    value(idle, METRIC_NAMES.tokenUsage, { span_kind: "LLM", model_name: "deepseek-v4", conversation_id: "", usage_type: "input" }),
-    0
+  // 空闲周期只有 genai_call_count：没有调用就没有失败次数、耗时、TTFT 与 Token，不补 0
+  assert.deepEqual(
+    idle.map((metric) => metric.descriptor.name),
+    [METRIC_NAMES.callCount],
+    "空闲周期只导出 genai_call_count 的心跳"
   )
+  for (const name of [
+    METRIC_NAMES.callErrors,
+    METRIC_NAMES.durationSum,
+    METRIC_NAMES.durationBucket,
+    METRIC_NAMES.ttftSum,
+    METRIC_NAMES.ttftBucket,
+    METRIC_NAMES.tokenUsage
+  ]) {
+    assert.equal(points(idle, name, { conversation_id: "" }).length, 0, `心跳不为 ${name} 补 0`)
+  }
 })
 
 test("buildWindowMetrics：活动序列与心跳的 Label 完全相同时只保留活动序列，不产生重复数据点", () => {
@@ -294,6 +305,10 @@ test("GenaiMetricProducer：未提供状态指标来源时不产出状态类指�
   sampler.sample() // 先采样一次，使下一次为差分
   const again = (await withState.collect()).resourceMetrics.scopeMetrics[0].metrics
   assert.equal(value(again, METRIC_NAMES.activeSessions, {}), 0)
+})
+
+test("StateMetricsSampler：未指定口径时默认 system，与 metrics.stateScope 的默认值一致", () => {
+  assert.equal(new StateMetricsSampler().scope, "system")
 })
 
 test("buildStateMetrics：采样值为 null 时跳过对应的比率指标", () => {

@@ -37,7 +37,7 @@ export class StateMetricsSampler {
   /** 本进程的实例标识：用于区分同一用户同时运行的多个 DSH 进程（如 desktop 与 web） */
   readonly instanceId: string
 
-  constructor(readonly scope: StateScope = "process", private readonly startedAtMs = Date.now()) {
+  constructor(readonly scope: StateScope = "system", private readonly startedAtMs = Date.now()) {
     this.instanceId = `dsh-${process.pid}-${startedAtMs}`
   }
 

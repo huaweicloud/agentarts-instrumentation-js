@@ -22,8 +22,8 @@
 - **指标上报（AOM）**：LLM / 工具 / 步骤 / turn 每次结束即累计，按周期（默认 60 秒，可配 10~3600 秒）以周期增量 Gauge
   上报 `genai_*` 指标（调用量、错误数、耗时与 TTFT 分布、Token 用量）和状态类指标 `agent_*`（活跃会话、实例数、CPU、内存）。
   公共 Label 为 Span 属性的去点号投影，`conversation_id` / `user_id` 设有基数上限，空闲周期对基础 Label 补 0
-  （`genai_call_errors_count` 除外）。(#4)
-- **项目维度 span 属性**：从运行沙箱的环境变量读取 `AGENT_VERSION`、`AGENTARTS_PROJECT_ID`、`AGENTARTS_WORKSPACE_ID`、
+  的心跳只上报 `genai_call_count`（值为 0），其余指标不补 0。(#4)
+- **项目维度 span 属性**：从运行沙箱的环境变量读取 `AGENT_VERSION`、`AGENTARTS_AGENT_PROJECT_ID`、`AGENTARTS_WORKSPACE_ID`、
   `AGENTARTS_USER_ID`、`AGENTARTS_CHANNEL_ID`，写入每一个上报 span 的 `agentarts.*` 属性（根 span 与各级子 span 全部携带）；
   未设置的变量不写空属性。(#5)
 - **探针自监控**：`health.json`（每次导出后更新）记录两条通道的入队 / 导出 / 失败 / 重试 / 丢弃 / 队列深度与最近一次成功、失败的原因；
@@ -54,10 +54,15 @@
   启动后的第一个周期从启动时刻算到下一个整分，关闭时的最终导出把最后一个未满的周期导出到关闭时刻。
 - `metrics.stateScope` 默认值由 `process` 改为 `system`：状态类指标 `agent_cpu_utilization_ratio` 与
   `agent_memory_utilization_ratio` 默认统计整机；只关心 DSH 进程自身时可设回 `process`。
+  配置脚本首次生成的 `config.json` 同步写入 `"stateScope": "system"`（此前仍写入 `process`），
+  `status` 子命令在未配置该项时也按 `system` 显示；已有配置中显式设置的取值在合并时保持不变。
 - DSH 收到 SIGINT / SIGTERM 后只给插件树 5 秒卸载：该路径上的最终导出预算改为 3 秒、最多重试 2 次（普通卸载仍为 35 秒预算），
   关闭顺序改为「导出队列 → 内存缓冲补报 → 关闭 exporter」。(#4)
-- 配置项的同名环境变量与沙箱环境变量都按变量名**大小写精确匹配**读取：Windows 上平台注入的 `AGENTARTS_PROJECT_ID`
-  不再被当作配置项 `agentarts_project_id`，各平台行为与 Linux 一致。(#5)
+- **升级注意（平台侧）**：项目维度属性 `agentarts.project.id` 对应的沙箱环境变量由 `AGENTARTS_PROJECT_ID`
+  改名为 `AGENTARTS_AGENT_PROJECT_ID`。旧变量名与配置项 `agentarts_project_id` 的同名环境变量只差大小写，
+  在 Windows 上容易互相混淆；改名后两者不再冲突。**旧变量名不再读取**：AgentArts 平台注入沙箱的变量名
+  需同步更新，更新前这些 span 上不会带 `agentarts.project.id`。
+- 配置项的同名环境变量与沙箱环境变量都按变量名**大小写精确匹配**读取，各平台行为与 Linux 一致。(#5)
 
 ### 修复
 
@@ -90,8 +95,10 @@
   `genai_time_to_first_token_seconds_{sum,bucket}`、`genai_token_usage_count`；状态类指标 `agent_active_sessions`、`agent_instances`
   （带 `instance` 标签）、`agent_cpu_utilization_ratio`、`agent_memory_utilization_ratio`；探针自监控指标
   `agentarts_probe_export_count`、`agentarts_probe_export_failure_count`。
-- `genai_call_errors_count` 不再在空闲周期补 0：只在本周期出现失败调用时上报。没有失败的周期没有该指标的数据点，
-  错误率类查询在这些周期无数据而不是 0。
+- 空闲周期的心跳只为 `genai_call_count` 补 0：`genai_call_errors_count`、`genai_call_duration_seconds_{sum,bucket}`、
+  `genai_time_to_first_token_seconds_{sum,bucket}` 与 `genai_token_usage_count` 只在本周期出现对应的调用时上报，不再在空闲周期补 0。
+  没有调用 / 失败的周期没有这些指标的数据点（`sum_over_time` 的结果为空而不是 0，错误率类查询同样无数据）。
+  此前心跳会为这些指标一并补 0，空闲时段的 Token 用量等在平台上恒为 0，平均值类查询也会被这些 0 稀释。
 - `genai_call_errors_count` 中 `span_kind=STEP` / `AGENT` 的数据点只在步骤 / 整轮最终失败时出现：LLM 失败后重试成功的不算，
   失败的 attempt 只计入 `span_kind=LLM`。
 - 周期增量指标的时间戳为 UTC，窗口边界与整分对齐（周期为 60 秒的整数倍时对齐到相应的整分时刻）。
@@ -231,7 +238,7 @@
 
 | 验证项 | 状态 | 说明 |
 |---|---|---|
-| 构建、单元测试、端到端冒烟 | ✅ | `npm run build`、`npm test`（276 个用例）、`npm run e2e`（45 项断言，含沙箱环境变量场景） |
+| 构建、单元测试、端到端冒烟 | ✅ | `npm run build`、`npm test`（284 个用例）、`npm run e2e`（46 项断言，含沙箱环境变量场景） |
 | 真实 DSH 宿主：加载、热重载、关闭、双通道导出 | ✅ | 已在本机 DSH 上用真实的 APM / AOM 接入点验证（拆分 `otel-reporter.ts` 之前的代码）；拆分后的构建已通过单元测试与端到端冒烟，发布前需在真实宿主上回归一次 |
 | **AgentArts 运行沙箱：项目维度属性** | ⏳ 待验证 | 平台注入沙箱的 5 个环境变量是否出现在 DSH 进程环境里、上报的 span 是否带 `agentarts.*` 属性。目前只用模拟的环境变量做过产物级验证（`npm run e2e` 的沙箱场景）与真实宿主验证。验证步骤见接入指导「项目维度属性 → 在沙箱中验证」 |
 

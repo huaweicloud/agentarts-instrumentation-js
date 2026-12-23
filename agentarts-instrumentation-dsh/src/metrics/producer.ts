@@ -199,34 +199,28 @@ function accumulatorValues(series: SeriesAccumulator): SeriesValues {
   }
 }
 
-/**
- * 空闲心跳序列的取值：恒为 0。本周期增量由活动序列承载，心跳只用来区分「无数据」与「调用量为零」。
- * 错误数不补 0：genai_call_errors_count 只在周期内出现失败调用时才上报（errors 为空表示不产出数据点），
- * 这样空闲周期不会产生 error_type 为空的 0 值序列。
- */
-function heartbeatValues(): SeriesValues {
-  return {
-    count: 0,
-    errors: [],
-    durationSum: 0,
-    durationBuckets: new Array<number>(CALL_DURATION_BUCKET_BOUNDARIES.length + 1).fill(0),
-    ttftSum: 0,
-    ttftBuckets: new Array<number>(TTFT_BUCKET_BOUNDARIES.length + 1).fill(0),
-    inputTokens: 0,
-    outputTokens: 0
-  }
-}
-
 /** 序列身份的字符串键（与 aggregator 的 seriesKey 同构） */
 function identityKey(identity: SeriesIdentity): string {
   return `${identity.spanKind}\u0000${identity.modelName}\u0000${identity.conversationId}\u0000${identity.userId}`
 }
 
 /**
+ * 追加空闲心跳序列唯一的数据点：genai_call_count = 0。
+ *
+ * 心跳只用来区分「无数据」与「调用量为零」，因此只补调用量。其余指标都不补 0：
+ * 没有调用就没有失败次数、耗时、TTFT 与 Token，为它们补 0 只会在平台上产生恒为 0 的序列
+ * （例如空闲时的 Token 用量看起来恒为 0，平均值类查询也会被这些 0 稀释）。
+ */
+function pushHeartbeatPoint(points: MetricPoint[], common: CommonLabels, identity: SeriesIdentity) {
+  points.push({ name: METRIC_NAMES.callCount, value: 0, attributes: seriesAttributes(common, identity), valueType: INT })
+}
+
+/**
  * 把一个周期的快照构造成调用类指标（纯函数）。
  *
- * 有活动的 Label 集合按实际值上报；已登记的基础 Label 集合每周期固定上报 0，
- * 其中 conversation_id 取空串，user_id 取进程级用户标识；genai_call_errors_count 不参与补 0。
+ * 有活动的 Label 集合按实际值上报全部调用类指标；已登记的基础 Label 集合每周期固定上报一条
+ * genai_call_count = 0 的心跳，其中 conversation_id 取空串，user_id 取进程级用户标识。
+ * 心跳不为其余指标（错误数、耗时、TTFT、Token）补 0：它们只在周期内有调用时才有数据点。
  * 心跳与某条活动序列的 Label 完全相同时只保留活动序列：同一次导出里出现属性相同的两个数据点，
  * 后端会拒绝整批或任意取其一。
  */
@@ -243,12 +237,12 @@ export function buildWindowMetrics(
   }
   for (const base of heartbeatIdentities(snapshot.baseLabelSets, heartbeatUserId)) {
     if (activeIdentities.has(identityKey(base))) continue
-    pushSeriesPoints(points, common, base, heartbeatValues())
+    pushHeartbeatPoint(points, common, base)
   }
   return groupGaugeMetrics(points, snapshot.startTime, snapshot.endTime)
 }
 
-/** 空闲心跳序列的身份：公共 Label + span_kind（LLM 再加 model_name），conversation_id 为空 */
+/** 空闲心跳序列的身份：公共 Label + span_kind（LLM 再加 model_name），conversation_id 为空；只用于 genai_call_count */
 export function heartbeatIdentities(base: BaseLabelSet[], userId: string): SeriesIdentity[] {
   return base.map((set) => ({
     spanKind: set.spanKind,
