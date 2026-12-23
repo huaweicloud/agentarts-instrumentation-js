@@ -903,12 +903,8 @@ export function initMetricsPipeline(
       userId: options.userId ?? "",
       aggregator: pipelineState.callMetrics,
       scope: { name: SCOPE_NAME, version: PROBE_VERSION },
-      state: settings.stateMetrics
-        ? {
-            sampler,
-            activeSessions: () => pipelineState.activeSessionsSupplier?.() ?? 0
-          }
-        : undefined,
+      // 状态类指标只有 CPU / 内存使用率，由采样器采样；instance 也取自采样器
+      state: settings.stateMetrics ? { sampler } : undefined,
       onStateError: (error) => {
         noteObserverError(error)
         logErrorLimited("state-metrics", "[agentarts-dsh] state metrics sampling failed (call metrics unaffected):", error)
@@ -985,9 +981,4 @@ export function recordCallMetric(event: CallMetricEvent) {
   } catch (error) {
     reportObserverError("metric-record", "metric recording failed:", error)
   }
-}
-
-/** 注入「当前有 turn 进行中的会话数」来源（状态类指标 agent_active_sessions） */
-export function setActiveSessionsSupplier(supplier: (() => number) | null) {
-  pipelineState.activeSessionsSupplier = supplier
 }

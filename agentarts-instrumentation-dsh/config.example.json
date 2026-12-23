@@ -67,7 +67,7 @@
     "maxSeriesPerWindow": 2000,
     // 过渡期双发旧的累计型指标（gen_ai.* / gen_ai_*）：默认关闭，旧看板迁移到 genai_* 后保持关闭即可
     "legacyMetrics": false,
-    // 状态类指标：活跃会话数、实例数、CPU 与内存使用率
+    // 状态类指标：CPU 与内存使用率（指标定义只保留这两项）
     "stateMetrics": true,
     // CPU / 内存口径：system（整机，默认）| process（DSH 进程自身）
     "stateScope": "system"

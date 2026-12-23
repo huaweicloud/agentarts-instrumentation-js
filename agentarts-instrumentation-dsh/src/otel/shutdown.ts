@@ -101,7 +101,6 @@ export async function shutdownOtel(token?: symbol) {
   pipelineState.cancelInFlightMetricExport = null
   pipelineState.batchSpanProcessor = null
   pipelineState.traceResend = null
-  pipelineState.activeSessionsSupplier = null
   if (pipelineState.hostShutdown) {
     log(
       `[agentarts-dsh] host shutdown in progress: final flush budget ${budgetMs}ms (DSH force-exits the process about ${DSH_HOST_SHUTDOWN_TIMEOUT_MS / 1000}s after the shutdown signal)`

@@ -33,8 +33,7 @@ export const METRIC_NAMES = {
   ttftSum: "genai_time_to_first_token_seconds_sum",
   ttftBucket: "genai_time_to_first_token_seconds_bucket",
   tokenUsage: "genai_token_usage_count",
-  activeSessions: "agent_active_sessions",
-  instances: "agent_instances",
+  // 状态类指标：指标定义第 5 节只保留 CPU 与内存使用率
   cpuUtilization: "agent_cpu_utilization_ratio",
   memoryUtilization: "agent_memory_utilization_ratio",
   // 探针自监控：只上报导出次数与导出失败次数两类计数
@@ -52,8 +51,6 @@ export const METRIC_DESCRIPTIONS = {
   [METRIC_NAMES.ttftBucket]:
     "Time to first token histogram buckets of streaming calls in the current export interval",
   [METRIC_NAMES.tokenUsage]: "LLM token usage in the current export interval",
-  [METRIC_NAMES.activeSessions]: "Number of sessions with a turn in progress",
-  [METRIC_NAMES.instances]: "Number of running agent instances reported by this process",
   [METRIC_NAMES.cpuUtilization]: "CPU utilization of the agent process, 0 to 1",
   [METRIC_NAMES.memoryUtilization]: "Memory utilization of the agent process, 0 to 1",
   [METRIC_NAMES.probeExportCount]: "Number of probe export calls completed in the current export interval",

@@ -266,45 +266,41 @@ test("GenaiMetricProducer：经 MeterProvider + reader.collect 导出，资源�
   }
 })
 
-test("GenaiMetricProducer：未提供状态指标来源时不产出状态类指标，提供时产出 4 个", async () => {
+test("GenaiMetricProducer：未提供状态指标来源时不产出状态类指标，提供时只产出 CPU 与内存使用率", async () => {
   const aggregator = new CallMetricsAggregator({}, millisToHrTime(0))
   const withoutState = new GenaiMetricProducer({ commonLabels: common, userId: "u1", aggregator })
   const names = (await withoutState.collect()).resourceMetrics.scopeMetrics[0].metrics.map((m) => m.descriptor.name)
-  assert.equal(names.includes(METRIC_NAMES.activeSessions), false)
+  assert.equal(names.some((name) => name.startsWith("agent_")), false)
 
-  let active = 2
   const sampler = new StateMetricsSampler("process")
-  const withState = new GenaiMetricProducer({
-    commonLabels: common,
-    userId: "u1",
-    aggregator,
-    state: { sampler, activeSessions: () => active }
-  })
+  const withState = new GenaiMetricProducer({ commonLabels: common, userId: "u1", aggregator, state: { sampler } })
   const metrics = (await withState.collect()).resourceMetrics.scopeMetrics[0].metrics
-  assert.equal(value(metrics, METRIC_NAMES.activeSessions, {}), 2)
-  assert.equal(value(metrics, METRIC_NAMES.instances, {}), 1, "每实例上报 1")
+  assert.deepEqual(
+    metrics.map((m) => m.descriptor.name).filter((name) => name.startsWith("agent_")).sort(),
+    [METRIC_NAMES.cpuUtilization, METRIC_NAMES.memoryUtilization].sort(),
+    "指标定义第 5 节保留的状态类指标只有 CPU 与内存使用率"
+  )
   const cpu = points(metrics, METRIC_NAMES.cpuUtilization, {})[0]
   const memory = points(metrics, METRIC_NAMES.memoryUtilization, {})[0]
   assert.ok(cpu.value >= 0 && cpu.value <= 1, `CPU 使用率应在 0~1，实际 ${cpu.value}`)
   assert.ok(memory.value > 0 && memory.value <= 1, `内存使用率应在 (0,1]，实际 ${memory.value}`)
-  assert.equal(cpu.attributes[LABELS.instance], sampler.instanceId)
-  assert.equal(memory.attributes[LABELS.instance], sampler.instanceId)
-  assert.equal(
-    points(metrics, METRIC_NAMES.instances, {})[0].attributes[LABELS.instance],
-    sampler.instanceId,
-    "agent_instances 带 instance：多进程时按实例求和"
-  )
-  assert.equal(
-    points(metrics, METRIC_NAMES.activeSessions, {})[0].attributes[LABELS.instance],
-    sampler.instanceId,
-    "agent_active_sessions 带 instance：多进程时不会相互覆盖"
-  )
+  assert.equal(cpu.attributes[LABELS.instance], sampler.instanceId, "CPU 使用率带 instance：多进程时不会相互覆盖")
+  assert.equal(memory.attributes[LABELS.instance], sampler.instanceId, "内存使用率带 instance：多进程时不会相互覆盖")
+  assert.equal(LABELS.spanKind in cpu.attributes, false, "状态类指标不带调用类指标的 span_kind")
   assert.equal(cpu.attributes[LABELS.conversationId], "", "状态指标的 conversation_id 为空")
   assert.equal(cpu.attributes[LABELS.probeVersion], "1.0.2")
-  active = 0
-  sampler.sample() // 先采样一次，使下一次为差分
-  const again = (await withState.collect()).resourceMetrics.scopeMetrics[0].metrics
-  assert.equal(value(again, METRIC_NAMES.activeSessions, {}), 0)
+})
+
+test("METRIC_NAMES：已从指标定义移除的状态指标不再上报", () => {
+  const names: string[] = Object.values(METRIC_NAMES)
+  for (const removed of [
+    "agent_active_sessions",
+    "agent_instances",
+    "agent_network_io_bytes_interval",
+    "knowledge_base_remaining_capacity_bytes"
+  ]) {
+    assert.equal(names.includes(removed), false, `${removed} 已从指标定义移除，不应再上报`)
+  }
 })
 
 test("StateMetricsSampler：未指定口径时默认 system，与 metrics.stateScope 的默认值一致", () => {
@@ -313,38 +309,34 @@ test("StateMetricsSampler：未指定口径时默认 system，与 metrics.stateS
 
 test("buildStateMetrics：采样值为 null 时跳过对应的比率指标", () => {
   const sampler = new StateMetricsSampler("process")
-  const metrics = buildStateMetrics(
-    common,
-    "u1",
-    { sampler, activeSessions: () => 1 },
-    { cpuRatio: null, memoryRatio: null },
-    millisToHrTime(0),
-    millisToHrTime(60_000)
+  const build = (sample: { cpuRatio: number | null; memoryRatio: number | null }) =>
+    buildStateMetrics(common, "u1", sampler.instanceId, sample, millisToHrTime(0), millisToHrTime(60_000))
+  assert.deepEqual(build({ cpuRatio: null, memoryRatio: null }), [], "两项都采样失败时不产出状态类指标")
+  assert.deepEqual(
+    build({ cpuRatio: 0.3, memoryRatio: null }).map((m) => m.descriptor.name),
+    [METRIC_NAMES.cpuUtilization],
+    "只跳过采样失败的那一项"
   )
-  const names = metrics.map((m) => m.descriptor.name)
-  assert.deepEqual(names.sort(), [METRIC_NAMES.activeSessions, METRIC_NAMES.instances].sort())
 })
 
 test("buildStateMetrics：多个 DSH 进程的状态指标由 instance 区分，不会相互覆盖", () => {
-  const build = (startedAtMs: number, active: number) =>
+  const build = (startedAtMs: number, cpuRatio: number) =>
     buildStateMetrics(
       common,
       "u1",
-      { sampler: new StateMetricsSampler("process", startedAtMs), activeSessions: () => active },
-      { cpuRatio: null, memoryRatio: null },
+      new StateMetricsSampler("process", startedAtMs).instanceId,
+      { cpuRatio, memoryRatio: null },
       millisToHrTime(0),
       millisToHrTime(60_000)
     )
-  const all = [...build(1_000, 2), ...build(2_000, 3)]
-  const ofName = (name: string) => all.filter((m) => m.descriptor.name === name)
-  const seriesKeys = (metrics: ReturnType<typeof ofName>) =>
-    metrics.map((m) => JSON.stringify(Object.entries(m.dataPoints[0].attributes).sort()))
-  const total = (metrics: ReturnType<typeof ofName>) =>
-    metrics.reduce((sum, m) => sum + Number(m.dataPoints[0].value), 0)
-
-  assert.equal(new Set(seriesKeys(ofName(METRIC_NAMES.instances))).size, 2, "两个进程的 agent_instances 是不同的序列")
-  assert.equal(total(ofName(METRIC_NAMES.instances)), 2, "对 instance 求和即为运行中的进程数")
-  assert.equal(total(ofName(METRIC_NAMES.activeSessions)), 5, "对 instance 求和即为全部进程的活跃会话数")
+  const cpu = [...build(1_000, 0.2), ...build(2_000, 0.7)]
+  const seriesKeys = cpu.map((m) => JSON.stringify(Object.entries(m.dataPoints[0].attributes).sort()))
+  assert.equal(new Set(seriesKeys).size, 2, "两个进程的 agent_cpu_utilization_ratio 是不同的序列")
+  assert.deepEqual(
+    cpu.map((m) => Number(m.dataPoints[0].value)).sort(),
+    [0.2, 0.7],
+    "两个进程的取值都保留，不会只剩最后一个上报进程的值"
+  )
 })
 
 test("自监控指标：按周期增量上报各通道的导出次数与导出失败次数，空闲周期为 0", async () => {
@@ -611,7 +603,7 @@ test("状态指标隔离：采样抛错只丢状态类指标，调用指标照�
     commonLabels: common,
     userId: "u1",
     aggregator,
-    state: { sampler: new FailingSampler("process"), activeSessions: () => 1 },
+    state: { sampler: new FailingSampler("process") },
     onStateError: (error) => stateErrors.push(error)
   })
   aggregator.record(llmEvent())
@@ -619,7 +611,7 @@ test("状态指标隔离：采样抛错只丢状态类指标，调用指标照�
   assert.deepEqual(result.errors, [], "调用指标本身没有错误")
   const metrics = scopeMetricsOf(result)
   assert.equal(value(metrics, METRIC_NAMES.callCount, { conversation_id: "conv-1" }), 1, "调用指标不受影响")
-  assert.equal(metrics.some((m) => m.descriptor.name === METRIC_NAMES.activeSessions), false, "状态类指标被跳过")
+  assert.equal(metrics.some((m) => m.descriptor.name === METRIC_NAMES.cpuUtilization), false, "状态类指标被跳过")
   assert.equal(stateErrors.length, 1)
   assert.match(String(stateErrors[0]), /os\.cpus\(\) failed/)
 })

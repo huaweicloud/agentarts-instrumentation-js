@@ -269,15 +269,6 @@ export class DshTraceCoordinator {
   //（父 session 的 catalog 事件写入；子 startTurn 查名用于 root span 名）
   subagentNames = new Map<string, string>()
 
-  /** 当前有 turn 正在进行（turn 已开始且尚未结束）的会话数 */
-  activeTurnCount(): number {
-    let count = 0
-    for (const state of this.sessions.values()) {
-      if (state.turn !== undefined) count += 1
-    }
-    return count
-  }
-
   adoptSession(session: DshSession) {
     const id = String(session.id)
     const previous = this.sessions.get(id)
