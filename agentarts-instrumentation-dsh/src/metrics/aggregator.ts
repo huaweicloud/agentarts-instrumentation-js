@@ -266,7 +266,7 @@ export class CallMetricsAggregator {
     startTime: HrTime = nowHrTime()
   ) {
     this.windowStart = startTime
-    this.conversationLimiter = new CardinalityLimiter(options.maxConversationCardinality ?? 100)
+    this.conversationLimiter = new CardinalityLimiter(options.maxConversationCardinality ?? 10_000)
     this.userLimiter = new CardinalityLimiter(options.maxUserCardinality ?? 100)
     this.maxSeriesPerWindow = options.maxSeriesPerWindow ?? DEFAULT_MAX_SERIES_PER_WINDOW
     this.maxLabelValueBytes = options.maxLabelValueBytes ?? DEFAULT_MAX_LABEL_VALUE_BYTES

@@ -41718,7 +41718,7 @@ var DEFAULT_CONFIG = {
   metrics: {
     exportIntervalSeconds: 60,
     // 上报周期（秒），规范建议 30 或 60
-    maxConversationCardinality: 100,
+    maxConversationCardinality: 1e4,
     // conversation_id 基数上限，超限归并为 other（0 表示不限制）
     maxUserCardinality: 100,
     // user_id 基数上限，同上
@@ -44876,7 +44876,7 @@ var CallMetricsAggregator = class {
   constructor(options = {}, startTime = nowHrTime()) {
     this.options = options;
     this.windowStart = startTime;
-    this.conversationLimiter = new CardinalityLimiter(options.maxConversationCardinality ?? 100);
+    this.conversationLimiter = new CardinalityLimiter(options.maxConversationCardinality ?? 1e4);
     this.userLimiter = new CardinalityLimiter(options.maxUserCardinality ?? 100);
     this.maxSeriesPerWindow = options.maxSeriesPerWindow ?? DEFAULT_MAX_SERIES_PER_WINDOW;
     this.maxLabelValueBytes = options.maxLabelValueBytes ?? DEFAULT_MAX_LABEL_VALUE_BYTES;

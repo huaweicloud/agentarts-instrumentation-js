@@ -122,7 +122,7 @@ test("loadConfig：metrics 段与默认值浅合并", () => {
   withConfigFile({ metrics: { exportIntervalSeconds: 30 } }, (configPath) => {
     const config = loadConfig(configPath)
     assert.equal(config.metrics.exportIntervalSeconds, 30)
-    assert.equal(config.metrics.maxConversationCardinality, 100, "未覆盖项取默认值")
+    assert.equal(config.metrics.maxConversationCardinality, 10_000, "未覆盖项取默认值")
     assert.equal(config.metrics.legacyMetrics, false)
     assert.equal(config.metrics.stateMetrics, true)
     assert.equal(config.metrics.stateScope, "system")
@@ -132,7 +132,7 @@ test("loadConfig：metrics 段与默认值浅合并", () => {
 test("resolveMetricsSettings：缺省与非法取值回退默认值", () => {
   assert.deepEqual(resolveMetricsSettings(undefined), {
     exportIntervalSeconds: 60,
-    maxConversationCardinality: 100,
+    maxConversationCardinality: 10_000,
     maxUserCardinality: 100,
     maxSeriesPerWindow: 2000,
     legacyMetrics: false,

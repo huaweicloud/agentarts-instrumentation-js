@@ -61,7 +61,7 @@
     // 上报周期（秒）：每个周期只统计本周期新增量（周期增量 Gauge），规范建议 30 或 60；周期边界与 UTC 整分对齐
     "exportIntervalSeconds": 60,
     // 高基数 Label 的基数上限：容量满后新出现的会话 / 用户归并为 other；0 表示不限制
-    "maxConversationCardinality": 100,
+    "maxConversationCardinality": 10000,
     "maxUserCardinality": 100,
     // 单个上报周期内的序列总数上限：超过后新出现的序列折叠到 other（会话与用户均为 other）；0 表示不限制
     "maxSeriesPerWindow": 2000,

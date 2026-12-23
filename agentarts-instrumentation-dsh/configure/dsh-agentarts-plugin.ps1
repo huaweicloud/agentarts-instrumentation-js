@@ -116,7 +116,7 @@ if (!existed) {
       agent_resource_id: '', agentarts_project_id: '',
       agentarts_agentops_apm_token: '', agentarts_agentops_apm_exporter_endpoint: '',
       agentarts_agentops_aom_access_code: '', agentarts_agentops_aom_exporter_endpoint: '', agentarts_agentops_aom_prometheus_id: '' },
-    metrics: { exportIntervalSeconds: 60, maxConversationCardinality: 100, maxUserCardinality: 100,
+    metrics: { exportIntervalSeconds: 60, maxConversationCardinality: 10000, maxUserCardinality: 100,
       legacyMetrics: false, stateMetrics: true, stateScope: 'system' }
   }
   const merged = JSON.parse(JSON.stringify(defaults))

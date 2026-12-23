@@ -33,7 +33,7 @@ const DEFAULT_CONFIG = {
   // 指标（AOM）配置：周期增量 Gauge 的上报周期、基数上限与开关
   metrics: {
     exportIntervalSeconds: 60, // 上报周期（秒），规范建议 30 或 60
-    maxConversationCardinality: 100, // conversation_id 基数上限，超限归并为 other（0 表示不限制）
+    maxConversationCardinality: 10_000, // conversation_id 基数上限，超限归并为 other（0 表示不限制）
     maxUserCardinality: 100, // user_id 基数上限，同上
     maxSeriesPerWindow: 2000, // 单个上报周期内的序列总数上限，超限的新序列折叠到 other（0 表示不限制）
     legacyMetrics: false, // 过渡期双发旧的累计型指标（gen_ai.* / gen_ai_*）

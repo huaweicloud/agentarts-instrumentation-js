@@ -56,6 +56,10 @@
   `agent_memory_utilization_ratio` 默认统计整机；只关心 DSH 进程自身时可设回 `process`。
   配置脚本首次生成的 `config.json` 同步写入 `"stateScope": "system"`（此前仍写入 `process`），
   `status` 子命令在未配置该项时也按 `system` 显示；已有配置中显式设置的取值在合并时保持不变。
+- `metrics.maxConversationCardinality` 默认值由 `100` 提高到 `10000`：`conversation_id` 的基数上限过小，长时间运行的 DSH 进程里
+  新会话很快被归并为 `other`。配置脚本首次生成的 `config.json` 与 `config.example.json` 同步更新；
+  `maxUserCardinality`（默认 100）与单个周期内的序列总数上限 `maxSeriesPerWindow`（默认 2000）不变，
+  需要在单个周期内保留更多会话时可一并调大。
 - DSH 收到 SIGINT / SIGTERM 后只给插件树 5 秒卸载：该路径上的最终导出预算改为 3 秒、最多重试 2 次（普通卸载仍为 35 秒预算），
   关闭顺序改为「导出队列 → 内存缓冲补报 → 关闭 exporter」。(#4)
 - **升级注意（平台侧）**：项目维度属性 `agentarts.project.id` 对应的沙箱环境变量由 `AGENTARTS_PROJECT_ID`
