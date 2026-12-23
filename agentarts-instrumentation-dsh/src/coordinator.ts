@@ -90,6 +90,8 @@ interface LlmStreamState {
   firstTokenMs: number | null
   lastTokenMs: number | null
   usage?: any
+  /** 本次 attempt 失败时写入的响应事件：同一步骤内后续 attempt 成功时标记为「已被重试覆盖」 */
+  failureEvent?: TurnEventRecord
 }
 
 interface StepState {
@@ -101,8 +103,12 @@ interface StepState {
   nextAttempt: number
   lastEndTimeMs: number
   lastFinishReason?: string
-  /** 本步骤内第一个失败子调用的失败码（用于步骤级 error_type） */
-  firstFailure?: FailureRecord
+  /**
+   * 本步骤内失败的子调用（按发生顺序），第一个即步骤级 error_type 的来源。
+   * LLM 调用的失败是暂定的：同一步骤内后续 attempt 成功（如限流后重试成功）时移除，
+   * 步骤以 span 的最终结果为准——最终成功就不算失败。
+   */
+  failures: FailureRecord[]
 }
 
 /** 一次失败调用的记录：调用类型 + DSH 失败码 */
@@ -123,11 +129,11 @@ interface TurnState {
   events: TurnEventRecord[]
   traceId: string
   ended: boolean
-  rootSpanHandle?: RootSpanHandle
-  /** turn 内第一个可见 token 的时刻（AGENT TTFT 起点） */
-  firstTokenMs: number | null
-  /** turn 内第一个失败 LLM 调用的失败码（用于 AGENT 级 error_type） */
-  firstFailure?: FailureRecord
+    rootSpanHandle?: RootSpanHandle
+    /** turn 内第一个可见 token 的时刻（AGENT TTFT 起点） */
+    firstTokenMs: number | null
+    /** 已结束步骤的失败子调用（按发生顺序），第一个即 AGENT 级 error_type 的来源 */
+  failures: FailureRecord[]
 }
 
 interface SessionState {
@@ -433,7 +439,8 @@ export class DshTraceCoordinator {
       traceId,
       ended: false,
       rootSpanHandle,
-      firstTokenMs: null
+      firstTokenMs: null,
+      failures: []
     }
     if (rootSpanHandle) {
       this.rootSpanRegistry.set(sessionId, rootSpanHandle.context)
@@ -457,7 +464,8 @@ export class DshTraceCoordinator {
       tools: new Map(),
       llms: new Set(),
       nextAttempt: 1,
-      lastEndTimeMs: startTime
+      lastEndTimeMs: startTime,
+      failures: []
     }
     this.debug(`started step ${turn}:${step}`)
   }
@@ -491,8 +499,10 @@ export class DshTraceCoordinator {
     step.lastFinishReason = forcedReason ?? step.lastFinishReason ?? "completed"
     step.lastEndTimeMs = endTime
     turn.step = undefined
-    // 步骤结束即产出指标事件：与 step span 同口径——任一子调用失败则步骤失败
-    const failure = step.firstFailure
+    // 步骤结束即产出指标事件：与 step span 同口径——有最终失败的子调用则步骤失败
+    //（LLM 失败后同一步骤内重试成功的不算，见 noteFailure）
+    turn.failures.push(...step.failures)
+    const failure = step.failures[0]
     this.emitMetric({
       spanKind: "STEP",
       conversationId: String(turn.session.id),
@@ -513,6 +523,8 @@ export class DshTraceCoordinator {
       const llmEvents = turn.events.filter((e) => e["event.name"] === "llm.response")
       if (llmEvents.length > 0) {
         const lastLlm = llmEvents[llmEvents.length - 1]
+        // turn 级失败原因写在这条响应上：它现在代表整轮失败，不再是「已被重试覆盖」的 attempt
+        delete lastLlm["dsh.llm.retry_recovered"]
         lastLlm["error.type"] = failure.code
         lastLlm["error.message"] = failure.message
         lastLlm["gen_ai.call.status"] = false
@@ -586,7 +598,7 @@ export class DshTraceCoordinator {
   }
 
   /**
-   * AGENT 的失败分类：turn 级失败（reason.kind = error）优先，其次取 turn 内第一个失败的子调用。
+   * AGENT 的失败分类：turn 级失败（reason.kind = error）优先，其次取 turn 内第一个最终失败的子调用。
    * 用户取消（aborted）时被强制结束的子调用按 ABORTED 收尾、不计入失败，因此纯粹的取消不会让 AGENT 记为错误；
    * 只有取消前已真实失败的子调用才会。会话被替代 / 插件卸载导致的收尾（interrupted）则按失败子调用计入。
    */
@@ -594,14 +606,16 @@ export class DshTraceCoordinator {
     if (reason.kind === "error") {
       return classifyErrorType("AGENT", reason.error?.code ?? "ERROR")
     }
-    const first = turn.firstFailure
+    const first = turn.failures[0]
     return first ? classifyErrorType(first.spanKind, first.code) : undefined
   }
 
-  /** 记录子调用失败（步骤级 / AGENT 级 error_type 取第一个失败子调用的分类） */
-  private noteFailure(turn: TurnState, step: StepState | undefined, record: FailureRecord) {
-    if (step && step.firstFailure === undefined) step.firstFailure = record
-    if (turn.firstFailure === undefined) turn.firstFailure = record
+  /**
+   * 记录步骤内的子调用失败（按发生顺序；步骤级与 AGENT 级 error_type 取第一个最终失败子调用的分类）。
+   * 失败记录在步骤结束时才计入 turn：LLM 调用失败后同一步骤内重试成功的，会在 completeLlm 里被移除。
+   */
+  private noteFailure(step: StepState | undefined, record: FailureRecord) {
+    if (step) step.failures.push(record)
   }
 
   /** 产出指标事件；任何异常只记日志，不影响 trace 上报 */
@@ -795,11 +809,20 @@ export class DshTraceCoordinator {
       responseEvent["error.type"] = failure.code
       responseEvent["error.message"] = failure.message
       responseEvent["gen_ai.call.status"] = false
+      state.failureEvent = responseEvent
     }
     turn.events.push(responseEvent)
     step.lastFinishReason = finishReason
     step.lastEndTimeMs = endTime
-    if (failure) this.noteFailure(turn, step, { spanKind: "LLM", code: failure.code })
+    if (failure) {
+      this.noteFailure(step, { spanKind: "LLM", code: failure.code })
+    } else {
+      // 本次 attempt 成功：同一步骤内此前失败的 attempt 已被重试覆盖，不再决定步骤 / AGENT 的失败
+      step.failures = step.failures.filter((record) => record.spanKind !== "LLM")
+      for (const llm of step.llms) {
+        if (llm.failureEvent) llm.failureEvent["dsh.llm.retry_recovered"] = true
+      }
+    }
     // LLM 调用结束即产出指标事件（每次重试 attempt 各计一次，与 span 一致）
     const event: CallMetricEvent = {
       spanKind: "LLM",
@@ -890,7 +913,7 @@ export class DshTraceCoordinator {
     const failure: FailureRecord | undefined = isError
       ? { spanKind: "TOOL", code: data.error?.code ?? "TOOL_ERROR" }
       : undefined
-    if (failure) this.noteFailure(turn, step, failure)
+    if (failure) this.noteFailure(step, failure)
     // 工具结束即产出指标事件
     this.emitMetric({
       spanKind: "TOOL",
@@ -923,7 +946,7 @@ export class DshTraceCoordinator {
     resultEvent["error.type"] = code
     resultEvent["error.message"] = message
     turn.events.push(resultEvent)
-    this.noteFailure(turn, step, { spanKind: "TOOL", code })
+    this.noteFailure(step, { spanKind: "TOOL", code })
     this.emitMetric({
       spanKind: "TOOL",
       conversationId: String(session.id),

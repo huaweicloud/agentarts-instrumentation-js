@@ -115,7 +115,7 @@ bash 版加 `trap ... EXIT`。
     `user.id` 未配置时取主机名，建议显式设置 `user.id`。指标不包含任何消息内容、
     提示词或工具参数 / 结果文本。（此前上报的 `agent.dsh.cwd` 工作目录已按要求移除，
     不再外发本地路径。）
-3. **项目维度标识**：运行沙箱环境变量 `AGENTARTS_USER_ID`、`AGENTARTS_PROJECT_ID`、
+3. **项目维度标识**：运行沙箱环境变量 `AGENTARTS_USER_ID`、`AGENTARTS_AGENT_PROJECT_ID`、
     `AGENTARTS_WORKSPACE_ID`、`AGENTARTS_CHANNEL_ID` 的值会作为 `agentarts.*` span 属性
     随每一个 span 上送。它们是平台注入的标识而非凭据；变量未设置时不上报对应属性。
     这些值**不写入插件日志**（日志只有属性键名与缺失的变量名）；读取或写入失败时

@@ -33,12 +33,12 @@ const DEFAULT_CONFIG = {
   // 指标（AOM）配置：周期增量 Gauge 的上报周期、基数上限与开关
   metrics: {
     exportIntervalSeconds: 60, // 上报周期（秒），规范建议 30 或 60
-    maxConversationCardinality: 100, // conversation_id 基数上限，超限归并为 other（0 表示不限制）
+    maxConversationCardinality: 10_000, // conversation_id 基数上限，超限归并为 other（0 表示不限制）
     maxUserCardinality: 100, // user_id 基数上限，同上
     maxSeriesPerWindow: 2000, // 单个上报周期内的序列总数上限，超限的新序列折叠到 other（0 表示不限制）
     legacyMetrics: false, // 过渡期双发旧的累计型指标（gen_ai.* / gen_ai_*）
     stateMetrics: true, // 上报状态类指标（活跃会话、实例数、CPU、内存）
-    stateScope: "process" // CPU / 内存口径：process（DSH 进程）| system（整机）
+    stateScope: "system" // CPU / 内存口径：system（整机，默认）| process（DSH 进程）
   }
 }
 
@@ -284,9 +284,10 @@ export function expandEnvPlaceholders(value: any, missing: Set<string> = new Set
  * 按大小写精确匹配读取环境变量。
  *
  * Windows 上 process.env 的属性访问不区分大小写：读取 agentarts_project_id 也能读到
- * AGENTARTS_PROJECT_ID。两者含义不同——前者是本插件"同名环境变量覆盖配置项"的配置键
- * （AOM 的 projectid），后者是平台注入沙箱的项目标识（写入 span 属性 agentarts.project.id）。
- * Object.keys 保留环境块里的原始大小写，据此做精确匹配，使各平台行为与 Linux 一致。
+ * Agentarts_Project_Id 这类仅大小写不同的变量。配置键的"同名环境变量覆盖配置项"只应命中
+ * 大小写完全一致的变量（例如 agentarts_project_id 是 AOM projectid 的配置键），否则各平台
+ * 行为不一致。Object.keys 保留环境块里的原始大小写，据此做精确匹配，使 Windows 与 Linux 一致。
+ * 沙箱环境变量（如 AGENTARTS_AGENT_PROJECT_ID）按同样的规则读取。
  */
 export function readEnvExact(
   name: string,
@@ -522,8 +523,10 @@ export function resolveReportingState(config: Record<string, any> | undefined): 
   if (apmWanted && !apmEnabled) missing.push("APM (endpoint + token)")
 
   const aomWanted = otel.agentarts_agentops_otel_agent_aom_enable === true
-  // agentarts_project_id 既是 AOM 的 gRPC projectid 头，也是指标的必填公共 Label
-  // （agentarts_project_id），缺失时数据无法归属项目，因此与端点/凭证同样视为必填。
+  // 开启 AOM 时，除端点与凭证外还有两项必填：
+  // - agentarts_project_id 既是 AOM 的 gRPC projectid 头，也是指标的必填公共 Label
+  //   （agentarts_project_id），缺失时数据无法归属项目；
+  // - agent_resource_id 是指标的必填公共 Label resource_id，缺失时数据无法按智能体资源聚合。
   const aomEnabled =
     aomWanted &&
     typeof otel.agentarts_agentops_aom_exporter_endpoint === "string" &&
@@ -533,8 +536,12 @@ export function resolveReportingState(config: Record<string, any> | undefined): 
     typeof otel.agentarts_agentops_aom_prometheus_id === "string" &&
     otel.agentarts_agentops_aom_prometheus_id !== "" &&
     typeof otel.agentarts_project_id === "string" &&
-    otel.agentarts_project_id !== ""
-  if (aomWanted && !aomEnabled) missing.push("AOM (endpoint + access code + prometheus id + project id)")
+    otel.agentarts_project_id !== "" &&
+    typeof otel.agent_resource_id === "string" &&
+    otel.agent_resource_id !== ""
+  if (aomWanted && !aomEnabled) {
+    missing.push("AOM (endpoint + access code + prometheus id + project id + resource id)")
+  }
 
   const enabled = config?.enabled !== false
   return { apmEnabled, aomEnabled, ready: enabled && (apmEnabled || aomEnabled), missing }
@@ -855,8 +862,7 @@ export function validateConfig(config: Record<string, any>): ConfigIssue[] {
     if (!otel.agentarts_agentops_aom_exporter_endpoint) missing.push("agentarts_agentops_aom_exporter_endpoint")
     if (!otel.agentarts_agentops_aom_prometheus_id) missing.push("agentarts_agentops_aom_prometheus_id")
     if (!otel.agentarts_project_id) missing.push("agentarts_project_id")
-    // resource_id 是指标的必填公共 Label；未配置时 service.name 回退 AgentArts.default.default，
-    // 指标仍可上报但无法按智能体资源聚合，因此只告警不阻止
+    // resource_id 是指标的必填公共 Label：开启 AOM 时必填，未配置时指标通道不会启用
     if (!otel.agent_resource_id) missing.push("agent_resource_id")
     if (missing.length > 0) {
       issues.push({

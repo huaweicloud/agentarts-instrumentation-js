@@ -110,11 +110,13 @@ test("键名环境变量：直接覆盖 otel 字段", () => {
   )
 })
 
-test("键名环境变量：变量名按大小写精确匹配，AGENTARTS_PROJECT_ID 不会覆盖配置项 agentarts_project_id", () => {
-  // 平台注入沙箱的项目标识（大写）与插件配置项（小写）只差大小写
-  const env = windowsLikeEnv({ AGENTARTS_PROJECT_ID: "sandbox-project" })
-  assert.equal(readEnvExact("AGENTARTS_PROJECT_ID", env), "sandbox-project")
+test("键名环境变量：变量名按大小写精确匹配，大小写不同的变量不会覆盖配置项 agentarts_project_id", () => {
+  // 模拟 Windows 的环境块：属性访问不区分大小写，Agentarts_Project_Id 这类只差大小写的变量
+  // 不应被当作配置键 agentarts_project_id；沙箱变量 AGENTARTS_AGENT_PROJECT_ID 与配置键名字不同，
+  // 在同样的环境里也不会被混淆
+  const env = windowsLikeEnv({ Agentarts_Project_Id: "wrong-case", AGENTARTS_AGENT_PROJECT_ID: "sandbox-project" })
   assert.equal(readEnvExact("agentarts_project_id", env), undefined)
+  assert.equal(readEnvExact("AGENTARTS_AGENT_PROJECT_ID", env), "sandbox-project")
 
   const config = { otel: { agentarts_project_id: "config-project" } }
   const unchanged = applyDirectEnvOverrides(config, env)
@@ -126,10 +128,11 @@ test("键名环境变量：变量名按大小写精确匹配，AGENTARTS_PROJECT
   assert.equal(overridden.otel.agentarts_project_id, "env-project")
 })
 
-test("键名环境变量：真实 process.env 下，AGENTARTS_PROJECT_ID 不覆盖 agentarts_project_id（Windows 上此前会覆盖）", () => {
+test("键名环境变量：真实 process.env 下，沙箱变量 AGENTARTS_AGENT_PROJECT_ID 与旧变量名 AGENTARTS_PROJECT_ID 都不会被当作配置项 agentarts_project_id", () => {
   const missing = path.join(os.tmpdir(), "agentarts-not-exist", "config.json")
-  // 注意不能同时传 agentarts_project_id: undefined：Windows 上它是同一个变量，会被一并删除
-  withEnv({ AGENTARTS_PROJECT_ID: "sandbox-project" }, () => {
+  // 旧变量名 AGENTARTS_PROJECT_ID 与配置键只差大小写：Windows 的环境块不区分大小写，直接按属性名
+  // 读取会把它当成 agentarts_project_id（此前因此覆盖过配置）；精确匹配后不会发生
+  withEnv({ AGENTARTS_AGENT_PROJECT_ID: "sandbox-project", AGENTARTS_PROJECT_ID: "old-name" }, () => {
     const config = loadConfig(missing)
     // 没有配置文件也没有命中任何配置键时 otel 段保持未定义（即没有被覆盖出一个 project id）
     assert.equal(config.otel?.agentarts_project_id, undefined)

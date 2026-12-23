@@ -3,6 +3,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { DshTraceCoordinator } from "../coordinator.js"
+import type { TurnEventRecord } from "../coordinator.js"
 import type { CallMetricEvent } from "../metrics/types.js"
 
 const silentLogger = { info: () => {}, warn: () => {}, debug: () => {} }
@@ -206,6 +207,63 @@ test("指标回调抛错不影响 turn 正常完成与 trace 上报", async () =
   await runLlm(coordinator, session, textThenStop)
   coordinator.onSessionEvent(session, { type: "turn/end", time: 1200, data: { turn: 1, reason: { kind: "stop" } } })
   assert.deepEqual(completed, [3], "trace 事件（turn / llm.request / llm.response）照常上报")
+})
+
+test("LLM 限流后重试成功：失败的 attempt 仍计入 LLM 失败，步骤与 AGENT 不计失败", async () => {
+  const { coordinator, session, events } = setup()
+  const reported: TurnEventRecord[][] = []
+  coordinator.onTurnComplete = (turnEvents) => {
+    reported.push(turnEvents)
+    return undefined
+  }
+  coordinator.onSessionEvent(session, { type: "turn/start", time: 1000, data: { turn: 1 } })
+  coordinator.onSessionEvent(session, { type: "step/start", time: 1100, data: { turn: 1, step: 1 } })
+  // 第一次 attempt 被限流
+  await runLlm(coordinator, session, [
+    { type: "finish", reason: { kind: "error", failure: { message: "slow down", code: "RATE_LIMIT" } } }
+  ])
+  // DSH 自动重试：同一步骤内的第二次 attempt 成功
+  await runLlm(coordinator, session, textThenStop)
+  coordinator.onSessionEvent(session, { type: "step/end", time: 1500, data: { turn: 1, step: 1 } })
+  coordinator.onSessionEvent(session, { type: "turn/end", time: 1600, data: { turn: 1, reason: { kind: "stop" } } })
+
+  assert.deepEqual(
+    events.map((e) => [e.spanKind, e.errorType]),
+    [
+      ["LLM", "rate_limit"],
+      ["LLM", undefined],
+      ["STEP", undefined],
+      ["AGENT", undefined]
+    ],
+    "失败的 attempt 计入 LLM 失败次数；步骤与 AGENT 以最终结果为准，不计失败"
+  )
+  const responses = reported[0].filter((e) => e["event.name"] === "llm.response")
+  assert.equal(responses.length, 2)
+  assert.equal(responses[0]["error.type"], "RATE_LIMIT", "失败的 attempt 自身保留失败信息（其 chat span 仍为 ERROR）")
+  assert.equal(responses[0]["dsh.llm.retry_recovered"], true, "被重试覆盖的失败 attempt 打上标记，span 状态据此忽略它")
+  assert.equal(responses[1]["dsh.llm.retry_recovered"], undefined)
+})
+
+test("LLM 重试后仍失败：步骤与 AGENT 仍计失败", async () => {
+  const { coordinator, session, events } = setup()
+  const rateLimited = [
+    { type: "finish", reason: { kind: "error", failure: { message: "slow down", code: "RATE_LIMIT" } } }
+  ]
+  coordinator.onSessionEvent(session, { type: "turn/start", time: 1000, data: { turn: 1 } })
+  coordinator.onSessionEvent(session, { type: "step/start", time: 1100, data: { turn: 1, step: 1 } })
+  await runLlm(coordinator, session, rateLimited)
+  await runLlm(coordinator, session, rateLimited)
+  coordinator.onSessionEvent(session, { type: "step/end", time: 1500, data: { turn: 1, step: 1 } })
+  coordinator.onSessionEvent(session, { type: "turn/end", time: 1600, data: { turn: 1, reason: { kind: "stop" } } })
+  assert.deepEqual(
+    events.map((e) => [e.spanKind, e.errorType]),
+    [
+      ["LLM", "rate_limit"],
+      ["LLM", "rate_limit"],
+      ["STEP", "rate_limit"],
+      ["AGENT", "rate_limit"]
+    ]
+  )
 })
 
 test("activeTurnCount：有 turn 进行中的会话数", () => {

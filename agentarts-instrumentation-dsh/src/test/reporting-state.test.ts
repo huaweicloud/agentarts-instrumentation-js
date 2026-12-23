@@ -15,7 +15,9 @@ const completeAom = {
   agentarts_agentops_aom_access_code: "c",
   agentarts_agentops_aom_prometheus_id: "p",
   // 既是 AOM 的 projectid 头，也是指标必填公共 Label agentarts_project_id
-  agentarts_project_id: "proj-1"
+  agentarts_project_id: "proj-1",
+  // 指标必填公共 Label resource_id
+  agent_resource_id: "agent-1"
 }
 
 test("resolveReportingState：无 otel 配置时不就绪", () => {
@@ -67,6 +69,20 @@ test("resolveReportingState：AOM 缺少项目 ID 时不就绪（agentarts_proje
   assert.equal(state.ready, false)
   assert.equal(state.aomEnabled, false)
   assert.match(state.missing[0], /project id/)
+})
+
+test("resolveReportingState：AOM 缺少 agent_resource_id 时不就绪（resource_id 是指标必填 Label）", () => {
+  const { agent_resource_id: _omitted, ...withoutResource } = completeAom
+  const state = resolveReportingState({ enabled: true, otel: { ...withoutResource } })
+  assert.equal(state.ready, false)
+  assert.equal(state.aomEnabled, false)
+  assert.match(state.missing[0], /resource id/)
+})
+
+test("resolveReportingState：只开 APM 时不要求 agent_resource_id", () => {
+  const state = resolveReportingState({ enabled: true, otel: { ...completeApm } })
+  assert.equal(state.ready, true)
+  assert.equal(state.apmEnabled, true)
 })
 
 test("resolveReportingState：enabled=false 时即使配置完整也不就绪", () => {
