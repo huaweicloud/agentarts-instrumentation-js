@@ -144,8 +144,6 @@ export interface OtelPipelineState {
   legacyInstruments: LegacyMetricInstruments | null
   /** 调用类指标累加器（AOM 开启时创建） */
   callMetrics: CallMetricsAggregator | null
-  /** 状态类指标的活跃会话数来源（由 plugin.ts 注入 coordinator） */
-  activeSessionsSupplier: (() => number) | null
   /** 指标 producer（导出失败窗口保留、健康计数用） */
   metricProducer: GenaiMetricProducer | null
   /**
@@ -183,7 +181,6 @@ export const pipelineState: OtelPipelineState = {
   meterProvider: null,
   legacyInstruments: null,
   callMetrics: null,
-  activeSessionsSupplier: null,
   metricProducer: null,
   cancelInFlightMetricExport: null,
 

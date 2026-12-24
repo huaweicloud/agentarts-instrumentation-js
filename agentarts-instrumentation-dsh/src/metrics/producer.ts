@@ -61,8 +61,6 @@ export interface SeriesValues {
 export interface StateMetricsSource {
   /** 采样器（含口径与实例标识） */
   sampler: StateMetricsSampler
-  /** 当前有 turn 进行中的会话数 */
-  activeSessions: () => number
 }
 
 /** 探针自身的上报通道 */
@@ -92,7 +90,7 @@ export interface GenaiMetricProducerOptions {
     requestFinalWindow(): void
   }
   scope?: { name: string; version?: string }
-  /** 未提供时不上报状态类指标 */
+  /** 未提供时不上报状态类指标（CPU / 内存使用率） */
   state?: StateMetricsSource
   /** 状态类指标采样 / 构造失败时的回调（调用类指标不受影响，仍正常导出） */
   onStateError?: (error: unknown) => void
@@ -252,18 +250,21 @@ export function heartbeatIdentities(base: BaseLabelSet[], userId: string): Serie
   }))
 }
 
-/** 状态类指标：当前活跃会话数、实例数、CPU 与内存使用率 */
+/**
+ * 状态类指标：CPU 与内存使用率（指标定义第 5 节保留的两项），取采样时刻的当前值。
+ *
+ * 两者都是进程级的当前值，统一带 instance：同一用户同时运行多个 DSH 进程（如 desktop 与 web）时，
+ * 各进程的序列由 instance 区分，不会相互覆盖——否则只剩最后一个上报进程的取值。
+ * 使用率是比率，多进程时不对 instance 求和，按 resource_id 取各进程的最大值或平均值。
+ */
 export function buildStateMetrics(
   common: CommonLabels,
   userId: string,
-  state: StateMetricsSource,
+  instanceId: string,
   sample: StateSample,
   startTime: HrTime,
   endTime: HrTime
 ): MetricData[] {
-  // 状态类指标都是进程级的当前值，统一带 instance：同一用户同时运行多个 DSH 进程（如 desktop 与 web）时，
-  // 各进程的序列由 instance 区分，不会相互覆盖——否则 agent_instances 永远是 1、
-  // agent_active_sessions 只剩最后一个上报进程的值。按 resource_id 对 instance 求和即为总数。
   const attrs: Attributes = {
     [LABELS.resourceId]: common.resource_id,
     [LABELS.resourceType]: common.resource_type,
@@ -271,18 +272,9 @@ export function buildStateMetrics(
     [LABELS.conversationId]: "",
     [LABELS.projectId]: common.agentarts_project_id,
     [LABELS.probeVersion]: common.probe_version,
-    [LABELS.instance]: state.sampler.instanceId
+    [LABELS.instance]: instanceId
   }
-  const points: MetricPoint[] = [
-    {
-      name: METRIC_NAMES.activeSessions,
-      value: Math.max(0, Math.trunc(state.activeSessions())),
-      attributes: attrs,
-      valueType: INT
-    },
-    // 单个 DSH 进程只能感知自己：每个进程上报 1
-    { name: METRIC_NAMES.instances, value: 1, attributes: attrs, valueType: INT }
-  ]
+  const points: MetricPoint[] = []
   if (sample.cpuRatio !== null) {
     points.push({
       name: METRIC_NAMES.cpuUtilization,
@@ -634,7 +626,7 @@ export class GenaiMetricProducer implements MetricProducer {
             ...buildStateMetrics(
               this.options.commonLabels,
               this.options.userId,
-              state,
+              state.sampler.instanceId,
               state.sampler.sample(),
               this.startedAt,
               endTime

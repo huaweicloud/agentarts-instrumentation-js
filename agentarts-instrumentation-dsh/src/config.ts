@@ -37,7 +37,7 @@ const DEFAULT_CONFIG = {
     maxUserCardinality: 100, // user_id 基数上限，同上
     maxSeriesPerWindow: 2000, // 单个上报周期内的序列总数上限，超限的新序列折叠到 other（0 表示不限制）
     legacyMetrics: false, // 过渡期双发旧的累计型指标（gen_ai.* / gen_ai_*）
-    stateMetrics: true, // 上报状态类指标（活跃会话、实例数、CPU、内存）
+    stateMetrics: true, // 上报状态类指标（CPU、内存使用率）
     stateScope: "system" // CPU / 内存口径：system（整机，默认）| process（DSH 进程）
   }
 }

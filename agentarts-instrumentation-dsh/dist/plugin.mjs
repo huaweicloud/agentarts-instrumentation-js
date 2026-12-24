@@ -41727,7 +41727,7 @@ var DEFAULT_CONFIG = {
     legacyMetrics: false,
     // 过渡期双发旧的累计型指标（gen_ai.* / gen_ai_*）
     stateMetrics: true,
-    // 上报状态类指标（活跃会话、实例数、CPU、内存）
+    // 上报状态类指标（CPU、内存使用率）
     stateScope: "system"
     // CPU / 内存口径：system（整机，默认）| process（DSH 进程）
   }
@@ -43068,14 +43068,6 @@ var DshTraceCoordinator = class {
   // 子 agent 独立名称：key = childSessionId，value = subagent/catalog 事件注册的 name
   //（父 session 的 catalog 事件写入；子 startTurn 查名用于 root span 名）
   subagentNames = /* @__PURE__ */ new Map();
-  /** 当前有 turn 正在进行（turn 已开始且尚未结束）的会话数 */
-  activeTurnCount() {
-    let count = 0;
-    for (const state2 of this.sessions.values()) {
-      if (state2.turn !== void 0) count += 1;
-    }
-    return count;
-  }
   adoptSession(session) {
     const id = String(session.id);
     const previous = this.sessions.get(id);
@@ -43867,7 +43859,6 @@ var pipelineState = {
   meterProvider: null,
   legacyInstruments: null,
   callMetrics: null,
-  activeSessionsSupplier: null,
   metricProducer: null,
   cancelInFlightMetricExport: null,
   pipelineToken: null,
@@ -44682,8 +44673,7 @@ var METRIC_NAMES = {
   ttftSum: "genai_time_to_first_token_seconds_sum",
   ttftBucket: "genai_time_to_first_token_seconds_bucket",
   tokenUsage: "genai_token_usage_count",
-  activeSessions: "agent_active_sessions",
-  instances: "agent_instances",
+  // 状态类指标：指标定义第 5 节只保留 CPU 与内存使用率
   cpuUtilization: "agent_cpu_utilization_ratio",
   memoryUtilization: "agent_memory_utilization_ratio",
   // 探针自监控：只上报导出次数与导出失败次数两类计数
@@ -44698,8 +44688,6 @@ var METRIC_DESCRIPTIONS = {
   [METRIC_NAMES.ttftSum]: "Total time to first token of streaming calls in the current export interval",
   [METRIC_NAMES.ttftBucket]: "Time to first token histogram buckets of streaming calls in the current export interval",
   [METRIC_NAMES.tokenUsage]: "LLM token usage in the current export interval",
-  [METRIC_NAMES.activeSessions]: "Number of sessions with a turn in progress",
-  [METRIC_NAMES.instances]: "Number of running agent instances reported by this process",
   [METRIC_NAMES.cpuUtilization]: "CPU utilization of the agent process, 0 to 1",
   [METRIC_NAMES.memoryUtilization]: "Memory utilization of the agent process, 0 to 1",
   [METRIC_NAMES.probeExportCount]: "Number of probe export calls completed in the current export interval",
@@ -45146,7 +45134,7 @@ function heartbeatIdentities(base, userId) {
     userId
   }));
 }
-function buildStateMetrics(common, userId, state2, sample, startTime, endTime) {
+function buildStateMetrics(common, userId, instanceId, sample, startTime, endTime) {
   const attrs = {
     [LABELS.resourceId]: common.resource_id,
     [LABELS.resourceType]: common.resource_type,
@@ -45154,18 +45142,9 @@ function buildStateMetrics(common, userId, state2, sample, startTime, endTime) {
     [LABELS.conversationId]: "",
     [LABELS.projectId]: common.agentarts_project_id,
     [LABELS.probeVersion]: common.probe_version,
-    [LABELS.instance]: state2.sampler.instanceId
+    [LABELS.instance]: instanceId
   };
-  const points = [
-    {
-      name: METRIC_NAMES.activeSessions,
-      value: Math.max(0, Math.trunc(state2.activeSessions())),
-      attributes: attrs,
-      valueType: INT
-    },
-    // 单个 DSH 进程只能感知自己：每个进程上报 1
-    { name: METRIC_NAMES.instances, value: 1, attributes: attrs, valueType: INT }
-  ];
+  const points = [];
   if (sample.cpuRatio !== null) {
     points.push({
       name: METRIC_NAMES.cpuUtilization,
@@ -45442,7 +45421,7 @@ var GenaiMetricProducer = class {
             ...buildStateMetrics(
               this.options.commonLabels,
               this.options.userId,
-              state2,
+              state2.sampler.instanceId,
               state2.sampler.sample(),
               this.startedAt,
               endTime
@@ -46214,10 +46193,8 @@ function initMetricsPipeline(config, resource, settings, options, apmEnabled) {
       userId: options.userId ?? "",
       aggregator: pipelineState.callMetrics,
       scope: { name: SCOPE_NAME, version: PROBE_VERSION },
-      state: settings.stateMetrics ? {
-        sampler,
-        activeSessions: () => pipelineState.activeSessionsSupplier?.() ?? 0
-      } : void 0,
+      // 状态类指标只有 CPU / 内存使用率，由采样器采样；instance 也取自采样器
+      state: settings.stateMetrics ? { sampler } : void 0,
       onStateError: (error) => {
         noteObserverError(error);
         logErrorLimited("state-metrics", "[agentarts-dsh] state metrics sampling failed (call metrics unaffected):", error);
@@ -46287,9 +46264,6 @@ function recordCallMetric(event) {
     reportObserverError("metric-record", "metric recording failed:", error);
   }
 }
-function setActiveSessionsSupplier(supplier) {
-  pipelineState.activeSessionsSupplier = supplier;
-}
 
 // src/otel/shutdown.ts
 var DSH_HOST_SHUTDOWN_TIMEOUT_MS = 5e3;
@@ -46340,7 +46314,6 @@ async function shutdownOtel(token) {
   pipelineState.cancelInFlightMetricExport = null;
   pipelineState.batchSpanProcessor = null;
   pipelineState.traceResend = null;
-  pipelineState.activeSessionsSupplier = null;
   if (pipelineState.hostShutdown) {
     log(
       `[agentarts-dsh] host shutdown in progress: final flush budget ${budgetMs}ms (DSH force-exits the process about ${DSH_HOST_SHUTDOWN_TIMEOUT_MS / 1e3}s after the shutdown signal)`
@@ -47265,7 +47238,6 @@ var DshMetricsPlugin = class {
     coordinator.onMetricEvent = recordCallMetric;
     coordinator.onObserverError = (message) => noteObserverError(new Error(message));
     this.coordinator = coordinator;
-    setActiveSessionsSupplier(() => this.coordinator?.activeTurnCount() ?? 0);
     for (const session of dsh.sessions.list()) coordinator.adoptSession(session);
     const stopConfigWatch = watchConfig(
       CONFIG_PATH,

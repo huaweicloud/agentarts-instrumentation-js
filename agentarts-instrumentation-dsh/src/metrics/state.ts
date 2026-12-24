@@ -1,12 +1,13 @@
 // 状态类指标采样：CPU / 内存使用率（当前值，不做窗口求和）。
 //
+// 指标定义第 5 节保留的状态类指标只有这两项：会话数、实例数、网络收发字节数与
+// 知识库剩余容量已从规范移除，探针不上报（agent_active_sessions、agent_instances、
+// agent_network_io_bytes_interval、knowledge_base_remaining_capacity_bytes）。
+//
 // 口径可配置（metrics.stateScope）：
 // - system（默认）：整机 CPU / 内存使用率。
 // - process：DSH 进程自身。CPU 为进程占用的 CPU 时间占整机全部核心的比例，
 //   内存为进程 RSS 占整机总内存的比例。
-//
-// Node.js 没有跨平台的系统网络字节数 API，DSH 也没有知识库概念，因此
-// agent_network_io_bytes_interval 与 knowledge_base_remaining_capacity_bytes 不上报。
 import * as os from "node:os"
 
 export const STATE_SCOPES = ["process", "system"] as const

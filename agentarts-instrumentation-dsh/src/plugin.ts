@@ -23,7 +23,6 @@ import {
   markHostShutdown,
   recordCallMetric,
   reportEvents,
-  setActiveSessionsSupplier,
   setAgentName,
   setCaptureContentEnabled,
   setContentCharsLimit,
@@ -204,8 +203,6 @@ export default class DshMetricsPlugin {
     // 观测面自身异常计入健康计数（health.json）
     coordinator.onObserverError = (message) => noteObserverError(new Error(message))
     this.coordinator = coordinator
-    // 状态类指标 agent_active_sessions：当前有 turn 进行中的会话数
-    setActiveSessionsSupplier(() => this.coordinator?.activeTurnCount() ?? 0)
     for (const session of dsh.sessions.list()) coordinator.adoptSession(session)
     // 热重载：轻量字段（features/agent_name）即时生效；otel/metrics/enabled/outputDir/user.id
     // 变更只提示重启（OTel 管线与 userId 在构造期绑定，不支持热切换）。

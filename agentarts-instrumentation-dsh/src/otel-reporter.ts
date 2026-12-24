@@ -155,8 +155,7 @@ export {
   resolveExportMaxDataPoints,
   countDataPoints,
   splitResourceMetricsByDataPoints,
-  recordCallMetric,
-  setActiveSessionsSupplier
+  recordCallMetric
 } from "./otel/metrics.js"
 
 export {

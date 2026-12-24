@@ -384,13 +384,18 @@ function main() {
       "genai_time_to_first_token_seconds_bucket",
       "genai_time_to_first_token_seconds_sum",
       "genai_token_usage_count",
-      "agent_active_sessions",
-      "agent_instances"
+      "agent_cpu_utilization_ratio",
+      "agent_memory_utilization_ratio"
     ]
     for (const name of expectedMetrics) {
       if (metricNames.includes(name)) ok(`指标 ${name}`)
       else fail(`缺少指标 ${name}`)
     }
+    // 指标定义第 5 节已移除的状态指标不再上报
+    const removedStateMetrics = ["agent_active_sessions", "agent_instances", "agent_network_io_bytes_interval"]
+    const leaked = points.filter((point) => removedStateMetrics.includes(point.name))
+    if (leaked.length === 0) ok(`已从指标定义移除的状态指标不再上报（${removedStateMetrics.join(", ")}）`)
+    else fail(`仍在上报已从指标定义移除的状态指标：${leaked.map((point) => point.name).join(", ")}`)
     // 本轮对话没有失败调用：genai_call_errors_count 只在有失败时上报，空闲心跳也不为它补 0
     const errorPoints = points.filter((point) => point.name === "genai_call_errors_count")
     if (errorPoints.length === 0) ok("没有失败调用时不产出 genai_call_errors_count（心跳不补 0）")

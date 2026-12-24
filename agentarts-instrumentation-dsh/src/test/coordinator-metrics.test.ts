@@ -266,15 +266,6 @@ test("LLM 重试后仍失败：步骤与 AGENT 仍计失败", async () => {
   )
 })
 
-test("activeTurnCount：有 turn 进行中的会话数", () => {
-  const { coordinator, session } = setup()
-  assert.equal(coordinator.activeTurnCount(), 0)
-  coordinator.onSessionEvent(session, { type: "turn/start", time: 1000, data: { turn: 1 } })
-  assert.equal(coordinator.activeTurnCount(), 1)
-  coordinator.onSessionEvent(session, { type: "turn/end", time: 1200, data: { turn: 1, reason: { kind: "stop" } } })
-  assert.equal(coordinator.activeTurnCount(), 0)
-})
-
 test("子 agent 的 turn 也计为 AGENT 调用，conversation_id 取子会话 ID", async () => {
   const { coordinator, events } = setup()
   const child = { id: "child-1", header: { parentSession: "s1" } }

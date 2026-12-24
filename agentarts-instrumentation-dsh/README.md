@@ -71,7 +71,8 @@ DSH 运行时 ── session/created|event|disposed、llm/stream ──▶ coord
 - **指标**：LLM / 工具 / 步骤 / turn 每次结束都即时累计，每个上报周期（默认 60 秒，周期边界与 UTC 整分对齐）以**周期增量 Gauge** 导出
   `genai_call_count`、`genai_call_errors_count`（`error_type`）、`genai_call_duration_seconds_{sum,bucket}`、
   `genai_time_to_first_token_seconds_{sum,bucket}`、`genai_token_usage_count`（`usage_type`），以及状态类指标
-  `agent_active_sessions`、`agent_instances`、`agent_cpu_utilization_ratio`、`agent_memory_utilization_ratio`。
+  `agent_cpu_utilization_ratio`、`agent_memory_utilization_ratio`（带 `instance`，区分同一用户的多个 DSH 进程；
+  指标定义只保留这两项状态类指标）。
   探针自身的导出次数与导出失败次数也作为周期增量指标上报（`agentarts_probe_export_count`、
   `agentarts_probe_export_failure_count`，按 `channel` 区分），用于对导出失败告警。
   公共 Label 为 Span 属性的去点号投影（`resource_id`、`resource_type`、`user_id`、`conversation_id`、
