@@ -31,7 +31,8 @@
   属性：`traceloop.span.type`、`gen_ai.call.type=SDK`、`gen_ai.operation.name`、`gen_ai.memory.operation` / `.type` /
   `.space.id` / `.session.id` / `.endpoint` / `.operation.latency_ms`、`http.status_code`、`gen_ai.memory.response.size_bytes`，
   失败时带 `gen_ai.memory.error.type`（超时 / 网络错误 / `HTTP_<status>`）；请求 / 响应体只在 `captureMessageContent` 开启时采集，
-  并受 `maxContentChars` 限长。探针不新增任何数据面配置（端点与密钥由记忆插件管理），不向 session log 写入新事件类型，
+  写在记忆类 span 的 `gen_ai.memory.input.messages` / `gen_ai.memory.output.messages`（与 AgentArts TRACE 语义规范、Python 版记忆探针
+  一致；不复用 LLM / 根 span 的 `gen_ai.input.messages` / `gen_ai.output.messages`），并受 `maxContentChars` 限长。探针不新增任何数据面配置（端点与密钥由记忆插件管理），不向 session log 写入新事件类型，
   非 memory 请求原样透传。联调验证步骤见接入指导「记忆观测联调验证」。
 - `features.memory.enabled`：记忆观测开关，默认 `true`，热生效；关闭时补丁对请求纯透传，插件卸载时还原原始 `fetch`。
   配置脚本新增 `-MemoryEnabled` / `--memory-enabled`。

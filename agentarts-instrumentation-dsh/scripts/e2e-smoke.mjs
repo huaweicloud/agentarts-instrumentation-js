@@ -408,15 +408,19 @@ function main() {
       ok("memory span 属性齐全：span.kind / traceloop.span.type / call.type / operation.name / memory.* / http.status_code / latency_ms，状态 OK")
     else fail(`memory span 属性不符：${JSON.stringify(memoryAttrs)}`)
     if (
-      memoryAttrs["gen_ai.input.messages"] === searchInput &&
-      String(memoryAttrs["gen_ai.output.messages"] ?? "").includes('"path":"/v1/core/spaces/space-e2e/memories/search"') &&
-      typeof memoryAttrs["gen_ai.memory.response.size_bytes"] === "number"
+      memoryAttrs["gen_ai.memory.input.messages"] === searchInput &&
+      String(memoryAttrs["gen_ai.memory.output.messages"] ?? "").includes('"path":"/v1/core/spaces/space-e2e/memories/search"') &&
+      typeof memoryAttrs["gen_ai.memory.response.size_bytes"] === "number" &&
+      // gen_ai.input.messages / gen_ai.output.messages 是 LLM / 根 span 的命名，memory span 不使用
+      !("gen_ai.input.messages" in memoryAttrs) &&
+      !("gen_ai.output.messages" in memoryAttrs)
     )
-      ok("内容采集开启时 memory span 带请求体、响应体与响应长度")
-    else fail(`memory span 的请求 / 响应体不符：${JSON.stringify({
-      input: memoryAttrs["gen_ai.input.messages"],
-      output: memoryAttrs["gen_ai.output.messages"]
-    })}`)
+      ok("内容采集开启时 memory span 带 gen_ai.memory.input/output.messages（请求体 / 响应体）与响应长度")
+    else
+      fail(`memory span 的请求 / 响应体不符：${JSON.stringify({
+        input: memoryAttrs["gen_ai.memory.input.messages"],
+        output: memoryAttrs["gen_ai.memory.output.messages"]
+      })}`)
     if (
       memoryList &&
       memoryList.attributes["gen_ai.memory.session.id"] === "sess-e2e" &&

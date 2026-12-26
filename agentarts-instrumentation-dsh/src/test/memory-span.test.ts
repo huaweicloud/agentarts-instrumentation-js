@@ -334,24 +334,27 @@ test("失败（网络错误）：没有 http.status_code，error.type 为分类�
   assert.equal("http.status_code" in memory.attributes, false)
 })
 
-test("内容采集：开启时带 gen_ai.input/output.messages 并按 maxContentChars 限长；关闭时不带", async () => {
+test("内容采集：开启时带 gen_ai.memory.input/output.messages 并按 maxContentChars 限长；关闭时不带", async () => {
   const long = "x".repeat(5_000)
   const captured = await withPipeline(
     (coordinator) => driveToolTurn(coordinator, { input: '{"query":"secret"}', output: long }),
     { maxContentChars: 1_000 }
   )
   const memory = byName(captured, "memory.search_memories")
-  assert.equal(memory.attributes["gen_ai.input.messages"], '{"query":"secret"}')
-  const output = String(memory.attributes["gen_ai.output.messages"])
+  assert.equal(memory.attributes["gen_ai.memory.input.messages"], '{"query":"secret"}')
+  const output = String(memory.attributes["gen_ai.memory.output.messages"])
   assert.ok(output.startsWith("xxxx"), "保留开头")
   assert.ok(output.includes(TRUNCATED_MARKER), `超出预算的部分被截断：${output.slice(-60)}`)
   assert.ok(output.length < long.length)
+  // gen_ai.input.messages / gen_ai.output.messages 是 LLM / 根 span 的规范内命名，memory span 不得使用
+  assert.equal("gen_ai.input.messages" in memory.attributes, false, "memory span 不使用 LLM / 根 span 的通用属性名")
+  assert.equal("gen_ai.output.messages" in memory.attributes, false, "memory span 不使用 LLM / 根 span 的通用属性名")
 
   const hidden = await withPipeline((coordinator) => driveToolTurn(coordinator, { input: '{"query":"secret"}', output: '{"hits":[]}' }), {
     captureMessageContent: false
   })
   const attrs = byName(hidden, "memory.search_memories").attributes
-  assert.equal("gen_ai.input.messages" in attrs, false, "采集关闭时不带请求体")
-  assert.equal("gen_ai.output.messages" in attrs, false, "采集关闭时不带响应体")
+  assert.equal("gen_ai.memory.input.messages" in attrs, false, "采集关闭时不带请求体")
+  assert.equal("gen_ai.memory.output.messages" in attrs, false, "采集关闭时不带响应体")
   assert.equal(attrs["gen_ai.memory.response.size_bytes"], 11, "长度与状态码不受开关影响")
 })

@@ -43371,8 +43371,8 @@ var DshTraceCoordinator = class {
     set("gen_ai.memory.error.type", record.errorCode);
     set("error.message", record.errorMessage);
     if (this.config.features.captureMessageContent) {
-      set("gen_ai.input.messages", record.input);
-      set("gen_ai.output.messages", record.output);
+      set("gen_ai.memory.input.messages", record.input);
+      set("gen_ai.memory.output.messages", record.output);
     }
     return event;
   }
@@ -47238,8 +47238,8 @@ function processMemorySpan(event, root = false) {
     setAttr(span, "http.status_code", event["http.status_code"]);
     setAttr(span, "gen_ai.memory.response.size_bytes", event["gen_ai.memory.response.size_bytes"]);
     if (captureContent()) {
-      setAttr(span, "gen_ai.input.messages", contentAttribute(event["gen_ai.input.messages"]));
-      setAttr(span, "gen_ai.output.messages", contentAttribute(event["gen_ai.output.messages"]));
+      setAttr(span, "gen_ai.memory.input.messages", contentAttribute(event["gen_ai.memory.input.messages"]));
+      setAttr(span, "gen_ai.memory.output.messages", contentAttribute(event["gen_ai.memory.output.messages"]));
     }
     span.setAttribute("gen_ai.call.status", !failed);
     if (failed) {

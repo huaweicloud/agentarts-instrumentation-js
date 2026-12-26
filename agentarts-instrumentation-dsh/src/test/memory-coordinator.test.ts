@@ -291,6 +291,9 @@ test("会话销毁后的 capture 推送：独立事件只带标识类字段，�
   for (const key of ["gen_ai.input.messages", "gen_ai.output.messages", "gen_ai.usage.input_tokens", "dsh.turn.end_reason"]) {
     assert.equal(key in event, false, `独立 memory 事件不应带上轮的 ${key}`)
   }
+  for (const key of ["gen_ai.memory.input.messages", "gen_ai.memory.output.messages"]) {
+    assert.equal(key in event, false, `没有读到正文的调用不应带 ${key}`)
+  }
   const memoryMetrics = memoryMetricsOf(metrics)
   assert.equal(memoryMetrics.length, 1, "会话销毁时 AGENT 指标照常产出，MEMORY 指标只有这一条")
   assert.equal(memoryMetrics[0].conversationId, "s1")
@@ -356,15 +359,15 @@ test("错误分类：HTTP 状态码 / 网络错误归 memory_error，调用方�
   assert.ok(memoryMetrics.every((m) => m.conversationId === "s1" && m.userId === "u1"))
 })
 
-test("内容采集：开启时事件带请求体 / 响应体，关闭时不带；失败时带 error.message", () => {
+test("内容采集：开启时事件以 gen_ai.memory.input/output.messages 带请求体 / 响应体，关闭时不带；失败时带 error.message", () => {
   const off = makeCoordinator(false)
   off.coordinator.adoptSession(session)
   off.coordinator.onSessionEvent(session, { type: "turn/start", time: 1, data: { turn: 1 } })
   memoryCall(off.coordinator, { input: '{"query":"secret"}', output: '{"hits":[]}' })
   off.coordinator.onSessionEvent(session, { type: "turn/end", time: 60, data: { turn: 1, reason: { kind: "stop" } } })
   const offEvent = off.turns[0].find((e) => e["event.name"] === "memory.call")!
-  assert.equal("gen_ai.input.messages" in offEvent, false)
-  assert.equal("gen_ai.output.messages" in offEvent, false)
+  assert.equal("gen_ai.memory.input.messages" in offEvent, false)
+  assert.equal("gen_ai.memory.output.messages" in offEvent, false)
   assert.equal(offEvent["http.status_code"], 200, "状态码不受内容开关影响")
   assert.equal(offEvent["gen_ai.memory.response.size_bytes"], 11, "长度不受内容开关影响")
 
@@ -375,8 +378,11 @@ test("内容采集：开启时事件带请求体 / 响应体，关闭时不带�
   memoryCall(on.coordinator, { statusCode: 404, errorCode: "HTTP_404", errorMessage: "not found" })
   on.coordinator.onSessionEvent(session, { type: "turn/end", time: 60, data: { turn: 1, reason: { kind: "stop" } } })
   const events = on.turns[0].filter((e) => e["event.name"] === "memory.call")
-  assert.equal(events[0]["gen_ai.input.messages"], '{"query":"secret"}')
-  assert.equal(events[0]["gen_ai.output.messages"], '{"hits":[]}')
+  assert.equal(events[0]["gen_ai.memory.input.messages"], '{"query":"secret"}')
+  assert.equal(events[0]["gen_ai.memory.output.messages"], '{"hits":[]}')
+  // gen_ai.input.messages / gen_ai.output.messages 是 LLM / 根 span 的规范内命名，memory 事件不得使用
+  assert.equal("gen_ai.input.messages" in events[0], false, "memory 事件不使用 LLM / 根 span 的通用属性名")
+  assert.equal("gen_ai.output.messages" in events[0], false, "memory 事件不使用 LLM / 根 span 的通用属性名")
   assert.equal(events[0]["gen_ai.call.status"], true)
   assert.equal(events[1]["gen_ai.memory.error.type"], "HTTP_404")
   assert.equal(events[1]["error.message"], "not found")

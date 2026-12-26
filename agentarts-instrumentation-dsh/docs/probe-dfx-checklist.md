@@ -119,7 +119,7 @@ DSH 宿主进程
 | 日志脱敏 | P0 | ✅ | APM token 与 AOM 接入码登记为敏感值，文件日志的任何参数在写入前替换为 `***`；端点中的 userinfo 只保留 `***@host`；告警信息不回显凭据；有单元测试断言凭据不出现在日志文件中（`src/logger.ts` `setRedactedValues` / `redactEndpoint`） |
 | 输入校验 | P0 | ✅ | 写入 gRPC metadata 的值去掉 CR / LF 等控制字符，配置里出现时启动告警；metadata 键全部小写；导出批量 / 字节预算等数值环境变量非法时回退默认值并记录 |
 | 传输安全 | P0 | ⚠️ | 域名形式的端点默认补 `https://`；IP 或非 443 端口的端点默认补 `http://`（内网 gRPC 约定，需走 TLS 时显式写 `https://`）；没有跳过证书校验的选项 |
-| PII 控制 | P0 | ✅ | `features.captureMessageContent` 总开关（默认开启、热生效），关闭后 `skill` 工具仍只上报技能名，记忆数据面调用的请求体 / 响应体（`memory.*` span 的 `gen_ai.input/output.messages`）也不上报；`features.maxContentChars`（默认 20 万字符，热生效）对输入 / 输出消息、工具参数与结果、记忆调用的请求体 / 响应体做截断，截断处带标记（结构化内容截断后仍是合法 JSON，字符串原文则不是）。字段级的 drop / redact 规则尚未提供（P1）。记忆调用的公共属性只按白名单沿用会话的标识与资源字段，不带入该会话的对话内容 |
+| PII 控制 | P0 | ✅ | `features.captureMessageContent` 总开关（默认开启、热生效），关闭后 `skill` 工具仍只上报技能名，记忆数据面调用的请求体 / 响应体（`memory.*` span 的 `gen_ai.memory.input/output.messages`）也不上报；`features.maxContentChars`（默认 20 万字符，热生效）对输入 / 输出消息、工具参数与结果、记忆调用的请求体 / 响应体做截断，截断处带标记（结构化内容截断后仍是合法 JSON，字符串原文则不是）。字段级的 drop / redact 规则尚未提供（P1）。记忆调用的公共属性只按白名单沿用会话的标识与资源字段，不带入该会话的对话内容 |
 | 最小权限 | P0 | ✅ | 凭据只用于 gRPC metadata，不进入任何 span 属性；配置脚本的中间文件在失败路径也会清理（`try/finally` / `trap`）；含明文凭据的备份最多保留 5 份并同样收紧权限 |
 | 制品签名 / SBOM | P1 | ❌ | 没有制品签名或 SBOM；依赖漏洞曾用 `npm audit` 清零（`SECURITY-NOTES.md`） |
 

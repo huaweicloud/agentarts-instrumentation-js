@@ -676,6 +676,8 @@ function memoryEndTimeMs(event: TurnEventRecord): number {
  * 挂在工具 / 步骤 / 根 span 下时，必须在期望的父 span 的上下文内调用：父 span 取自当前活动上下文；
  * root 为真时建成独立根 span（忽略当前活动上下文里的任何 span）。
  * 属性与 APM 实测基线逐项对齐；请求 / 响应体只在内容采集开启时写入，并按字符预算限长。
+ * 请求 / 响应体使用记忆类 span 的 gen_ai.memory.input.messages / gen_ai.memory.output.messages，
+ * 不复用 LLM / 根 span 的 gen_ai.input.messages / gen_ai.output.messages。
  * memory 调用的失败只标记本 span：不改变所在工具 / 步骤 / 根 span 的状态（记忆数据面是辅助依赖，
  * 工具与整轮的成败以 DSH 自己的事件为准）。
  */
@@ -704,8 +706,8 @@ function processMemorySpan(event: TurnEventRecord, root = false) {
     setAttr(span, "http.status_code", event["http.status_code"])
     setAttr(span, "gen_ai.memory.response.size_bytes", event["gen_ai.memory.response.size_bytes"])
     if (captureContent()) {
-      setAttr(span, "gen_ai.input.messages", contentAttribute(event["gen_ai.input.messages"]))
-      setAttr(span, "gen_ai.output.messages", contentAttribute(event["gen_ai.output.messages"]))
+      setAttr(span, "gen_ai.memory.input.messages", contentAttribute(event["gen_ai.memory.input.messages"]))
+      setAttr(span, "gen_ai.memory.output.messages", contentAttribute(event["gen_ai.memory.output.messages"]))
     }
     span.setAttribute("gen_ai.call.status", !failed)
     if (failed) {

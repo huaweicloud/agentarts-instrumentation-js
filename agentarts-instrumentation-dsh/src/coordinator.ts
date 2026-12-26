@@ -593,9 +593,11 @@ export class DshTraceCoordinator {
     set("gen_ai.memory.response.size_bytes", record.responseSizeBytes)
     set("gen_ai.memory.error.type", record.errorCode)
     set("error.message", record.errorMessage)
+    // 请求 / 响应正文属于记忆类 span，走 gen_ai.memory.* 命名空间（与 AgentArts TRACE 语义规范的 MEMORY 章节、
+    // Python 版记忆探针一致）；gen_ai.input.messages / gen_ai.output.messages 是 LLM / 根 span 的规范内命名，不用于 memory 调用
     if (this.config.features.captureMessageContent) {
-      set("gen_ai.input.messages", record.input)
-      set("gen_ai.output.messages", record.output)
+      set("gen_ai.memory.input.messages", record.input)
+      set("gen_ai.memory.output.messages", record.output)
     }
     return event
   }
