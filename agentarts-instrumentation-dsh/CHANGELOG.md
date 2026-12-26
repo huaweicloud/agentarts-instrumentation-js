@@ -19,6 +19,22 @@
 
 ### 新增
 
+- **记忆观测（`memory.*` 子 span + `MEMORY` 指标）**：安装记忆插件（`dsh-agentarts-memory`）后，探针在进程内包装
+  `globalThis.fetch`，按 URL 路径 `/v1/core/spaces/` 识别记忆插件发往 AgentArts memory 数据面的 REST 调用
+  （语义检索、删除长期记忆、建立 / 列出记忆会话、写入 / 读取会话消息，其余走 `memory.http` 兜底），
+  在调用链上生成 `gen_ai.span.kind=MEMORY` 的 `memory.*` 子 span，并把每次调用计入 `span_kind=MEMORY` 的 `genai_*` 指标。
+  子 span 按发起位置挂靠：正在执行的工具（`execute_tool`）→ 当前步骤（`react step`）→ 当前 turn 的根 span →
+  独立根 span（会话销毁后 capture 推送的调用，靠 `gen_ai.conversation.id` 关联会话）。
+  会话归属：URL 里带 memory 会话 ID 且登记过归属的调用按登记精确归属，其余按探针当前的活动上下文推断
+  （优先正在执行工具的会话，其次最近有活动的会话；没有活动 turn 时取 60 秒内最近结束 turn 或最近销毁的会话），
+  推断不出时不带会话 ID。记忆调用的公共属性只按白名单沿用会话的标识与资源字段，不带入该会话的对话内容。
+  属性：`traceloop.span.type`、`gen_ai.call.type=SDK`、`gen_ai.operation.name`、`gen_ai.memory.operation` / `.type` /
+  `.space.id` / `.session.id` / `.endpoint` / `.operation.latency_ms`、`http.status_code`、`gen_ai.memory.response.size_bytes`，
+  失败时带 `gen_ai.memory.error.type`（超时 / 网络错误 / `HTTP_<status>`）；请求 / 响应体只在 `captureMessageContent` 开启时采集，
+  并受 `maxContentChars` 限长。探针不新增任何数据面配置（端点与密钥由记忆插件管理），不向 session log 写入新事件类型，
+  非 memory 请求原样透传。联调验证步骤见接入指导「记忆观测联调验证」。
+- `features.memory.enabled`：记忆观测开关，默认 `true`，热生效；关闭时补丁对请求纯透传，插件卸载时还原原始 `fetch`。
+  配置脚本新增 `-MemoryEnabled` / `--memory-enabled`。
 - **指标上报（AOM）**：LLM / 工具 / 步骤 / turn 每次结束即累计，按周期（默认 60 秒，可配 10~3600 秒）以周期增量 Gauge
   上报 `genai_*` 指标（调用量、错误数、耗时与 TTFT 分布、Token 用量）和状态类指标 `agent_*`（CPU、内存使用率）。
   公共 Label 为 Span 属性的去点号投影，`conversation_id` / `user_id` 设有基数上限，空闲周期对基础 Label 补 0
@@ -112,7 +128,10 @@
   失败的 attempt 只计入 `span_kind=LLM`。
 - 周期增量指标的时间戳为 UTC，窗口边界与整分对齐（周期为 60 秒的整数倍时对齐到相应的整分时刻）。
 - 公共 Label：`resource_id`、`resource_type`、`user_id`、`conversation_id`、`agentarts_project_id`、`probe_version`，
-  调用类指标另带 `span_kind`（`AGENT` / `LLM` / `TOOL` / `STEP`）。
+  调用类指标另带 `span_kind`（`AGENT` / `LLM` / `TOOL` / `STEP` / `MEMORY`）。
+- `span_kind=MEMORY`：记忆插件发往 AgentArts memory 数据面的每次调用计一次，`conversation_id` 取发起调用的 DSH 会话 ID；
+  失败归 `memory_error`（HTTP 非 2xx、网络错误、超时），调用方主动取消不计入错误。`MEMORY` 与 `AGENT` / `TOOL` / `STEP` 一样
+  在启动时登记心跳（空闲周期 `genai_call_count{span_kind="MEMORY"}` 为 0）；未安装记忆插件时不会出现活动序列。
 - `error_type` 为受控枚举；被 harness 强制结束的调用（`INTERRUPTED` / `PLUGIN_UNLOADED`）归 `internal_error`，
   请求发出前即被取消（`ABORTED_BEFORE_DISPATCH`）不计入错误。
 - 旧的累计型指标（`gen_ai.*` 与下划线别名）默认不再上报，见上文「变更」。
@@ -248,8 +267,9 @@
 
 | 验证项 | 状态 | 说明 |
 |---|---|---|
-| 构建、单元测试、端到端冒烟 | ✅ | `npm run build`、`npm test`（284 个用例）、`npm run e2e`（46 项断言，含沙箱环境变量场景） |
+| 构建、单元测试、端到端冒烟 | ✅ | `npm run build`、`npm test`（337 个用例）、`npm run e2e`（60 项断言，含沙箱环境变量与记忆数据面调用场景） |
 | 真实 DSH 宿主：加载、热重载、关闭、双通道导出 | ✅ | 已在本机 DSH 上用真实的 APM / AOM 接入点验证（拆分 `otel-reporter.ts` 之前的代码）；拆分后的构建已通过单元测试与端到端冒烟，发布前需在真实宿主上回归一次 |
 | **AgentArts 运行沙箱：项目维度属性** | ⏳ 待验证 | 平台注入沙箱的 5 个环境变量是否出现在 DSH 进程环境里、上报的 span 是否带 `agentarts.*` 属性。目前只用模拟的环境变量做过产物级验证（`npm run e2e` 的沙箱场景）与真实宿主验证。验证步骤见接入指导「项目维度属性 → 在沙箱中验证」 |
+| **记忆观测：真实记忆插件 + 平台联调** | ⏳ 待验证 | 目前只用本地仿记忆数据面（`npm run e2e` 的三次 memory 调用）与单元测试验证；尚未与真实的 `dsh-agentarts-memory` 插件、AgentArts memory 数据面和 APM / AOM 平台联调。验证步骤见接入指导「记忆观测联调验证」 |
 
 沙箱验证通过后确定版本号并发布，再把本节的验证状态改为已完成。

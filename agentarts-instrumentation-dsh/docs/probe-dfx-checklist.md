@@ -79,8 +79,9 @@ DSH 宿主进程
 |---|---|---|---|
 | 业务路径零网络 | P0 | ✅ | 事件回调只做内存聚合；导出发生在 SDK 定时器上；日志为异步追加；没有会在回调里等待的锁。每条 span 的明细日志已降为 debug 级别 |
 | 全回调异常隔离 | P0 | ✅ | 投影、span 构建、指标派生、flush、shutdown 每层独立捕获；状态类指标采样失败只丢状态指标，已取走的调用指标窗口照常导出；配置热重载回调运行在定时器里，也有兜底（`src/metrics/producer.ts` `collect`、`src/plugin.ts` `watchConfig` 回调） |
+| fetch 补丁不影响业务请求 | P0 | ✅ | 记忆观测的整个观测逻辑（识别、挂靠、读请求 / 响应体）都在 try/catch 内；观测回调抛错、响应体副本读取失败或超时（5s）只影响观测记录，业务请求与响应对象不受影响；memory 请求返回的 Promise 与原始调用同生同灭（同样的响应对象 / 拒绝原因）；不读流式请求体（`src/memory/fetch-patch.ts` `observeMemoryCall`） |
 | 投影失败回退 | P0 | ✅ | 映射函数对畸形输入设防：`content` 不是数组、缺少 `source` 等情况返回空结果而不是抛错，`tool.result` 事件照常生成，工具不会被误判为被 harness 中断的失败；异常计入 `observer.errors`（`src/mapping.ts`、`src/coordinator.ts` `endTool`） |
-| 不污染全局状态 | P0 | ✅ | 私有 `TracerProvider` / `MeterProvider`，从不调用全局注册；context manager 只在尚未注册时注册；OTel diag logger 只作用于 bundle 内的 API 副本 |
+| 不污染全局状态 | P0 | ✅ | 私有 `TracerProvider` / `MeterProvider`，从不调用全局注册；context manager 只在尚未注册时注册；OTel diag logger 只作用于 bundle 内的 API 副本。唯一的全局改动是记忆观测对 `globalThis.fetch` 的包装（`features.memory.enabled`，默认开启）：非 memory 请求原样透传（同一个 Promise），关闭开关时补丁是纯透传，插件卸载时还原；同进程只保留一层补丁，新实例安装前先还原遗留补丁（`src/memory/fetch-patch.ts`） |
 | 构造 / 关闭清理 | P0 | ✅ | APM 与 AOM 初始化各自捕获异常，一路失败不影响另一路；关闭时两通道并行、各自带超时、`allSettled` 汇合；构造失败时逐项回收已登记的资源 |
 | 避免无限等待 | P0 | ✅ | 关闭等待 35s（两条通道各自竞速；DSH 收到关闭信号时宿主只给 5 秒，此时缩短为 3s，见「进程异常退出语义」）；`BatchSpanProcessor` 与指标 reader 的导出超时已与探针的重试总时长（3 × 30s + 10s 退避）对齐，SDK 不会在重试尚未结束时误报超时；重试定时器 `unref`，不拖住进程退出（`EXPORT_TOTAL_DEADLINE_MS`） |
 | 延迟 / CPU 开销基准 | P1 | ❌ | 没有事件处理开销的基准回归 |
@@ -118,7 +119,7 @@ DSH 宿主进程
 | 日志脱敏 | P0 | ✅ | APM token 与 AOM 接入码登记为敏感值，文件日志的任何参数在写入前替换为 `***`；端点中的 userinfo 只保留 `***@host`；告警信息不回显凭据；有单元测试断言凭据不出现在日志文件中（`src/logger.ts` `setRedactedValues` / `redactEndpoint`） |
 | 输入校验 | P0 | ✅ | 写入 gRPC metadata 的值去掉 CR / LF 等控制字符，配置里出现时启动告警；metadata 键全部小写；导出批量 / 字节预算等数值环境变量非法时回退默认值并记录 |
 | 传输安全 | P0 | ⚠️ | 域名形式的端点默认补 `https://`；IP 或非 443 端口的端点默认补 `http://`（内网 gRPC 约定，需走 TLS 时显式写 `https://`）；没有跳过证书校验的选项 |
-| PII 控制 | P0 | ✅ | `features.captureMessageContent` 总开关（默认开启、热生效），关闭后 `skill` 工具仍只上报技能名；`features.maxContentChars`（默认 20 万字符，热生效）对输入 / 输出消息、工具参数与结果做截断，截断处带标记、结果仍是合法 JSON。字段级的 drop / redact 规则尚未提供（P1） |
+| PII 控制 | P0 | ✅ | `features.captureMessageContent` 总开关（默认开启、热生效），关闭后 `skill` 工具仍只上报技能名，记忆数据面调用的请求体 / 响应体（`memory.*` span 的 `gen_ai.input/output.messages`）也不上报；`features.maxContentChars`（默认 20 万字符，热生效）对输入 / 输出消息、工具参数与结果、记忆调用的请求体 / 响应体做截断，截断处带标记（结构化内容截断后仍是合法 JSON，字符串原文则不是）。字段级的 drop / redact 规则尚未提供（P1）。记忆调用的公共属性只按白名单沿用会话的标识与资源字段，不带入该会话的对话内容 |
 | 最小权限 | P0 | ✅ | 凭据只用于 gRPC metadata，不进入任何 span 属性；配置脚本的中间文件在失败路径也会清理（`try/finally` / `trap`）；含明文凭据的备份最多保留 5 份并同样收紧权限 |
 | 制品签名 / SBOM | P1 | ❌ | 没有制品签名或 SBOM；依赖漏洞曾用 `npm audit` 清零（`SECURITY-NOTES.md`） |
 
@@ -171,6 +172,7 @@ DSH 宿主进程
 | 加载时机 | 作为 cordis 插件由宿主按需加载；配置不全时保持惰性，不订阅任何事件 |
 | 事件入口 | `session/event`（turn / step / tool 生命周期）与 `llm/stream`（LLM 流式调用）；只处理带 `sessionId` 且无 `purpose` 的 LLM 调用 |
 | 子 agent | 子会话经 `header.parentSession` 识别，`linkSubagentTrace` 开启时以父 turn 的 root span 为 parent；父 turn 结束后才启动的子 agent 形成独立 trace，但仍带 `dsh.session.parent_id` |
+| 记忆数据面调用 | 宿主没有 memory 事件、记忆插件也不发事件：探针包装 `globalThis.fetch`，按 URL 路径 `/v1/core/spaces/` 识别记忆插件发往 AgentArts memory 数据面的 REST 调用，生成 `memory.*` 子 span（`gen_ai.span.kind=MEMORY`）与 `MEMORY` 指标。挂靠按发起时的活动上下文：正在执行的工具 → 当前步骤 → 当前 turn 的根 span → 独立根 span（会话销毁后 capture 推送的调用，靠 `gen_ai.conversation.id` 关联会话）；URL 里带 memory 会话 ID 且登记过归属的调用按登记精确归属，其余调用的会话归属是推断（规则与局限见接入指导「限制说明」）。span 在 turn 结束时随其他事件一起构建，与 LLM / 工具 span 的方式一致；独立调用的公共属性只按白名单沿用会话的标识字段，不带入该会话的对话内容 |
 | 上下文传播 | 自定义 `MetricProducer` 直接构造数据点，不经过 SDK 仪表存储，避开单仪表 2000 个 Label 集合的上限与历史序列重发 |
 | 热重载 | `features.*` 与 `agent_name` 即时生效；`otel` / `metrics` / `enabled` / `outputDir` / `user.id` 变更提示重启 |
 | 进程模型 | 每个 DSH 进程各自上报，状态类指标带 `instance`（`dsh-<pid>-<启动时间>`）区分；同一进程只允许一个探针实例上报 |
@@ -274,4 +276,10 @@ npm run e2e     # 本地 OTLP 接收端 + 隔离子进程的端到端冒烟
 | span 内容属性没有长度上限 | 每次 LLM 调用的 span 携带完整上下文，超大工具结果会原样进入 span：单个 span 超过服务端接收上限时整批被拒，内存也随之膨胀。Python 参考实现提供可选的 `truncate`（默认关闭） | 新增 `features.maxContentChars`（默认 20 万字符，0 不限制，热生效）：每个内容属性内优先保留最新内容，结构字段不动；超大 span 限频告警并计入 `health.json` |
 | 没有端到端回归脚本 | 平台侧入库无法脱离凭据自动化，但「纯净子进程 + 本地 OTLP gRPC 接收端」可以验证真实产物经 gRPC 发出的数据 | 新增 `npm run e2e`：本地接收端 + 隔离 HOME 的子进程，断言调用链层级、span 属性、指标、metadata、`health.json` 与日志脱敏 |
 
-本次提交：`tsc` 与 esbuild 构建通过，`dist/plugin.mjs` 已重新构建；全量 225 个单元测试通过，`npm run e2e` 通过。
+第三轮：记忆观测（`memory.*` 子 span + `MEMORY` 指标），见第 4 节「记忆数据面调用」。新增 `src/memory/`（URL → operation 映射、fetch 补丁），
+协调器按活动上下文挂靠，`features.memory.enabled` 开关（默认开启、热生效、卸载还原），`MEMORY` 心跳登记；配置脚本新增
+`-MemoryEnabled` / `--memory-enabled`。单测覆盖映射表逐行、非 memory 请求零影响透传、属性逐项、限长与开关、错误分类、
+挂靠优先级（含 capture 独立根）、dispose 后 fetch 还原；`npm run e2e` 增加三次 memory 调用（工具执行中 / 步骤内 / 会话销毁后）的断言。
+与真实记忆插件、AgentArts 平台的联调尚未完成，步骤见接入指导「记忆观测联调验证」。
+
+本次提交：`tsc` 与 esbuild 构建通过，`dist/plugin.mjs` 已重新构建；全量 337 个单元测试通过，`npm run e2e` 通过。

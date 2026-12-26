@@ -41709,8 +41709,12 @@ var DEFAULT_CONFIG = {
     // 串联子 agent trace 到父 trace（默认开启；false 时子独立上报）
     logRetentionDays: 14,
     // 日志保留天数：自动删除更早的 plugin-YYYY-MM-DD.log（0 关闭清理）
-    maxContentChars: 2e5
+    maxContentChars: 2e5,
     // 每个内容属性（消息、工具参数与结果）的字符预算，超出的部分截断或省略（0 表示不限制）
+    memory: {
+      enabled: true
+      // 记忆观测：识别记忆插件发往 AgentArts memory 数据面的调用，上报 memory.* 子 span 与 MEMORY 指标（默认开启）
+    }
   },
   // OpenTelemetry 上报配置（默认不启用，需要用户配置）
   otel: void 0,
@@ -41747,8 +41751,10 @@ var KNOWN_FEATURES_KEYS = [
   "captureMessageContent",
   "linkSubagentTrace",
   "logRetentionDays",
-  "maxContentChars"
+  "maxContentChars",
+  "memory"
 ];
+var KNOWN_MEMORY_KEYS = ["enabled"];
 var KNOWN_METRICS_KEYS = [
   "exportIntervalSeconds",
   "maxConversationCardinality",
@@ -41892,6 +41898,10 @@ function mergeConfig(userConfig) {
   const merged = { ...DEFAULT_CONFIG, ...userConfig };
   if (userConfig.features) {
     merged.features = { ...DEFAULT_CONFIG.features, ...userConfig.features };
+    const memory = userConfig.features.memory;
+    if (memory !== null && typeof memory === "object" && !Array.isArray(memory)) {
+      merged.features.memory = { ...DEFAULT_CONFIG.features.memory, ...memory };
+    }
   }
   if (userConfig.metrics) {
     merged.metrics = { ...DEFAULT_CONFIG.metrics, ...userConfig.metrics };
@@ -42068,6 +42078,28 @@ function normalizeBooleanConfig(config) {
   }
   return out;
 }
+function normalizeMemoryConfig(config) {
+  const features = config.features;
+  if (features === null || typeof features !== "object" || Array.isArray(features)) return config;
+  if (!("memory" in features)) return config;
+  const value = features.memory;
+  const fallback = DEFAULT_CONFIG.features.memory;
+  if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+    if (value.enabled === void 0 || typeof value.enabled === "boolean") return config;
+    if (typeof value.enabled === "string") {
+      const parsed = parseEnvBoolean(value.enabled);
+      if (parsed !== void 0) {
+        return { ...config, features: { ...features, memory: { ...value, enabled: parsed } } };
+      }
+    }
+    console.warn(
+      `[agentarts-dsh] features.memory.enabled expects a boolean, got ${JSON.stringify(value.enabled)}; using ${fallback.enabled}`
+    );
+    return { ...config, features: { ...features, memory: { ...value, enabled: fallback.enabled } } };
+  }
+  console.warn(`[agentarts-dsh] features.memory expects an object, got ${JSON.stringify(value)}; using the default`);
+  return { ...config, features: { ...features, memory: { ...fallback } } };
+}
 function applyEnvLayer(config) {
   const withDirect = applyDirectEnvOverrides(config);
   const missing = /* @__PURE__ */ new Set();
@@ -42075,7 +42107,7 @@ function applyEnvLayer(config) {
   if (missing.size > 0) {
     console.warn(`[agentarts-dsh] undefined env placeholder(s) kept as-is: ${[...missing].join(", ")}`);
   }
-  return normalizeBooleanConfig(expanded);
+  return normalizeMemoryConfig(normalizeBooleanConfig(expanded));
 }
 function resolveReportingState(config) {
   const otel = config?.otel ?? {};
@@ -42228,6 +42260,17 @@ function validateConfig(config) {
           field: "features.maxContentChars",
           message: `expected a non-negative integer (0 disables the limit), got ${JSON.stringify(maxContentChars2)}`
         });
+      }
+      const memory = config.features.memory;
+      if (memory !== void 0) {
+        if (typeof memory !== "object" || memory === null || Array.isArray(memory)) {
+          issues.push({ field: "features.memory", message: `expected object, got ${typeof memory}` });
+        } else {
+          issues.push(...unknownKeyIssues("features.memory", memory, KNOWN_MEMORY_KEYS));
+          if (memory.enabled !== void 0 && typeof memory.enabled !== "boolean") {
+            issues.push({ field: "features.memory.enabled", message: `expected boolean, got ${typeof memory.enabled}` });
+          }
+        }
       }
     }
   }
@@ -42974,6 +43017,35 @@ function classifyErrorType(spanKind, code) {
 }
 
 // src/coordinator.ts
+var MEMORY_SESSION_MEMORY_MS = 6e4;
+var MEMORY_REMEMBERED_SESSIONS = 8;
+var MEMORY_SESSION_OWNERS = 256;
+var MEMORY_TOOL_PRIORITY_WINDOW_MS = 1e3;
+var MEMORY_BASE_FIELDS = [
+  "trace_id",
+  "gen_ai.session.id",
+  "gen_ai.conversation.id",
+  "gen_ai.turn.id",
+  "dsh.session.id",
+  "dsh.turn",
+  "dsh.session.parent_id",
+  "dsh.session.origin",
+  "user.id",
+  "gen_ai.agent.type",
+  "gen_ai.agent.name",
+  "gen_ai.resource.id",
+  "gen_ai.resource.type",
+  "gen_ai.project.id",
+  "resource_version"
+];
+function memoryBaseFields(base) {
+  const out = { "time_unix_nano": base.time_unix_nano, "event.name": "memory.call" };
+  for (const key of MEMORY_BASE_FIELDS) {
+    const value = base[key];
+    if (value !== void 0 && value !== null && value !== "") out[key] = value;
+  }
+  return out;
+}
 function nowNanos() {
   return String(Date.now() * 1e6);
 }
@@ -43068,6 +43140,10 @@ var DshTraceCoordinator = class {
   // 子 agent 独立名称：key = childSessionId，value = subagent/catalog 事件注册的 name
   //（父 session 的 catalog 事件写入；子 startTurn 查名用于 root span 名）
   subagentNames = /* @__PURE__ */ new Map();
+  // 最近销毁的会话（按销毁先后）：会话销毁后到达的 memory 调用（capture 推送）据此推断归属的会话
+  rememberedSessions = [];
+  // memory 会话 ID → DSH 会话 ID：带 memory 会话 ID 的调用据此精确归属（按活动上下文推断成功时登记）
+  memorySessionOwners = /* @__PURE__ */ new Map();
   adoptSession(session) {
     const id = String(session.id);
     const previous = this.sessions.get(id);
@@ -43083,6 +43159,7 @@ var DshTraceCoordinator = class {
     const state2 = this.sessions.get(String(session.id));
     if (state2 === void 0 || state2.session !== session) return;
     if (state2.turn !== void 0) this.closeTurn(state2, { kind: "interrupted" }, Date.now());
+    this.rememberSession(state2, Date.now());
     this.sessions.delete(String(session.id));
     this.rootSpanRegistry.delete(String(session.id));
     this.subagentNames.delete(String(session.id));
@@ -43181,6 +43258,196 @@ var DshTraceCoordinator = class {
     }
     this.sessions.clear();
     this.rootSpanRegistry.clear();
+    this.rememberedSessions = [];
+    this.memorySessionOwners.clear();
+  }
+  // -------------------------------------------------------------------------
+  // memory 数据面调用（由 fetch 补丁驱动）
+  // -------------------------------------------------------------------------
+  /**
+   * memory 数据面请求发出：截取探针当前活动上下文，返回挂靠票据。
+   *
+   * 会话归属（哪个 DSH 会话发出的调用）与挂靠位置（工具 → 步骤 → 根 span）分开判断：
+   * - URL 里带 memory 会话 ID、且此前登记过它属于哪个 DSH 会话的调用：以登记为准。该会话有活动
+   *   turn 时挂到它的 span 树，否则按独立调用处理（如会话销毁后的 capture 推送）。
+   * - 其余调用按活动上下文推断：正在执行的工具调用（execute_tool）→ 当前步骤（react step）→
+   *   当前 turn 的根 span；多个会话同时活跃时的取舍见 resolveMemoryTurn。推断成功后，带 memory
+   *   会话 ID 的调用顺便登记归属，之后的调用就能精确归属。
+   * - 没有活动 turn：独立根 span，会话归属在请求结束时再推断（见 endMemoryCall）。
+   */
+  beginMemoryCall(info) {
+    const memorySessionId = info.memorySessionId;
+    const owner = memorySessionId === void 0 ? void 0 : this.memorySessionOwners.get(memorySessionId);
+    let turn = this.resolveMemoryTurn();
+    if (owner === void 0) {
+      if (turn !== void 0 && memorySessionId !== void 0) {
+        this.rememberMemorySession(memorySessionId, String(turn.session.id));
+      }
+      if (turn === void 0) return {};
+    } else {
+      const ownerTurn = this.sessions.get(owner)?.turn;
+      turn = ownerTurn !== void 0 && !ownerTurn.ended ? ownerTurn : void 0;
+      if (turn === void 0) return { sessionId: owner };
+    }
+    if (turn !== void 0) {
+      const step = turn.step;
+      return {
+        turn,
+        stepId: step === void 0 ? void 0 : `${String(turn.session.id)}:${turn.turn}:${step.step}`,
+        toolCallId: this.runningTool(turn)?.callId,
+        sessionId: String(turn.session.id)
+      };
+    }
+  }
+  /**
+   * memory 数据面请求结束：生成 memory.call 事件并即时产出 MEMORY 指标。
+   *
+   * 发起时的 turn 仍在进行中：事件并入该 turn，随 turn 结束一起建成 span（挂在该次工具调用 /
+   * 步骤 / 根 span 之下）；turn 已结束或本来就没有活动 turn（capture 在会话销毁后推送，此时
+   * turn 级根 span 已结束，OTel 不允许再向它添加子 span）：交给 onMemoryStandalone 建立独立根 span，
+   * 靠 gen_ai.conversation.id 关联到同一会话。
+   */
+  endMemoryCall(ticket, record) {
+    const turn = ticket?.turn;
+    const live = turn !== void 0 && !turn.ended && this.sessions.get(String(turn.session.id))?.turn === turn;
+    let conversationId;
+    let base;
+    if (live) {
+      conversationId = String(turn.session.id);
+      base = memoryBaseFields(turn.events[0]);
+    } else if (ticket?.sessionId !== void 0) {
+      conversationId = ticket.sessionId;
+      base = this.baseEventOfSession(ticket.sessionId) ?? this.createBaseEvent(void 0, void 0, "memory.call");
+    } else {
+      const remembered = this.resolveRememberedSession(Date.now());
+      conversationId = remembered?.sessionId ?? "";
+      base = remembered?.base ?? this.createBaseEvent(void 0, void 0, "memory.call");
+    }
+    const event = this.memoryEvent(base, ticket, record);
+    if (live) {
+      turn.events.push(event);
+    } else {
+      try {
+        this.onMemoryStandalone?.(event);
+      } catch (error) {
+        this.warn("memory-standalone", `onMemoryStandalone callback failed: ${errorMessage(error)}`);
+      }
+    }
+    this.emitMetric({
+      spanKind: "MEMORY",
+      conversationId,
+      userId: this.userId,
+      durationSeconds: Math.max(0, record.endMs - record.startMs) / 1e3,
+      errorType: record.errorCode === void 0 ? void 0 : classifyErrorType("MEMORY", record.errorCode)
+    });
+    this.debug(
+      `memory ${record.operation} ${record.errorCode === void 0 ? "ok" : `failed (${record.errorCode})`}${live ? ` in turn ${String(turn.session.id)}:${turn.turn}` : ` (standalone, session ${conversationId || "unknown"})`}`
+    );
+  }
+  /** memory.call 事件：公共属性取自白名单字段构成的基础事件，memory 字段取自观测记录 */
+  memoryEvent(base, ticket, record) {
+    const event = {
+      ...base,
+      "event.name": "memory.call",
+      "time_unix_nano": msToNanos(record.startMs),
+      "gen_ai.call.status": record.errorCode === void 0,
+      // 结束时刻只用于建 span（span 的 end time 与所在步骤 / 根 span 的时间范围），不作为属性上报
+      "dsh.memory.end_time_unix_nano": msToNanos(record.endMs),
+      "dsh.memory.span_name": record.spanName,
+      "gen_ai.memory.operation": record.operation,
+      "gen_ai.memory.endpoint": record.endpoint
+    };
+    const set = (key, value) => {
+      if (value !== void 0 && value !== null && value !== "") event[key] = value;
+    };
+    set("gen_ai.step.id", ticket?.stepId);
+    set("gen_ai.tool.call.id", ticket?.toolCallId);
+    set("gen_ai.memory.type", record.memoryType);
+    set("gen_ai.memory.space.id", record.spaceId);
+    set("gen_ai.memory.session.id", record.memorySessionId);
+    set("gen_ai.memory.operation.latency_ms", Math.max(0, record.endMs - record.startMs));
+    set("http.status_code", record.statusCode);
+    set("gen_ai.memory.response.size_bytes", record.responseSizeBytes);
+    set("gen_ai.memory.error.type", record.errorCode);
+    set("error.message", record.errorMessage);
+    if (this.config.features.captureMessageContent) {
+      set("gen_ai.input.messages", record.input);
+      set("gen_ai.output.messages", record.output);
+    }
+    return event;
+  }
+  /**
+   * 按活动上下文推断 memory 调用属于哪个 turn；没有活动 turn 时返回 undefined。
+   *
+   * 有工具正在执行的 turn 优先（memory 调用通常来自记忆工具的执行过程），但只在它同时也是最近有活动的
+   * turn，或者它的工具刚开始不久（MEMORY_TOOL_PRIORITY_WINDOW_MS）时：别的会话在那之后很久才有活动，
+   * 调用更可能来自那个会话（如它的 recall），不该归到这个长时间运行的工具下。其余情况取最近有活动的 turn。
+   */
+  resolveMemoryTurn() {
+    let withTool;
+    let latest;
+    for (const state2 of this.sessions.values()) {
+      const turn = state2.turn;
+      if (turn === void 0 || turn.ended) continue;
+      if (latest === void 0 || turn.lastActivityMs > latest.lastActivityMs) latest = turn;
+      const tool = this.runningTool(turn);
+      if (tool !== void 0 && (withTool === void 0 || turn.lastActivityMs > withTool.turn.lastActivityMs)) {
+        withTool = { turn, toolStartMs: tool.startTimeMs };
+      }
+    }
+    if (withTool === void 0 || withTool.turn === latest) return withTool?.turn ?? latest;
+    return latest.lastActivityMs - withTool.toolStartMs <= MEMORY_TOOL_PRIORITY_WINDOW_MS ? withTool.turn : latest;
+  }
+  /** 步骤内最近开始、尚未结束的工具调用（并行工具调用时取最后开始的那个） */
+  runningTool(turn) {
+    const tools = turn.step?.tools;
+    if (tools === void 0) return void 0;
+    let running;
+    for (const tool of tools.values()) {
+      if (!tool.ended) running = tool;
+    }
+    return running;
+  }
+  /** 已确定归属的会话的基础事件快照：存活会话取其最近一个 turn 的根事件，已销毁的会话取登记的快照 */
+  baseEventOfSession(sessionId) {
+    const state2 = this.sessions.get(sessionId);
+    if (state2?.lastTurnEvent !== void 0) return memoryBaseFields(state2.lastTurnEvent);
+    return this.rememberedSessions.find((entry) => entry.sessionId === sessionId)?.base;
+  }
+  /**
+   * 没有活动 turn 且没有登记归属时，memory 调用最可能属于的会话：MEMORY_SESSION_MEMORY_MS 内最近结束过 turn 的存活会话，
+   * 或最近销毁的会话（capture 在会话销毁后推送），取两者中时间更近的一个。推断不出时返回 undefined。
+   * 会话销毁的监听器可能晚于记忆插件的推送执行，所以在请求结束时而不是发出时推断。
+   */
+  resolveRememberedSession(nowMs) {
+    let best;
+    const consider = (sessionId, base, at) => {
+      if (nowMs - at <= MEMORY_SESSION_MEMORY_MS && (best === void 0 || at > best.at)) best = { sessionId, base, at };
+    };
+    for (const state2 of this.sessions.values()) {
+      if (state2.turn !== void 0 || state2.lastTurnEndMs === void 0 || state2.lastTurnEvent === void 0) continue;
+      consider(String(state2.session.id), memoryBaseFields(state2.lastTurnEvent), state2.lastTurnEndMs);
+    }
+    for (const remembered of this.rememberedSessions) {
+      consider(remembered.sessionId, remembered.base, remembered.disposedAt);
+    }
+    return best === void 0 ? void 0 : { sessionId: best.sessionId, base: best.base, disposedAt: best.at };
+  }
+  /** 会话销毁时登记：只保留标识与资源类字段的快照，不保留上一轮对话的内容 */
+  rememberSession(state2, disposedAt) {
+    const sessionId = String(state2.session.id);
+    const base = state2.lastTurnEvent === void 0 ? this.createBaseEvent(state2.session, void 0, "other") : memoryBaseFields(state2.lastTurnEvent);
+    this.rememberedSessions.push({ sessionId, disposedAt, base });
+    if (this.rememberedSessions.length > MEMORY_REMEMBERED_SESSIONS) this.rememberedSessions.shift();
+  }
+  /** 登记 memory 会话 ID 属于哪个 DSH 会话；超出上限时淘汰最早登记的 */
+  rememberMemorySession(memorySessionId, sessionId) {
+    if (this.memorySessionOwners.has(memorySessionId)) this.memorySessionOwners.delete(memorySessionId);
+    this.memorySessionOwners.set(memorySessionId, sessionId);
+    if (this.memorySessionOwners.size > MEMORY_SESSION_OWNERS) {
+      const oldest = this.memorySessionOwners.keys().next().value;
+      if (oldest !== void 0) this.memorySessionOwners.delete(oldest);
+    }
   }
   // -------------------------------------------------------------------------
   // private: session 管理
@@ -43219,7 +43486,8 @@ var DshTraceCoordinator = class {
       ended: false,
       rootSpanHandle,
       firstTokenMs: null,
-      failures: []
+      failures: [],
+      lastActivityMs: startTime
     };
     if (rootSpanHandle) {
       this.rootSpanRegistry.set(sessionId, rootSpanHandle.context);
@@ -43229,6 +43497,7 @@ var DshTraceCoordinator = class {
     turnEvent["gen_ai.agent.type"] = "dsh";
     Object.assign(turnEvent, scalarAttributes(state2.session, turn, this.config.agent_name));
     state2.turn.events.push(turnEvent);
+    state2.lastTurnEvent = turnEvent;
     this.debug(`started turn ${sessionId}:${turn}${parentCtx ? " (linked to parent trace)" : ""}`);
   }
   startStep(state2, turn, step, startTime) {
@@ -43245,6 +43514,7 @@ var DshTraceCoordinator = class {
       lastEndTimeMs: startTime,
       failures: []
     };
+    active.lastActivityMs = Math.max(active.lastActivityMs, startTime);
     this.debug(`started step ${turn}:${step}`);
   }
   /**
@@ -43290,6 +43560,7 @@ var DshTraceCoordinator = class {
     const turn = state2.turn;
     if (turn === void 0 || turn.ended) return;
     turn.ended = true;
+    state2.lastTurnEndMs = endTime;
     if (turn.step !== void 0) this.closeStep(turn, endTime, "interrupted", reason);
     turn.events[0]["dsh.turn.end_reason"] = reason.kind;
     const failure = finishFailure(reason);
@@ -43397,6 +43668,7 @@ var DshTraceCoordinator = class {
     if (session === void 0 || turn === void 0 || step === void 0) return void 0;
     const attempt = step.nextAttempt++;
     const startTimeMs = Date.now();
+    turn.lastActivityMs = Math.max(turn.lastActivityMs, startTimeMs);
     const inputMessages = this.config.features.captureMessageContent ? mapInputMessages(turn.contextMessages) : [];
     const requestEvent = this.createBaseEvent(session.session, turn.turn, "llm.request");
     requestEvent.time_unix_nano = msToNanos(startTimeMs);
@@ -43608,6 +43880,7 @@ var DshTraceCoordinator = class {
       if (skillName) callEvent["gen_ai.tool.call.arguments"] = JSON.stringify({ name: skillName });
     }
     turn.events.push(callEvent);
+    turn.lastActivityMs = Math.max(turn.lastActivityMs, startTime);
     step.tools.set(data.callId, {
       callId: data.callId,
       name: data.name,
@@ -43709,13 +43982,15 @@ var DshTraceCoordinator = class {
   // -------------------------------------------------------------------------
   // private: EventRecord 创建
   // -------------------------------------------------------------------------
+  /** 事件记录的公共字段；session / turn 省略时（无法归属到会话的 memory 调用）会话类字段留空 */
   createBaseEvent(session, turn, eventName) {
     const otel = this.config.otel;
+    const sessionId = session === void 0 ? "" : String(session.id);
     return {
       "time_unix_nano": nowNanos(),
-      "trace_id": `${String(session.id)}:${turn}`,
-      "gen_ai.session.id": String(session.id),
-      "gen_ai.turn.id": `${String(session.id)}:${turn}`,
+      "trace_id": turn === void 0 ? sessionId : `${sessionId}:${turn}`,
+      "gen_ai.session.id": sessionId,
+      "gen_ai.turn.id": turn === void 0 ? sessionId : `${sessionId}:${turn}`,
       "user.id": this.userId,
       "gen_ai.agent.type": "dsh",
       "gen_ai.agent.name": this.config.agent_name || "deepseek-harness",
@@ -43747,6 +44022,12 @@ var DshTraceCoordinator = class {
    * 不受日志限频影响），由 plugin.ts 注入健康计数。
    */
   onObserverError = null;
+  /**
+   * 独立 memory 调用回调：请求发出时没有活动 turn，或请求结束前所属 turn 已结束
+   * （如 capture 在会话销毁后推送）。由 plugin.ts 注入 otel-reporter 的 reportMemoryEvent，
+   * 为这类调用建立独立根 span。
+   */
+  onMemoryStandalone = null;
   debug(message) {
     if (this.config.features.debug) this.logger.debug?.(`[agentarts-dsh] ${message}`);
     logDebug("[agentarts-dsh]", message);
@@ -44869,7 +45150,7 @@ var CallMetricsAggregator = class {
     this.maxSeriesPerWindow = options.maxSeriesPerWindow ?? DEFAULT_MAX_SERIES_PER_WINDOW;
     this.maxLabelValueBytes = options.maxLabelValueBytes ?? DEFAULT_MAX_LABEL_VALUE_BYTES;
     this.windowIntervalMs = options.windowIntervalMillis ?? 0;
-    for (const spanKind of ["AGENT", "TOOL", "STEP"]) this.registerBaseLabelSet(spanKind, "");
+    for (const spanKind of ["AGENT", "TOOL", "STEP", "MEMORY"]) this.registerBaseLabelSet(spanKind, "");
   }
   options;
   window = /* @__PURE__ */ new Map();
@@ -46486,6 +46767,18 @@ function processTurn(turnId, events, handle) {
       }
     }
   }
+  const memoryByStep = /* @__PURE__ */ new Map();
+  const rootMemoryEvents = [];
+  for (const event of events) {
+    if (event["event.name"] !== "memory.call") continue;
+    const stepId = event["gen_ai.step.id"];
+    if (stepId && steps.has(stepId)) {
+      if (!memoryByStep.has(stepId)) memoryByStep.set(stepId, []);
+      memoryByStep.get(stepId).push(event);
+    } else {
+      rootMemoryEvents.push(event);
+    }
+  }
   logDebug("[agentarts-dsh] OTel turn", turnId, "- LLM steps:", steps.size, "tool calls:", toolGroups.size);
   let rootSpan = handle?.span ?? null;
   let rootSpanCtx = handle?.context;
@@ -46540,7 +46833,7 @@ function processTurn(turnId, events, handle) {
       const n = Number(ev.time_unix_nano || 0);
       if (n > 0 && (startNano === 0 || n < startNano)) startNano = n;
     }
-    stepUnits.set(stepId, { stepId, startNano, llmEvents: stepEvents, toolEvents: [] });
+    stepUnits.set(stepId, { stepId, startNano, llmEvents: stepEvents, toolEvents: [], memoryEvents: [] });
   }
   for (const [, toolEvents] of toolGroups) {
     const call = toolEvents.find((e) => e["event.name"] === "tool.call");
@@ -46561,7 +46854,12 @@ function processTurn(turnId, events, handle) {
     }
   }
   for (const unit of stepUnits.values()) {
+    unit.memoryEvents = memoryByStep.get(unit.stepId) ?? [];
     for (const ev of unit.toolEvents) {
+      const n = Number(ev.time_unix_nano || 0);
+      if (n > 0 && (unit.startNano === 0 || n < unit.startNano)) unit.startNano = n;
+    }
+    for (const ev of unit.memoryEvents) {
       const n = Number(ev.time_unix_nano || 0);
       if (n > 0 && (unit.startNano === 0 || n < unit.startNano)) unit.startNano = n;
     }
@@ -46577,6 +46875,10 @@ function processTurn(turnId, events, handle) {
       }
       for (const ev of unit.toolEvents) {
         const n = Number(ev.time_unix_nano || 0);
+        if (n > lastNano) lastNano = n;
+      }
+      for (const ev of unit.memoryEvents) {
+        const n = Number(ev["dsh.memory.end_time_unix_nano"] || ev.time_unix_nano || 0);
         if (n > lastNano) lastNano = n;
       }
       const llmReqEvent = unit.llmEvents.find((e) => e["event.name"] === "llm.request");
@@ -46641,8 +46943,12 @@ function processTurn(turnId, events, handle) {
           toolSubGroups.get(cid).push(ev);
         }
         for (const [, subEvents] of toolSubGroups) {
-          processToolSpan(subEvents, !!intentSkillName);
+          const callId = subEvents.find((e) => e["event.name"] === "tool.call")?.["gen_ai.tool.call.id"] ?? subEvents[0]?.["gen_ai.tool.call.id"];
+          const toolMemoryEvents = unit.memoryEvents.filter((e) => callId !== void 0 && e["gen_ai.tool.call.id"] === callId);
+          processToolSpan(subEvents, !!intentSkillName, toolMemoryEvents);
         }
+        const stepMemoryEvents = unit.memoryEvents.filter((e) => !toolSubGroups.has(e["gen_ai.tool.call.id"] ?? ""));
+        for (const ev of stepMemoryEvents) processMemorySpan(ev);
       });
       if (stepSpan) {
         try {
@@ -46662,6 +46968,7 @@ function processTurn(turnId, events, handle) {
         }
       }
     }
+    for (const ev of rootMemoryEvents) processMemorySpan(ev);
   };
   if (rootSpan) {
     context.with(trace.setSpan(context.active(), rootSpan), processAll);
@@ -46694,7 +47001,11 @@ function processTurn(turnId, events, handle) {
       } else {
         applySpanStatus(rootSpan, true);
       }
-      rootSpan.end(nanoToMs(events[events.length - 1].time_unix_nano));
+      let lastNano = 0;
+      for (const e of events) {
+        lastNano = Math.max(lastNano, e["event.name"] === "memory.call" ? memoryEndNano(e) : Number(e.time_unix_nano || 0));
+      }
+      rootSpan.end(nanoToMs(String(lastNano)));
       const sc = rootSpan.spanContext();
       rootSpanCtx = { traceId: sc.traceId, spanId: sc.spanId };
       logDebug("[agentarts-dsh] OTel root agent span ended:", turnId, {
@@ -46829,14 +47140,17 @@ function processLlmSpan(events) {
   }
   return null;
 }
-function processToolSpan(events, skipSkillMetrics = false) {
+function processToolSpan(events, skipSkillMetrics = false, memoryEvents = []) {
   const callEvent = events.find((e) => e["event.name"] === "tool.call");
   const resultEvent = events.find((e) => e["event.name"] === "tool.result");
   const tracer = pipelineState.tracer;
   if (!tracer && !pipelineState.legacyInstruments) return;
   if (!callEvent && !resultEvent) return;
   const startTime = callEvent ? nanoToMs(callEvent.time_unix_nano) : resultEvent ? nanoToMs(resultEvent.time_unix_nano) : Date.now();
-  const endTime = resultEvent ? nanoToMs(resultEvent.time_unix_nano) : startTime;
+  const endTime = Math.max(
+    resultEvent ? nanoToMs(resultEvent.time_unix_nano) : startTime,
+    ...memoryEvents.map(memoryEndTimeMs)
+  );
   const toolName = callEvent?.["gen_ai.tool.name"] || resultEvent?.["gen_ai.tool.name"];
   const callId = callEvent?.["gen_ai.tool.call.id"] || resultEvent?.["gen_ai.tool.call.id"];
   logDebug("[agentarts-dsh] OTel tool span:", { toolName, callId, hasCall: !!callEvent, hasResult: !!resultEvent });
@@ -46880,6 +47194,11 @@ function processToolSpan(events, skipSkillMetrics = false) {
       } else {
         applySpanStatus(span, true);
       }
+      if (memoryEvents.length > 0) {
+        context.with(trace.setSpan(context.active(), span), () => {
+          for (const ev of memoryEvents) processMemorySpan(ev);
+        });
+      }
       span.end(endTime);
       logDebug("[agentarts-dsh] OTel tool span created:", toolName, callId);
     } catch (error) {
@@ -46887,6 +47206,66 @@ function processToolSpan(events, skipSkillMetrics = false) {
     }
   }
   recordLegacyToolMetrics(callEvent, resultEvent, toolName, skillName, skipSkillMetrics);
+}
+function memoryEndNano(event) {
+  return Number(event["dsh.memory.end_time_unix_nano"] || event.time_unix_nano || 0);
+}
+function memoryEndTimeMs(event) {
+  return nanoToMs(String(memoryEndNano(event)));
+}
+function processMemorySpan(event, root = false) {
+  const tracer = pipelineState.tracer;
+  if (!tracer) return;
+  try {
+    const spanName = String(event["dsh.memory.span_name"] || "memory.http");
+    const startTime = nanoToMs(event.time_unix_nano);
+    const failed = event["gen_ai.call.status"] === false;
+    const span = tracer.startSpan(spanName, {
+      startTime,
+      root,
+      attributes: buildCommonSpanAttrs(event)
+    });
+    span.setAttribute("gen_ai.span.kind", "MEMORY");
+    span.setAttribute("traceloop.span.type", "MEMORY");
+    span.setAttribute("gen_ai.call.type", "SDK");
+    span.setAttribute("gen_ai.operation.name", spanName);
+    setAttr(span, "gen_ai.memory.operation", event["gen_ai.memory.operation"]);
+    setAttr(span, "gen_ai.memory.type", event["gen_ai.memory.type"]);
+    setAttr(span, "gen_ai.memory.space.id", event["gen_ai.memory.space.id"]);
+    setAttr(span, "gen_ai.memory.session.id", event["gen_ai.memory.session.id"]);
+    setAttr(span, "gen_ai.memory.endpoint", event["gen_ai.memory.endpoint"]);
+    setAttr(span, "gen_ai.memory.operation.latency_ms", event["gen_ai.memory.operation.latency_ms"]);
+    setAttr(span, "http.status_code", event["http.status_code"]);
+    setAttr(span, "gen_ai.memory.response.size_bytes", event["gen_ai.memory.response.size_bytes"]);
+    if (captureContent()) {
+      setAttr(span, "gen_ai.input.messages", contentAttribute(event["gen_ai.input.messages"]));
+      setAttr(span, "gen_ai.output.messages", contentAttribute(event["gen_ai.output.messages"]));
+    }
+    span.setAttribute("gen_ai.call.status", !failed);
+    if (failed) {
+      const errorType = event["gen_ai.memory.error.type"];
+      setAttr(span, "gen_ai.memory.error.type", errorType);
+      setAttr(span, "error.type", errorType);
+      setAttr(span, "error.message", event["error.message"]);
+      applySpanStatus(span, false, event["error.message"] || errorType);
+    } else {
+      applySpanStatus(span, true);
+    }
+    span.end(memoryEndTimeMs(event));
+    logDebug("[agentarts-dsh] OTel memory span created:", {
+      name: spanName,
+      stepId: event["gen_ai.step.id"],
+      toolCallId: event["gen_ai.tool.call.id"],
+      status: event["http.status_code"],
+      failed
+    });
+  } catch (error) {
+    reportObserverError("memory-span", "OTel memory span creation failed:", { error });
+  }
+}
+function reportMemoryEvent(event) {
+  if (!pipelineState.tracer) return;
+  processMemorySpan(event, true);
 }
 function buildCommonSpanAttrs(event) {
   const attrs = {};
@@ -47092,6 +47471,302 @@ function initOtel(config, options = {}) {
   return token;
 }
 
+// src/memory/operations.ts
+var MEMORY_PATH_PREFIX = "/v1/core/spaces/";
+function mayBeMemoryUrl(rawUrl) {
+  return rawUrl.includes(MEMORY_PATH_PREFIX);
+}
+function decodeSegment(segment) {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return segment;
+  }
+}
+function knownOperation(method, rest) {
+  if (method === "POST" && rest.length === 2 && rest[0] === "memories" && rest[1] === "search") {
+    return { spanName: "memory.search_memories", operation: "search_memories", memoryType: "long_term" };
+  }
+  if (method === "DELETE" && rest.length === 2 && rest[0] === "memories" && rest[1] !== "search") {
+    return { spanName: "memory.delete_memory", operation: "delete_memory", memoryType: "long_term" };
+  }
+  if (rest.length === 1 && rest[0] === "sessions") {
+    if (method === "POST") {
+      return { spanName: "memory.create_memory_session", operation: "create_memory_session", memoryType: "short_term" };
+    }
+    if (method === "GET") {
+      return { spanName: "memory.list_sessions", operation: "list_sessions", memoryType: "short_term" };
+    }
+  }
+  if (rest.length === 3 && rest[0] === "sessions" && rest[2] === "messages") {
+    if (method === "POST") {
+      return { spanName: "memory.add_messages", operation: "add_messages", memoryType: "short_term" };
+    }
+    if (method === "GET") {
+      return { spanName: "memory.list_messages", operation: "list_messages", memoryType: "short_term" };
+    }
+  }
+  return void 0;
+}
+function fallbackMemoryType(rest) {
+  if (rest[0] === "sessions") return "short_term";
+  if (rest[0] === "memories") return "long_term";
+  return void 0;
+}
+function identifyMemoryRequest(method, url) {
+  const rawUrl = typeof url === "string" ? url : url instanceof URL ? url.href : url !== null && typeof url === "object" && typeof url.url === "string" ? url.url : void 0;
+  if (rawUrl === void 0 || !mayBeMemoryUrl(rawUrl)) return void 0;
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return void 0;
+  }
+  const segments = parsed.pathname.replace(/\/+$/, "").split("/");
+  let base = -1;
+  for (let i = 0; i + 3 < segments.length; i++) {
+    if (segments[i] === "v1" && segments[i + 1] === "core" && segments[i + 2] === "spaces" && segments[i + 3] !== "") {
+      base = i;
+      break;
+    }
+  }
+  if (base < 0) return void 0;
+  const rawMethod = typeof method === "string" && method !== "" ? method : typeof url?.method === "string" ? url.method : "GET";
+  const httpMethod = rawMethod.toUpperCase();
+  const spaceId = decodeSegment(segments[base + 3]);
+  const rest = segments.slice(base + 4).map(decodeSegment);
+  const known = knownOperation(httpMethod, rest);
+  const endpoint = `${parsed.origin}${parsed.pathname}`;
+  if (known) {
+    return {
+      method: httpMethod,
+      spanName: known.spanName,
+      operation: known.operation,
+      memoryType: known.memoryType,
+      endpoint,
+      spaceId,
+      memorySessionId: rest[0] === "sessions" && rest.length >= 2 ? rest[1] : void 0
+    };
+  }
+  return {
+    method: httpMethod,
+    spanName: "memory.http",
+    operation: `${httpMethod} ${parsed.pathname}`,
+    memoryType: fallbackMemoryType(rest),
+    endpoint,
+    spaceId,
+    memorySessionId: rest[0] === "sessions" && rest.length >= 2 ? rest[1] : void 0
+  };
+}
+function memoryErrorCode(error, statusCode, signal) {
+  if (statusCode !== void 0) {
+    if (statusCode >= 200 && statusCode < 300) return void 0;
+    return Number.isInteger(statusCode) ? `HTTP_${statusCode}` : "HTTP_ERROR";
+  }
+  if (signal?.aborted === true) {
+    return signal.reason?.name === "TimeoutError" ? "TIMEOUT" : "ABORTED";
+  }
+  if (error === void 0 || error === null) return void 0;
+  const name = error.name;
+  const causeCode = error?.cause?.code;
+  if (name === "TimeoutError" || causeCode === "UND_ERR_CONNECT_TIMEOUT") return "TIMEOUT";
+  if (name === "AbortError" || causeCode === "ABORT_ERR") return "ABORTED";
+  return "NETWORK_ERROR";
+}
+
+// src/memory/fetch-patch.ts
+var MEMORY_BODY_READ_TIMEOUT_MS = 5e3;
+var ERROR_MESSAGE_MAX_CHARS2 = 500;
+var PATCH_KEY = "__agentartsDshMemoryFetchPatch__";
+function requestMethod(input, init) {
+  if (typeof init?.method === "string" && init.method !== "") return init.method;
+  if (input && typeof input === "object" && typeof input.method === "string") return input.method;
+  return "GET";
+}
+function requestUrl(input) {
+  if (typeof input === "string") return input;
+  if (input instanceof URL) return input.href;
+  if (input && typeof input === "object" && typeof input.url === "string") return input.url;
+  return void 0;
+}
+function requestSignal(input, init) {
+  const signal = init?.signal ?? (input && typeof input === "object" ? input.signal : void 0);
+  return signal && typeof signal === "object" ? signal : void 0;
+}
+function readRequestBody(init) {
+  const body = init?.body;
+  if (typeof body === "string") return body;
+  if (body instanceof Uint8Array) return Buffer.from(body).toString("utf8");
+  if (body instanceof ArrayBuffer) return Buffer.from(new Uint8Array(body)).toString("utf8");
+  return void 0;
+}
+function contentLength(response) {
+  try {
+    const raw = response?.headers?.get?.("content-length");
+    const value = Number(raw);
+    return raw !== null && raw !== void 0 && raw !== "" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : void 0;
+  } catch {
+    return void 0;
+  }
+}
+function describeError(error) {
+  const text = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+  return text.replace(/(https?:\/\/)[^/@\s]*@/gi, "$1***@").replace(/(https?:\/\/[^\s?'"]*)\?[^\s'"]*/gi, "$1?[redacted]").slice(0, ERROR_MESSAGE_MAX_CHARS2);
+}
+function readResponseBody(response) {
+  let clone;
+  try {
+    clone = response.clone();
+  } catch {
+    return Promise.resolve(void 0);
+  }
+  return new Promise((resolve2) => {
+    const timer = setTimeout(() => {
+      try {
+        void clone.body?.cancel?.()?.catch?.(() => {
+        });
+      } catch {
+      }
+      resolve2(void 0);
+    }, MEMORY_BODY_READ_TIMEOUT_MS);
+    timer.unref?.();
+    clone.text().then(
+      (text) => {
+        clearTimeout(timer);
+        resolve2(typeof text === "string" ? text : void 0);
+      },
+      () => {
+        clearTimeout(timer);
+        resolve2(void 0);
+      }
+    );
+  });
+}
+function copyOwnProperties(source, target) {
+  for (const key of [...Object.getOwnPropertyNames(source), ...Object.getOwnPropertySymbols(source)]) {
+    try {
+      Object.defineProperty(target, key, Object.getOwnPropertyDescriptor(source, key));
+    } catch {
+    }
+  }
+}
+function observeMemoryCall(original, self2, input, init, info, observer) {
+  const startMs = Date.now();
+  let ticket;
+  let capture = false;
+  const partial = {};
+  try {
+    ticket = observer.onStart?.(info);
+    capture = observer.captureContent?.() === true;
+    if (capture) partial.input = readRequestBody(init);
+  } catch {
+  }
+  let endMs = startMs;
+  let finalized = false;
+  const finalize = (outcome) => {
+    if (finalized) return;
+    finalized = true;
+    try {
+      const record = {
+        ...info,
+        startMs,
+        endMs,
+        input: partial.input,
+        responseSizeBytes: outcome.responseSizeBytes ?? partial.responseSizeBytes,
+        statusCode: outcome.statusCode,
+        errorCode: memoryErrorCode(outcome.error, outcome.statusCode, requestSignal(input, init)),
+        errorMessage: outcome.error === void 0 ? void 0 : describeError(outcome.error),
+        output: outcome.output
+      };
+      observer.onEnd(ticket, record);
+    } catch {
+    }
+  };
+  const settle = (statusCode, error, response) => {
+    try {
+      endMs = Date.now();
+      if (response !== void 0) partial.responseSizeBytes = contentLength(response);
+      if (response === void 0 || !capture) {
+        finalize({ statusCode, error, responseSizeBytes: partial.responseSizeBytes });
+        return;
+      }
+      void readResponseBody(response).then(
+        (text) => finalize({
+          statusCode,
+          output: text === void 0 ? void 0 : text,
+          responseSizeBytes: text === void 0 ? void 0 : Buffer.byteLength(text)
+        }),
+        () => finalize({ statusCode, responseSizeBytes: partial.responseSizeBytes })
+      );
+    } catch {
+      finalize({ statusCode, error, responseSizeBytes: partial.responseSizeBytes });
+    }
+  };
+  let promise;
+  try {
+    promise = original.call(self2, input, init);
+  } catch (error) {
+    settle(void 0, error, void 0);
+    throw error;
+  }
+  const returned = promise;
+  if (returned === null || typeof returned !== "object" || typeof returned.then !== "function") {
+    settle(typeof returned?.status === "number" ? returned.status : void 0, void 0, returned);
+    return returned;
+  }
+  return promise.then(
+    (response) => {
+      settle(typeof response?.status === "number" ? response.status : void 0, void 0, response);
+      return response;
+    },
+    (error) => {
+      settle(void 0, error, void 0);
+      throw error;
+    }
+  );
+}
+function installMemoryFetchPatch(observer) {
+  const current = globalThis.fetch;
+  if (typeof current !== "function") {
+    return { setEnabled: () => {
+    }, restore: () => false };
+  }
+  const stale = current[PATCH_KEY];
+  const original = stale?.original ?? current;
+  try {
+    stale?.restore();
+  } catch {
+  }
+  let enabled = true;
+  const patched = function memoryObservingFetch(input, init) {
+    if (!enabled) {
+      return original.apply(this, arguments);
+    }
+    let info;
+    try {
+      info = identifyMemoryRequest(requestMethod(input, init), requestUrl(input));
+    } catch {
+      info = void 0;
+    }
+    if (info === void 0) {
+      return original.apply(this, arguments);
+    }
+    return observeMemoryCall(original, this, input, init, info, observer);
+  };
+  copyOwnProperties(original, patched);
+  const restore = () => {
+    if (globalThis.fetch === patched) {
+      globalThis.fetch = original;
+      return true;
+    }
+    enabled = false;
+    return false;
+  };
+  Object.defineProperty(patched, PATCH_KEY, { value: { original, restore }, configurable: true });
+  globalThis.fetch = patched;
+  return { setEnabled: (value) => enabled = value, restore };
+}
+
 // src/plugin.ts
 var ConfigSchema = {
   "~standard": {
@@ -47186,6 +47861,7 @@ var DshMetricsPlugin = class {
       outputDir,
       debug: config.features.debug,
       captureMessageContent: config.features.captureMessageContent,
+      memory: memoryObservabilityEnabled(config),
       // 资源版本上报值：自动探测的 DSH 版本
       resourceVersion: detectDshVersion(),
       apmEnabled,
@@ -47237,7 +47913,43 @@ var DshMetricsPlugin = class {
     };
     coordinator.onMetricEvent = recordCallMetric;
     coordinator.onObserverError = (message) => noteObserverError(new Error(message));
+    coordinator.onMemoryStandalone = (event) => reportMemoryEvent(event);
     this.coordinator = coordinator;
+    let memoryFetch = null;
+    const applyMemoryEnabled = (enabled) => {
+      try {
+        if (memoryFetch === null) {
+          if (!enabled) return;
+          memoryFetch = installMemoryFetchPatch({
+            onStart: (info) => coordinator.beginMemoryCall(info),
+            onEnd: (ticket, record) => coordinator.endMemoryCall(ticket, record),
+            captureContent: () => coordinator.config.features.captureMessageContent === true
+          });
+          log("[agentarts-dsh] memory observability enabled (globalThis.fetch patched for the memory data plane)");
+          return;
+        }
+        memoryFetch.setEnabled(enabled);
+        log(`[agentarts-dsh] memory observability ${enabled ? "enabled" : "disabled (fetch passes through untouched)"}`);
+      } catch (error) {
+        const message = `[agentarts-dsh] failed to ${enabled ? "enable" : "disable"} memory observability: ${String(error)}`;
+        dsh.logger.warn(message);
+        logError(message);
+      }
+    };
+    this.disposers.push(() => {
+      if (memoryFetch === null) return;
+      try {
+        const removed = memoryFetch.restore();
+        log(
+          removed ? "[agentarts-dsh] memory observability disabled (original fetch restored)" : "[agentarts-dsh] memory observability disabled (another fetch wrapper sits on top of the probe's patch; the patch now passes requests through untouched)"
+        );
+      } catch (error) {
+        const message = `[agentarts-dsh] failed to restore the original fetch while unloading: ${String(error)}`;
+        dsh.logger.warn(message);
+        logError(message);
+      }
+    });
+    applyMemoryEnabled(memoryObservabilityEnabled(config));
     for (const session of dsh.sessions.list()) coordinator.adoptSession(session);
     const stopConfigWatch = watchConfig(
       CONFIG_PATH,
@@ -47258,6 +47970,8 @@ var DshMetricsPlugin = class {
           config.features.linkSubagentTrace = next.features.linkSubagentTrace;
           config.features.logRetentionDays = next.features.logRetentionDays;
           config.features.maxContentChars = next.features.maxContentChars;
+          const memoryEnabled = memoryObservabilityEnabled(next);
+          config.features.memory = { enabled: memoryEnabled };
           config.agent_name = next.agent_name;
           setDebugEnabled(next.features.debug);
           setCaptureContentEnabled(next.features.captureMessageContent);
@@ -47265,8 +47979,9 @@ var DshMetricsPlugin = class {
           setAgentName(next.agent_name);
           setLogRetentionDays(next.features.logRetentionDays);
           reportIssues(next);
-          log("[agentarts-dsh] config reloaded (hot-applied: features, agent_name)");
-          dsh.logger.info("[agentarts-dsh] config reloaded; features and agent_name applied without restart");
+          applyMemoryEnabled(memoryEnabled);
+          log("[agentarts-dsh] config reloaded (hot-applied: features, agent_name, memory.enabled)");
+          dsh.logger.info("[agentarts-dsh] config reloaded; features (incl. memory.enabled) and agent_name applied without restart");
           if (restartReasons.length > 0) {
             const message = `[agentarts-dsh] config change requires a DSH restart to take effect: ${restartReasons.join(", ")}`;
             dsh.logger.warn(message);
@@ -47343,11 +48058,14 @@ var DshMetricsPlugin = class {
     const traceEndpoint = config.otel?.agentarts_agentops_apm_exporter_endpoint ?? "(not configured)";
     const metricEndpoint = config.otel?.agentarts_agentops_aom_exporter_endpoint ?? "(not configured)";
     dsh.logger.info(
-      `[agentarts-dsh] loaded; traces=${redactEndpoint(traceEndpoint)}; metrics=${redactEndpoint(metricEndpoint)}; content=${config.features.captureMessageContent ? "enabled" : "disabled"}`
+      `[agentarts-dsh] loaded; traces=${redactEndpoint(traceEndpoint)}; metrics=${redactEndpoint(metricEndpoint)}; content=${config.features.captureMessageContent ? "enabled" : "disabled"}; memory=${memoryObservabilityEnabled(config) ? "enabled" : "disabled"}`
     );
     log("[agentarts-dsh] plugin loaded successfully");
   }
 };
+function memoryObservabilityEnabled(config) {
+  return config.features?.memory?.enabled !== false;
+}
 export {
   DshMetricsPlugin as default
 };

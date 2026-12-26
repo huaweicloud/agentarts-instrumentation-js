@@ -23,11 +23,14 @@ import {
   markHostShutdown,
   recordCallMetric,
   reportEvents,
+  reportMemoryEvent,
   setAgentName,
   setCaptureContentEnabled,
   setContentCharsLimit,
   shutdownOtel
 } from "./otel-reporter.js"
+import { installMemoryFetchPatch } from "./memory/fetch-patch.js"
+import type { MemoryFetchPatchHandle } from "./memory/fetch-patch.js"
 import { PROBE_VERSION } from "./probe-version.generated.js"
 
 // ~standard 校验型 Config：cordis 行的 config 节点（仅 enabled 开关，业务参数在 config.json）
@@ -146,6 +149,7 @@ export default class DshMetricsPlugin {
       outputDir,
       debug: config.features.debug,
       captureMessageContent: config.features.captureMessageContent,
+      memory: memoryObservabilityEnabled(config),
       // 资源版本上报值：自动探测的 DSH 版本
       resourceVersion: detectDshVersion(),
       apmEnabled,
@@ -202,7 +206,50 @@ export default class DshMetricsPlugin {
     coordinator.onMetricEvent = recordCallMetric
     // 观测面自身异常计入健康计数（health.json）
     coordinator.onObserverError = (message) => noteObserverError(new Error(message))
+    // 没有活动 turn 的 memory 调用（如 capture 在会话销毁后推送）：独立根 span
+    coordinator.onMemoryStandalone = (event) => reportMemoryEvent(event)
     this.coordinator = coordinator
+    // 记忆观测：包装 globalThis.fetch，按 URL 模式识别记忆插件发往 AgentArts memory 数据面的调用，
+    // 生成 memory.* 子 span 与 MEMORY 指标。补丁只安装一层，features.memory.enabled 经开关热生效
+    //（关闭时补丁是纯透传）；卸载时还原原始 fetch。
+    let memoryFetch: MemoryFetchPatchHandle | null = null
+    const applyMemoryEnabled = (enabled: boolean) => {
+      try {
+        if (memoryFetch === null) {
+          if (!enabled) return
+          memoryFetch = installMemoryFetchPatch({
+            onStart: (info) => coordinator.beginMemoryCall(info),
+            onEnd: (ticket, record) => coordinator.endMemoryCall(ticket, record),
+            captureContent: () => coordinator.config.features.captureMessageContent === true
+          })
+          log("[agentarts-dsh] memory observability enabled (globalThis.fetch patched for the memory data plane)")
+          return
+        }
+        memoryFetch.setEnabled(enabled)
+        log(`[agentarts-dsh] memory observability ${enabled ? "enabled" : "disabled (fetch passes through untouched)"}`)
+      } catch (error) {
+        // 补丁安装 / 卸载失败只影响记忆观测本身：记录为观测面异常，不影响其他采集
+        const message = `[agentarts-dsh] failed to ${enabled ? "enable" : "disable"} memory observability: ${String(error)}`
+        dsh.logger.warn(message)
+        logError(message)
+      }
+    }
+    this.disposers.push(() => {
+      if (memoryFetch === null) return
+      try {
+        const removed = memoryFetch.restore()
+        log(
+          removed
+            ? "[agentarts-dsh] memory observability disabled (original fetch restored)"
+            : "[agentarts-dsh] memory observability disabled (another fetch wrapper sits on top of the probe's patch; the patch now passes requests through untouched)"
+        )
+      } catch (error) {
+        const message = `[agentarts-dsh] failed to restore the original fetch while unloading: ${String(error)}`
+        dsh.logger.warn(message)
+        logError(message)
+      }
+    })
+    applyMemoryEnabled(memoryObservabilityEnabled(config))
     for (const session of dsh.sessions.list()) coordinator.adoptSession(session)
     // 热重载：轻量字段（features/agent_name）即时生效；otel/metrics/enabled/outputDir/user.id
     // 变更只提示重启（OTel 管线与 userId 在构造期绑定，不支持热切换）。
@@ -227,6 +274,8 @@ export default class DshMetricsPlugin {
           config.features.linkSubagentTrace = next.features.linkSubagentTrace
           config.features.logRetentionDays = next.features.logRetentionDays
           config.features.maxContentChars = next.features.maxContentChars
+          const memoryEnabled = memoryObservabilityEnabled(next)
+          config.features.memory = { enabled: memoryEnabled }
           config.agent_name = next.agent_name
           setDebugEnabled(next.features.debug)
           setCaptureContentEnabled(next.features.captureMessageContent)
@@ -234,8 +283,9 @@ export default class DshMetricsPlugin {
           setAgentName(next.agent_name)
           setLogRetentionDays(next.features.logRetentionDays)
           reportIssues(next)
-          log("[agentarts-dsh] config reloaded (hot-applied: features, agent_name)")
-          dsh.logger.info("[agentarts-dsh] config reloaded; features and agent_name applied without restart")
+          applyMemoryEnabled(memoryEnabled)
+          log("[agentarts-dsh] config reloaded (hot-applied: features, agent_name, memory.enabled)")
+          dsh.logger.info("[agentarts-dsh] config reloaded; features (incl. memory.enabled) and agent_name applied without restart")
           if (restartReasons.length > 0) {
             const message = `[agentarts-dsh] config change requires a DSH restart to take effect: ${restartReasons.join(", ")}`
             dsh.logger.warn(message)
@@ -321,8 +371,13 @@ export default class DshMetricsPlugin {
     dsh.logger.info(
       `[agentarts-dsh] loaded; traces=${redactEndpoint(traceEndpoint)}; metrics=${redactEndpoint(metricEndpoint)}; content=${
         config.features.captureMessageContent ? "enabled" : "disabled"
-      }`
+      }; memory=${memoryObservabilityEnabled(config) ? "enabled" : "disabled"}`
     )
     log("[agentarts-dsh] plugin loaded successfully")
   }
+}
+
+/** 记忆观测是否开启（features.memory.enabled，缺省开启；只有显式 false 才关闭） */
+function memoryObservabilityEnabled(config: { features?: { memory?: { enabled?: unknown } } }): boolean {
+  return config.features?.memory?.enabled !== false
 }

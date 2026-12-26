@@ -272,8 +272,9 @@ export class CallMetricsAggregator {
     this.maxLabelValueBytes = options.maxLabelValueBytes ?? DEFAULT_MAX_LABEL_VALUE_BYTES
     this.windowIntervalMs = options.windowIntervalMillis ?? 0
     // DSH 一定能产出的调用类型在启动时即登记心跳；LLM 按模型在实际用到时登记，
-    // 避免出现一条「空模型名」的心跳序列。DSH 没有记忆读写，不登记 MEMORY。
-    for (const spanKind of ["AGENT", "TOOL", "STEP"] as const) this.registerBaseLabelSet(spanKind, "")
+    // 避免出现一条「空模型名」的心跳序列。记忆数据面调用（MEMORY）由记忆插件经 fetch 发出，
+    // 与 AGENT / TOOL / STEP 一样是进程级固定类型，同样在启动时登记心跳。
+    for (const spanKind of ["AGENT", "TOOL", "STEP", "MEMORY"] as const) this.registerBaseLabelSet(spanKind, "")
   }
 
   /** 登记基础 Label 集合（幂等） */

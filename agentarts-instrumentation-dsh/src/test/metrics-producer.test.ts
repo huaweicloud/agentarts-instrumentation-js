@@ -171,7 +171,7 @@ test("buildWindowMetrics：心跳只上报一条值为 0 的 genai_call_count，
   const aggregator = new CallMetricsAggregator({}, millisToHrTime(0))
   aggregator.record(llmEvent({})) // 登记 LLM/deepseek-v4
   const active = buildWindowMetrics(aggregator.takeWindow(millisToHrTime(60_000)), common, "hb-user")
-  assert.equal(points(active, METRIC_NAMES.callCount, { conversation_id: "" }).length, 4, "活动周期同样上报心跳序列")
+  assert.equal(points(active, METRIC_NAMES.callCount, { conversation_id: "" }).length, 5, "活动周期同样上报心跳序列（含 MEMORY）")
   // 活动周期里，心跳序列（conversation_id 为空）也只出现在 genai_call_count 上
   for (const metric of active) {
     if (metric.descriptor.name === METRIC_NAMES.callCount) continue
@@ -183,12 +183,17 @@ test("buildWindowMetrics：心跳只上报一条值为 0 的 genai_call_count，
   }
   const idle = buildWindowMetrics(aggregator.takeWindow(millisToHrTime(120_000)), common, "hb-user")
   assert.equal(points(idle, METRIC_NAMES.callCount, { conversation_id: "conv-1" }).length, 0, "无活动序列不再上报")
-  for (const spanKind of ["AGENT", "TOOL", "STEP", "LLM"]) {
+  for (const spanKind of ["AGENT", "TOOL", "STEP", "MEMORY", "LLM"]) {
     const attrs = { span_kind: spanKind, conversation_id: "" }
     assert.equal(value(idle, METRIC_NAMES.callCount, attrs), 0)
     const heartbeat = points(idle, METRIC_NAMES.callCount, attrs)[0]
     assert.equal(heartbeat.attributes[LABELS.userId], "hb-user", "心跳序列携带进程级用户标识")
   }
+  assert.equal(
+    points(idle, METRIC_NAMES.callCount, { span_kind: "MEMORY", conversation_id: "" })[0].attributes[LABELS.modelName],
+    "",
+    "MEMORY 心跳按空模型名聚合"
+  )
   // 空闲周期只有 genai_call_count：没有调用就没有失败次数、耗时、TTFT 与 Token，不补 0
   assert.deepEqual(
     idle.map((metric) => metric.descriptor.name),

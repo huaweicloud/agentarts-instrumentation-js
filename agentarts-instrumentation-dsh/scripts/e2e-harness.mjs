@@ -1,11 +1,15 @@
 // 端到端冒烟的子进程：在隔离的 HOME 下加载真实的构建产物 dist/plugin.mjs，
 // 用一个最小的仿 DSH 宿主上下文驱动插件完成一轮对话（LLM 流式调用 + 工具调用），
+// 期间向本地的「记忆数据面」发起三次 memory 调用（工具执行中 / 步骤内 / 会话销毁后），
 // 然后触发插件卸载（最终 flush）。上报端点由父进程通过环境变量指向本地的 OTLP gRPC 接收端。
 //
 // 用法：由 scripts/e2e-smoke.mjs 启动，不单独运行。退出码 0 表示流程完整走完。
+import http from "node:http"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
 
+/** 加载插件之前的原始 fetch：卸载后必须还原成它 */
+const originalFetch = globalThis.fetch
 const bundlePath = pathToFileURL(path.resolve("dist/plugin.mjs")).href
 const mod = await import(bundlePath)
 const PluginClass = mod.default
@@ -55,6 +59,28 @@ if (!plugin.coordinator) {
   process.exit(3)
 }
 
+// ── 本地「记忆数据面」：仿记忆插件调用的 AgentArts memory REST 端点 ─────────────
+const memoryServer = http.createServer((req, res) => {
+  let body = ""
+  req.on("data", (chunk) => (body += chunk))
+  req.on("end", () => {
+    res.setHeader("content-type", "application/json")
+    res.end(JSON.stringify({ ok: true, method: req.method, path: req.url, received: body.length }))
+  })
+})
+await new Promise((resolve) => memoryServer.listen(0, "127.0.0.1", resolve))
+const memoryBase = `http://127.0.0.1:${memoryServer.address().port}/v1/core/spaces/space-e2e`
+const memoryStatus = {}
+/** 发起一次 memory 调用（仿记忆插件的 MemoryGateway：裸 fetch + Bearer 鉴权） */
+const memoryCall = async (label, urlPath, init) => {
+  const response = await fetch(`${memoryBase}${urlPath}`, {
+    ...init,
+    headers: { authorization: "Bearer e2e-memory-key", "content-type": "application/json" }
+  })
+  memoryStatus[label] = response.status
+  await response.text()
+}
+
 // ── 模拟一轮对话：turn → step → LLM 流式调用 → 工具调用 → 结束 ─────────────
 const session = { id: "e2e-session", header: { cwd: "/tmp/e2e" } }
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -68,6 +94,8 @@ emit("session/event", session, {
   data: { source: { kind: "user" }, role: "user", content: [{ type: "text", text: "list the files" }] }
 })
 emit("session/event", session, { type: "step/start", time: now(), data: { turn: 1, step: 1 } })
+// recall：步骤开始后、LLM 调用前读取会话消息（挂在 react step 之下）
+await memoryCall("recall", "/sessions/sess-e2e/messages", { method: "GET" })
 
 const llmHandlers = listeners.get("llm/stream") ?? []
 if (llmHandlers.length !== 1) throw new Error(`[e2e-harness] expected one llm/stream handler, got ${llmHandlers.length}`)
@@ -106,6 +134,8 @@ emit("session/event", session, {
   time: now(),
   data: { turn: 1, step: 1, name: "e2e-tool", callId: "c1", arguments: JSON.stringify({ path: "." }) }
 })
+// 记忆工具执行过程中发起语义检索（挂在 execute_tool 之下）
+await memoryCall("search", "/memories/search", { method: "POST", body: JSON.stringify({ query: "files", top_k: 3 }) })
 await sleep(15)
 emit("session/event", session, {
   type: "tool/result",
@@ -121,22 +151,31 @@ emit("session/event", session, {
 })
 emit("session/event", session, { type: "step/end", time: now(), data: { turn: 1, step: 1 } })
 emit("session/event", session, { type: "turn/end", time: now(), data: { turn: 1, reason: { kind: "stop" } } })
+// capture：会话销毁后才推送会话消息（此时 turn 级根 span 已结束 → 独立根 span）
+emit("session/disposed", session)
+await memoryCall("capture", "/sessions/sess-e2e/messages", { method: "POST", body: JSON.stringify({ messages: [] }) })
+await sleep(50)
 
 // ── 卸载插件：解除监听、收尾 span、最终 flush 并关闭上报管线 ────────────────
 if (!disposer) throw new Error("[e2e-harness] the plugin did not register an effect disposer")
 await sleep(50)
 await disposer()
+memoryServer.close()
 
 const leftover = [...listeners.values()].reduce((sum, list) => sum + list.length, 0)
 // 卸载后同进程登记项必须清除：否则同进程再次启用插件时会误报「已有另一实例在上报」
 const probeRegistryCleared = globalThis.__agentartsDshProbeStop__ === undefined
+// 卸载后 globalThis.fetch 必须还原为加载插件之前的函数
+const fetchRestored = globalThis.fetch === originalFetch
 console.log(
   JSON.stringify({
     ok: true,
     llmChunks: chunks,
     leftoverListeners: leftover,
     probeRegistryCleared,
+    fetchRestored,
+    memoryStatus,
     warnings: warnings.length
   })
 )
-process.exit(leftover === 0 ? 0 : 4)
+process.exit(leftover === 0 && fetchRestored ? 0 : 4)

@@ -26,7 +26,10 @@ const DEFAULT_CONFIG = {
     captureMessageContent: true, // 采集 trace 输入/输出消息内容（默认开启；false 时不上报内容属性）
     linkSubagentTrace: true, // 串联子 agent trace 到父 trace（默认开启；false 时子独立上报）
     logRetentionDays: 14, // 日志保留天数：自动删除更早的 plugin-YYYY-MM-DD.log（0 关闭清理）
-    maxContentChars: 200_000 // 每个内容属性（消息、工具参数与结果）的字符预算，超出的部分截断或省略（0 表示不限制）
+    maxContentChars: 200_000, // 每个内容属性（消息、工具参数与结果）的字符预算，超出的部分截断或省略（0 表示不限制）
+    memory: {
+      enabled: true // 记忆观测：识别记忆插件发往 AgentArts memory 数据面的调用，上报 memory.* 子 span 与 MEMORY 指标（默认开启）
+    }
   },
   // OpenTelemetry 上报配置（默认不启用，需要用户配置）
   otel: undefined,
@@ -59,8 +62,12 @@ export const KNOWN_FEATURES_KEYS = [
   "captureMessageContent",
   "linkSubagentTrace",
   "logRetentionDays",
-  "maxContentChars"
+  "maxContentChars",
+  "memory"
 ] as const
+
+/** features.memory 段的已知键 */
+export const KNOWN_MEMORY_KEYS = ["enabled"] as const
 
 export const KNOWN_METRICS_KEYS = [
   "exportIntervalSeconds",
@@ -241,11 +248,17 @@ function stripJsonComments(json: string): string {
   return result
 }
 
-/** 合并用户配置与默认值（features 浅合并；其余键整体覆盖） */
+/** 合并用户配置与默认值（features 浅合并，features.memory 再合并一层；其余键整体覆盖） */
 function mergeConfig(userConfig: Record<string, any>) {
   const merged = { ...DEFAULT_CONFIG, ...userConfig }
   if (userConfig.features) {
     merged.features = { ...DEFAULT_CONFIG.features, ...userConfig.features }
+    const memory = userConfig.features.memory
+    // memory 是对象时与默认值合并（只写 {} 或只写其他键时 enabled 仍取默认值）；
+    // 类型不对时保留原值，交给 normalizeMemoryConfig 告警并回退
+    if (memory !== null && typeof memory === "object" && !Array.isArray(memory)) {
+      merged.features.memory = { ...DEFAULT_CONFIG.features.memory, ...memory }
+    }
   }
   if (userConfig.metrics) {
     merged.metrics = { ...DEFAULT_CONFIG.metrics, ...userConfig.metrics }
@@ -479,6 +492,35 @@ export function normalizeBooleanConfig<T extends Record<string, any>>(config: T)
   return out as T
 }
 
+/**
+ * 归一化 features.memory（记忆观测开关）。
+ *
+ * memory 必须是对象、enabled 必须是布尔（文件里写成字符串 "true" / "false" 也接受）；
+ * 类型不对时告警并回退默认值，避免 "false" 被当成真值让记忆观测在用户以为已关闭时继续上报。
+ */
+export function normalizeMemoryConfig<T extends Record<string, any>>(config: T): T {
+  const features = config.features
+  if (features === null || typeof features !== "object" || Array.isArray(features)) return config
+  if (!("memory" in features)) return config
+  const value = features.memory
+  const fallback = DEFAULT_CONFIG.features.memory
+  if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+    if (value.enabled === undefined || typeof value.enabled === "boolean") return config
+    if (typeof value.enabled === "string") {
+      const parsed = parseEnvBoolean(value.enabled)
+      if (parsed !== undefined) {
+        return { ...config, features: { ...features, memory: { ...value, enabled: parsed } } }
+      }
+    }
+    console.warn(
+      `[agentarts-dsh] features.memory.enabled expects a boolean, got ${JSON.stringify(value.enabled)}; using ${fallback.enabled}`
+    )
+    return { ...config, features: { ...features, memory: { ...value, enabled: fallback.enabled } } }
+  }
+  console.warn(`[agentarts-dsh] features.memory expects an object, got ${JSON.stringify(value)}; using the default`)
+  return { ...config, features: { ...features, memory: { ...fallback } } }
+}
+
 /** 应用环境变量层：单键环境变量（同名配置项）→ 占位符展开 → 布尔归一化 */
 function applyEnvLayer<T extends Record<string, any>>(config: T): T {
   const withDirect = applyDirectEnvOverrides(config) as T
@@ -488,7 +530,7 @@ function applyEnvLayer<T extends Record<string, any>>(config: T): T {
     console.warn(`[agentarts-dsh] undefined env placeholder(s) kept as-is: ${[...missing].join(", ")}`)
   }
   // 占位符可能展开成 "true"/"false" 字符串，展开后再归一化
-  return normalizeBooleanConfig(expanded as Record<string, any>) as T
+  return normalizeMemoryConfig(normalizeBooleanConfig(expanded as Record<string, any>)) as T
 }
 
 /** 上报能力判定结果 */
@@ -757,6 +799,18 @@ export function validateConfig(config: Record<string, any>): ConfigIssue[] {
           field: "features.maxContentChars",
           message: `expected a non-negative integer (0 disables the limit), got ${JSON.stringify(maxContentChars)}`
         })
+      }
+      // 记忆观测开关：features.memory 必须是对象，enabled 必须是布尔
+      const memory = config.features.memory
+      if (memory !== undefined) {
+        if (typeof memory !== "object" || memory === null || Array.isArray(memory)) {
+          issues.push({ field: "features.memory", message: `expected object, got ${typeof memory}` })
+        } else {
+          issues.push(...unknownKeyIssues("features.memory", memory, KNOWN_MEMORY_KEYS))
+          if (memory.enabled !== undefined && typeof memory.enabled !== "boolean") {
+            issues.push({ field: "features.memory.enabled", message: `expected boolean, got ${typeof memory.enabled}` })
+          }
+        }
       }
     }
   }

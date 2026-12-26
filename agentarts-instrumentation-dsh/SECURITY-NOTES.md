@@ -107,6 +107,10 @@ bash 版加 `trap ... EXIT`。
 1. **会话内容默认外发**：`features.captureMessageContent` 默认 `true`，会上报用户
     消息、助手回复、系统提示词、工具调用的参数与结果。这是产品设计选择，已在
     README、`config.example.json` 与插件描述中显著提示，并支持关闭。
+    安装记忆插件后，同一开关还控制 `memory.*` span 上的 `gen_ai.input.messages` /
+    `gen_ai.output.messages`：它们是记忆插件发往 AgentArts memory 数据面的请求体与响应体原文
+    （写入的会话内容、召回的记忆等）。关闭后这两类内容都不上报，memory span 只保留操作名、
+    状态码与响应长度。
 2. **设备标识与会话标识随指标外发**：开启指标上报（AOM）后，每条指标都带公共 Label
     `user_id` 与 `conversation_id`（会话 ID），用于按用户 / 会话维度统计与 Token 排行；
     两者是高基数 Label，采集侧设有基数上限（`metrics.maxConversationCardinality` /

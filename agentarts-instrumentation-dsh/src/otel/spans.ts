@@ -2,6 +2,7 @@
 // invoke_agent（根）→ react step → chat <model> / execute_tool <tool>，
 // 包括 span 属性、内容属性的长度预算、成功 / 失败状态与 token 用量汇总。
 // 调用链通道的初始化、导出与补报见 trace.ts；旧指标在相同的事件位置由 metrics.ts 记录。
+// 记忆数据面调用（memory.* 子 span，见 src/memory/）按发生位置挂在工具调用 / 步骤 / 根 span 之下。
 import { context, trace, SpanStatusCode, TraceFlags } from "@opentelemetry/api"
 import type { AttributeValue, Span, SpanContext } from "@opentelemetry/api"
 import { logDebug } from "../logger.js"
@@ -24,6 +25,8 @@ interface StepUnit {
   startNano: number
   llmEvents: TurnEventRecord[]
   toolEvents: TurnEventRecord[]
+  /** 发生在本步骤内的 memory 数据面调用（含工具调用过程中发起的） */
+  memoryEvents: TurnEventRecord[]
 }
 
 /** 设置配置里的 agent 名称（根 span 命名用；热重载时更新） */
@@ -156,6 +159,21 @@ function processTurn(turnId: string, events: TurnEventRecord[], handle: RootSpan
       }
     }
   }
+  // memory 数据面调用：按发起时所在的步骤归组。步骤是否建成 react step 取决于它有没有 LLM 事件
+  //（recall 挂在 agent/pre-step，可能早于该步骤的 llm.request，所以要在步骤归组完成之后再判断）；
+  // 所在步骤不会建成、或发生在步骤之间的调用挂到根 span 之下
+  const memoryByStep = new Map<string, TurnEventRecord[]>()
+  const rootMemoryEvents: TurnEventRecord[] = []
+  for (const event of events) {
+    if (event["event.name"] !== "memory.call") continue
+    const stepId = event["gen_ai.step.id"]
+    if (stepId && steps.has(stepId)) {
+      if (!memoryByStep.has(stepId)) memoryByStep.set(stepId, [])
+      memoryByStep.get(stepId)!.push(event)
+    } else {
+      rootMemoryEvents.push(event)
+    }
+  }
   logDebug("[agentarts-dsh] OTel turn", turnId, "- LLM steps:", steps.size, "tool calls:", toolGroups.size)
   let rootSpan: Span | null = handle?.span ?? null
   let rootSpanCtx = handle?.context
@@ -217,7 +235,7 @@ function processTurn(turnId: string, events: TurnEventRecord[], handle: RootSpan
       const n = Number(ev.time_unix_nano || 0)
       if (n > 0 && (startNano === 0 || n < startNano)) startNano = n
     }
-    stepUnits.set(stepId, { stepId, startNano, llmEvents: stepEvents, toolEvents: [] })
+    stepUnits.set(stepId, { stepId, startNano, llmEvents: stepEvents, toolEvents: [], memoryEvents: [] })
   }
   for (const [, toolEvents] of toolGroups) {
     const call = toolEvents.find((e) => e["event.name"] === "tool.call")
@@ -238,7 +256,12 @@ function processTurn(turnId: string, events: TurnEventRecord[], handle: RootSpan
     }
   }
   for (const unit of stepUnits.values()) {
+    unit.memoryEvents = memoryByStep.get(unit.stepId) ?? []
     for (const ev of unit.toolEvents) {
+      const n = Number(ev.time_unix_nano || 0)
+      if (n > 0 && (unit.startNano === 0 || n < unit.startNano)) unit.startNano = n
+    }
+    for (const ev of unit.memoryEvents) {
       const n = Number(ev.time_unix_nano || 0)
       if (n > 0 && (unit.startNano === 0 || n < unit.startNano)) unit.startNano = n
     }
@@ -254,6 +277,11 @@ function processTurn(turnId: string, events: TurnEventRecord[], handle: RootSpan
       }
       for (const ev of unit.toolEvents) {
         const n = Number(ev.time_unix_nano || 0)
+        if (n > lastNano) lastNano = n
+      }
+      // 步骤 span 的时间范围要盖住其中的 memory 调用（按结束时刻）
+      for (const ev of unit.memoryEvents) {
+        const n = Number(ev["dsh.memory.end_time_unix_nano"] || ev.time_unix_nano || 0)
         if (n > lastNano) lastNano = n
       }
       const llmReqEvent = unit.llmEvents.find((e) => e["event.name"] === "llm.request")
@@ -319,8 +347,14 @@ function processTurn(turnId: string, events: TurnEventRecord[], handle: RootSpan
           toolSubGroups.get(cid)!.push(ev)
         }
         for (const [, subEvents] of toolSubGroups) {
-          processToolSpan(subEvents, !!intentSkillName)
+          const callId = subEvents.find((e) => e["event.name"] === "tool.call")?.["gen_ai.tool.call.id"] ?? subEvents[0]?.["gen_ai.tool.call.id"]
+          // 工具执行过程中发起的 memory 调用挂在 execute_tool 之下
+          const toolMemoryEvents = unit.memoryEvents.filter((e) => callId !== undefined && e["gen_ai.tool.call.id"] === callId)
+          processToolSpan(subEvents, !!intentSkillName, toolMemoryEvents)
         }
+        // 不在工具调用过程中的 memory 调用（如 recall 检索）直接挂在 react step 之下
+        const stepMemoryEvents = unit.memoryEvents.filter((e) => !toolSubGroups.has(e["gen_ai.tool.call.id"] ?? ""))
+        for (const ev of stepMemoryEvents) processMemorySpan(ev)
       })
       if (stepSpan) {
         try {
@@ -341,6 +375,8 @@ function processTurn(turnId: string, events: TurnEventRecord[], handle: RootSpan
         }
       }
     }
+    // 发生在步骤之间（如 recall 挂在 agent/pre-step、当时还没有步骤）或所在步骤未建成的 memory 调用挂在根 span 之下
+    for (const ev of rootMemoryEvents) processMemorySpan(ev)
   }
   if (rootSpan) {
     context.with(trace.setSpan(context.active(), rootSpan), processAll)
@@ -378,7 +414,12 @@ function processTurn(turnId: string, events: TurnEventRecord[], handle: RootSpan
         // 成功路径显式置 OK（默认 UNSET 会让平台无法判定成功）
         applySpanStatus(rootSpan, true)
       }
-      rootSpan.end(nanoToMs(events[events.length - 1].time_unix_nano))
+      // 根 span 的时间范围要盖住本轮全部事件与 memory 调用（后者按结束时刻，含挂在步骤 / 工具下的）
+      let lastNano = 0
+      for (const e of events) {
+        lastNano = Math.max(lastNano, e["event.name"] === "memory.call" ? memoryEndNano(e) : Number(e.time_unix_nano || 0))
+      }
+      rootSpan.end(nanoToMs(String(lastNano)))
       const sc = rootSpan.spanContext()
       rootSpanCtx = { traceId: sc.traceId, spanId: sc.spanId }
       logDebug("[agentarts-dsh] OTel root agent span ended:", turnId, {
@@ -543,14 +584,18 @@ function processLlmSpan(events: TurnEventRecord[]) {
   return null
 }
 
-function processToolSpan(events: TurnEventRecord[], skipSkillMetrics = false) {
+function processToolSpan(events: TurnEventRecord[], skipSkillMetrics = false, memoryEvents: TurnEventRecord[] = []) {
   const callEvent = events.find((e) => e["event.name"] === "tool.call")
   const resultEvent = events.find((e) => e["event.name"] === "tool.result")
   const tracer = pipelineState.tracer
   if (!tracer && !pipelineState.legacyInstruments) return
   if (!callEvent && !resultEvent) return
   const startTime = callEvent ? nanoToMs(callEvent.time_unix_nano) : resultEvent ? nanoToMs(resultEvent.time_unix_nano) : Date.now()
-  const endTime = resultEvent ? nanoToMs(resultEvent.time_unix_nano) : startTime
+  // 工具 span 的时间范围要盖住其中发起的 memory 调用（按结束时刻）
+  const endTime = Math.max(
+    resultEvent ? nanoToMs(resultEvent.time_unix_nano) : startTime,
+    ...memoryEvents.map(memoryEndTimeMs)
+  )
   const toolName = callEvent?.["gen_ai.tool.name"] || resultEvent?.["gen_ai.tool.name"]
   const callId = callEvent?.["gen_ai.tool.call.id"] || resultEvent?.["gen_ai.tool.call.id"]
   logDebug("[agentarts-dsh] OTel tool span:", { toolName, callId, hasCall: !!callEvent, hasResult: !!resultEvent })
@@ -599,6 +644,12 @@ function processToolSpan(events: TurnEventRecord[], skipSkillMetrics = false) {
         applySpanStatus(span, true)
       }
 
+      // 工具执行过程中发起的 memory 数据面调用：execute_tool 之下的 memory.* 子 span
+      if (memoryEvents.length > 0) {
+        context.with(trace.setSpan(context.active(), span), () => {
+          for (const ev of memoryEvents) processMemorySpan(ev)
+        })
+      }
       span.end(endTime)
       logDebug("[agentarts-dsh] OTel tool span created:", toolName, callId)
     } catch (error) {
@@ -607,6 +658,88 @@ function processToolSpan(events: TurnEventRecord[], skipSkillMetrics = false) {
   }
   // 旧指标（仅 metrics.legacyMetrics=true 时有动作）：工具调用次数、耗时、估算 token 与技能指标
   recordLegacyToolMetrics(callEvent, resultEvent, toolName, skillName, skipSkillMetrics)
+}
+
+/** memory 调用的结束时刻（纳秒）：没有记录结束时刻时取开始时刻 */
+function memoryEndNano(event: TurnEventRecord): number {
+  return Number(event["dsh.memory.end_time_unix_nano"] || event.time_unix_nano || 0)
+}
+
+/** memory 调用的结束时刻（毫秒）：没有记录结束时刻时取开始时刻 */
+function memoryEndTimeMs(event: TurnEventRecord): number {
+  return nanoToMs(String(memoryEndNano(event)))
+}
+
+/**
+ * memory 数据面调用 span（memory.<operation>，gen_ai.span.kind=MEMORY）。
+ *
+ * 挂在工具 / 步骤 / 根 span 下时，必须在期望的父 span 的上下文内调用：父 span 取自当前活动上下文；
+ * root 为真时建成独立根 span（忽略当前活动上下文里的任何 span）。
+ * 属性与 APM 实测基线逐项对齐；请求 / 响应体只在内容采集开启时写入，并按字符预算限长。
+ * memory 调用的失败只标记本 span：不改变所在工具 / 步骤 / 根 span 的状态（记忆数据面是辅助依赖，
+ * 工具与整轮的成败以 DSH 自己的事件为准）。
+ */
+function processMemorySpan(event: TurnEventRecord, root = false) {
+  const tracer = pipelineState.tracer
+  if (!tracer) return
+  try {
+    const spanName = String(event["dsh.memory.span_name"] || "memory.http")
+    const startTime = nanoToMs(event.time_unix_nano)
+    const failed = event["gen_ai.call.status"] === false
+    const span = tracer.startSpan(spanName, {
+      startTime,
+      root,
+      attributes: buildCommonSpanAttrs(event)
+    })
+    span.setAttribute("gen_ai.span.kind", "MEMORY")
+    span.setAttribute("traceloop.span.type", "MEMORY")
+    span.setAttribute("gen_ai.call.type", "SDK")
+    span.setAttribute("gen_ai.operation.name", spanName)
+    setAttr(span, "gen_ai.memory.operation", event["gen_ai.memory.operation"])
+    setAttr(span, "gen_ai.memory.type", event["gen_ai.memory.type"])
+    setAttr(span, "gen_ai.memory.space.id", event["gen_ai.memory.space.id"])
+    setAttr(span, "gen_ai.memory.session.id", event["gen_ai.memory.session.id"])
+    setAttr(span, "gen_ai.memory.endpoint", event["gen_ai.memory.endpoint"])
+    setAttr(span, "gen_ai.memory.operation.latency_ms", event["gen_ai.memory.operation.latency_ms"])
+    setAttr(span, "http.status_code", event["http.status_code"])
+    setAttr(span, "gen_ai.memory.response.size_bytes", event["gen_ai.memory.response.size_bytes"])
+    if (captureContent()) {
+      setAttr(span, "gen_ai.input.messages", contentAttribute(event["gen_ai.input.messages"]))
+      setAttr(span, "gen_ai.output.messages", contentAttribute(event["gen_ai.output.messages"]))
+    }
+    span.setAttribute("gen_ai.call.status", !failed)
+    if (failed) {
+      const errorType = event["gen_ai.memory.error.type"]
+      setAttr(span, "gen_ai.memory.error.type", errorType)
+      // 与其他 span 一致：失败时同时带 error.type / error.message，便于在平台上按失败原因筛选
+      setAttr(span, "error.type", errorType)
+      setAttr(span, "error.message", event["error.message"])
+      applySpanStatus(span, false, event["error.message"] || errorType)
+    } else {
+      applySpanStatus(span, true)
+    }
+    span.end(memoryEndTimeMs(event))
+    logDebug("[agentarts-dsh] OTel memory span created:", {
+      name: spanName,
+      stepId: event["gen_ai.step.id"],
+      toolCallId: event["gen_ai.tool.call.id"],
+      status: event["http.status_code"],
+      failed
+    })
+  } catch (error) {
+    reportObserverError("memory-span", "OTel memory span creation failed:", { error })
+  }
+}
+
+/**
+ * 独立的 memory 调用 span：请求发出时没有活动 turn（或请求结束前所属 turn 已结束，如 capture 在
+ * 会话销毁后推送）。此时 turn 级根 span 已结束，不能再向它添加子 span，因此把 memory 调用本身
+ * 建成独立根 span，靠 gen_ai.conversation.id 关联到同一会话。
+ */
+export function reportMemoryEvent(event: TurnEventRecord) {
+  if (!pipelineState.tracer) return
+  // 独立根 span：从 fetch 的 Promise 回调里调用，当前活动上下文里可能有别的 span，显式建成根 span
+  processMemorySpan(event, true)
 }
 
 // 子 agent 归属信息：这些字段由 coordinator 写在事件上，但此前没有复制到 span，

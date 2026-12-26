@@ -30,7 +30,13 @@
     // 每个内容属性（输入 / 输出消息、工具参数与结果）的字符预算：超出时优先保留最新的内容，
     // 较早的内容被截断（末尾带标记）或省略，避免超大上下文 / 工具结果让单个 span 超过服务端接收上限。
     // 0 表示不限制。热生效。
-    "maxContentChars": 200000
+    "maxContentChars": 200000,
+    // 记忆观测（默认开启）：识别记忆插件（dsh-agentarts-memory）发往 AgentArts memory 数据面的 REST 调用，
+    // 在调用链上生成 memory.* 子 span（挂在触发它的工具调用 / 步骤 / 根 span 之下）并上报 MEMORY 指标。
+    // 探针不新增任何数据面配置（端点与密钥由记忆插件管理）；请求 / 响应体内容同样受 captureMessageContent 控制。热生效。
+    "memory": {
+      "enabled": true
+    }
   },
   // OpenTelemetry 上报配置（APM 调用链 / AOM 指标；默认不配置则不上报）
   "otel": {
