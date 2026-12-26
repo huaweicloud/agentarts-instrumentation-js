@@ -29,8 +29,8 @@ function fakeResponse(status: number, body = '{"hits":[]}', headers: Record<stri
   return { response, calls }
 }
 
-/** 安装补丁并收集观测记录；fetchImpl 为业务侧的原始 fetch */
-function setup(fetchImpl: any, captureContent = () => true) {
+/** 安装补丁并收集观测记录；fetchImpl 为业务侧的原始 fetch，debug 收集诊断日志 */
+function setup(fetchImpl: any, captureContent = () => true, debug?: (message: string) => void) {
   const records: MemoryCallRecord[] = []
   const starts: string[] = []
   globalThis.fetch = fetchImpl
@@ -43,7 +43,8 @@ function setup(fetchImpl: any, captureContent = () => true) {
       assert.equal(ticket, "ticket-1", "结束时回传开始时的挂靠票据")
       records.push(record)
     },
-    captureContent
+    captureContent,
+    debug
   })
   return { records, starts, handle }
 }
@@ -227,17 +228,174 @@ test("观测回调抛错不影响业务请求", async () => {
   await sleep(30)
 })
 
-test("字节请求体按 UTF-8 解码；流 / 表单等请求体不读取", async () => {
+test("字节请求体按 UTF-8 解码（含 Buffer / DataView）；URLSearchParams 与表单请求体也能读取", async () => {
   const { records } = setup(async () => fakeResponse(200).response)
   await (globalThis.fetch as any)(SEARCH_URL, { method: "POST", body: new TextEncoder().encode('{"query":"文件"}') })
   await untilRecords(records, 1)
   assert.equal(records[0].input, '{"query":"文件"}')
 
-  const second = setup(async () => fakeResponse(200).response)
-  const stream = new ReadableStream({ start: (controller) => controller.enqueue(new TextEncoder().encode("data")) })
-  await (globalThis.fetch as any)(SEARCH_URL, { method: "POST", body: stream, duplex: "half" })
-  await untilRecords(second.records, 1)
-  assert.equal(second.records[0].input, undefined, "流式请求体不读取，避免消费业务请求体")
+  await (globalThis.fetch as any)(SEARCH_URL, { method: "POST", body: Buffer.from('{"query":"buffer"}') })
+  await (globalThis.fetch as any)(SEARCH_URL, { method: "POST", body: new DataView(new TextEncoder().encode('{"query":"view"}').buffer) })
+  await (globalThis.fetch as any)(SEARCH_URL, { method: "POST", body: new URLSearchParams({ query: "q", top_k: "3" }) })
+  const form = new FormData()
+  form.append("query", "q")
+  form.append("file", new Blob(["x"]), "a.txt")
+  await (globalThis.fetch as any)(SEARCH_URL, { method: "POST", body: form })
+  await untilRecords(records, 5)
+  assert.equal(records[1].input, '{"query":"buffer"}')
+  assert.equal(records[2].input, '{"query":"view"}')
+  assert.equal(records[3].input, "query=q&top_k=3")
+  assert.deepEqual(JSON.parse(records[4].input!), { query: "q", file: "[file a.txt 1 bytes]" }, "表单的字段与文件说明")
+})
+
+/** 业务侧的原始 fetch：记下收到的参数，并像真实 fetch 一样消费请求体 */
+function consumingFetch(response: any) {
+  const seen: { input: any; init: any; body: string }[] = []
+  const impl = async (input: any, init?: any) => {
+    const body = init?.body ?? input?.body
+    // 请求体已被消费 / 已出错时读不出来（真实 fetch 同样会失败），这里只记下读不出来
+    let text = ""
+    if (body) {
+      try {
+        text = await new Response(body).text()
+      } catch {
+        text = "<unreadable>"
+      }
+    }
+    seen.push({ input, init, body: text })
+    return response
+  }
+  return { seen, impl }
+}
+
+test("fetch(Request) 写法：请求体从 clone 读出，原始 fetch 收到同一个 Request 对象且仍能读到完整请求体", async () => {
+  const { response } = fakeResponse(200, '{"hits":[]}')
+  const { seen, impl } = consumingFetch(response)
+  const { records } = setup(impl)
+  const request = new Request(SEARCH_URL, { method: "POST", body: '{"query":"q"}' })
+  let clones = 0
+  const nativeClone = Request.prototype.clone
+  ;(request as any).clone = function (this: Request) {
+    clones++
+    return nativeClone.call(this)
+  }
+
+  const result = await (globalThis.fetch as any)(request)
+  assert.equal(result, response, "响应对象原样交还调用方")
+  await untilRecords(records, 1)
+  assert.equal(records[0].input, '{"query":"q"}', "请求体取自 Request 的副本")
+  assert.equal(clones, 1, "只 clone 一次")
+  assert.equal(seen[0].input, request, "原始 fetch 收到的是同一个 Request 对象")
+  assert.equal(seen[0].body, '{"query":"q"}', "业务请求体没有被观测消费")
+
+  // fetch(request, init)：init.body 为空时请求体仍在 Request 对象上，init 对象原样透传
+  const withInit = new Request(SEARCH_URL, { method: "POST", body: '{"query":"r"}' })
+  const init = { method: "POST", signal: AbortSignal.timeout(5_000) }
+  await (globalThis.fetch as any)(withInit, init)
+  await untilRecords(records, 2)
+  assert.equal(records[1].input, '{"query":"r"}')
+  assert.equal(seen[1].init, init, "init 对象原样透传")
+  assert.equal(seen[1].body, '{"query":"r"}')
+})
+
+test("没有请求体的 Request（GET）：不产生请求体，响应体照常采集", async () => {
+  const { response } = fakeResponse(200, '{"hits":[]}')
+  const { seen, impl } = consumingFetch(response)
+  const { records } = setup(impl)
+  const request = new Request(SEARCH_URL.replace("/memories/search", "/sessions"))
+  await (globalThis.fetch as any)(request)
+  await untilRecords(records, 1)
+  assert.equal(records[0].input, undefined)
+  assert.equal(records[0].output, '{"hits":[]}')
+  assert.equal(seen[0].body, "")
+})
+
+test("流式请求体：tee 后一份发给原始 fetch（字节与其余 init 字段不变），观测记录带请求体", async () => {
+  const { seen, impl } = consumingFetch(fakeResponse(200).response)
+  const { records } = setup(impl)
+  const encoder = new TextEncoder()
+  // 多字节字符被拆在两个块里：解码不能在块边界断开
+  const stream = new ReadableStream({
+    start: (controller) => {
+      controller.enqueue(encoder.encode('{"query":"文'))
+      controller.enqueue(encoder.encode('件"}'))
+      controller.close()
+    }
+  })
+  const init = { method: "POST", body: stream, duplex: "half", headers: { "x-a": "1" } }
+
+  await (globalThis.fetch as any)(SEARCH_URL, init)
+  await untilRecords(records, 1)
+  assert.equal(records[0].input, '{"query":"文件"}', "请求体从 tee 出来的副本读取")
+  assert.notEqual(seen[0].init, init, "流式请求体被换成 tee 出来的一份")
+  assert.notEqual(seen[0].init.body, stream)
+  assert.equal(seen[0].init.duplex, "half", "其余 init 字段不变")
+  assert.equal(seen[0].init.headers, init.headers)
+  assert.equal(seen[0].init.method, "POST")
+  assert.equal(seen[0].body, '{"query":"文件"}', "业务请求收到相同的字节")
+})
+
+test("内容采集关闭：不 clone Request、不 tee 流，Request 与 init 对象原样交给原始 fetch", async () => {
+  const { seen, impl } = consumingFetch(fakeResponse(200).response)
+  const { records } = setup(impl, () => false)
+  const stream = new ReadableStream({
+    start: (controller) => {
+      controller.enqueue(new TextEncoder().encode("{}"))
+      controller.close()
+    }
+  })
+  const init = { method: "POST", body: stream, duplex: "half" }
+  await (globalThis.fetch as any)(SEARCH_URL, init)
+
+  const request = new Request(SEARCH_URL, { method: "POST", body: '{"query":"q"}' })
+  let clones = 0
+  ;(request as any).clone = function () {
+    clones++
+    throw new Error("must not clone when capture is off")
+  }
+  await (globalThis.fetch as any)(request)
+  await untilRecords(records, 2)
+
+  assert.equal(seen[0].init, init, "init 原样透传")
+  assert.equal(seen[0].init.body, stream, "流没有被 tee")
+  assert.equal(seen[1].input, request)
+  assert.equal(clones, 0, "Request 没有被 clone")
+  assert.equal(records[0].input, undefined)
+  assert.equal(records[1].input, undefined)
+})
+
+test("读不了的请求体（已被消费的 Request、未知形态、副本读取失败）：观测记录照常交付，只缺请求体，并输出诊断日志", async () => {
+  const debugs: string[] = []
+  const { seen, impl } = consumingFetch(fakeResponse(200, '{"hits":[]}').response)
+  const { records } = setup(impl, () => true, (message) => debugs.push(message))
+
+  const used = new Request(SEARCH_URL, { method: "POST", body: '{"query":"q"}' })
+  await used.text()
+  await (globalThis.fetch as any)(used)
+  await untilRecords(records, 1)
+  assert.equal(records[0].input, undefined)
+  assert.equal(records[0].output, '{"hits":[]}', "响应体照常采集")
+
+  await (globalThis.fetch as any)(SEARCH_URL, { method: "POST", body: { query: "q" } })
+  await untilRecords(records, 2)
+  assert.equal(records[1].input, undefined)
+  assert.deepEqual(
+    debugs.map((message) => message.replace(/^memory [\w.]+: request body was not captured /, "")),
+    ["(Request body already consumed)", "(unsupported body type: Object)"]
+  )
+
+  // 副本读取失败：Request 的请求体流中途出错
+  const broken = new Request(SEARCH_URL, {
+    method: "POST",
+    body: new ReadableStream({
+      start: (controller) => controller.error(new Error("stream error"))
+    }),
+    duplex: "half"
+  })
+  await (globalThis.fetch as any)(broken)
+  await untilRecords(records, 3)
+  assert.equal(records[2].input, undefined)
+  assert.equal(records[2].statusCode, 200, "副本读取失败不影响观测记录")
 })
 
 test("卸载后还原原始 fetch；重新安装后遗留补丁不会重复观测", async () => {

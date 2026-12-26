@@ -43055,6 +43055,9 @@ function msToNanos(ms) {
 function errorMessage(error) {
   return error instanceof Error ? `${error.name}: ${error.message}` : String(error);
 }
+function contentSize(text) {
+  return text === void 0 ? "none" : `${text.length} chars`;
+}
 function failureCode(error) {
   if (typeof error === "object" && error !== null) {
     const code = error.code;
@@ -43341,7 +43344,8 @@ var DshTraceCoordinator = class {
       errorType: record.errorCode === void 0 ? void 0 : classifyErrorType("MEMORY", record.errorCode)
     });
     this.debug(
-      `memory ${record.operation} ${record.errorCode === void 0 ? "ok" : `failed (${record.errorCode})`}${live ? ` in turn ${String(turn.session.id)}:${turn.turn}` : ` (standalone, session ${conversationId || "unknown"})`}`
+      `memory ${record.operation} ${record.errorCode === void 0 ? "ok" : `failed (${record.errorCode})`}${live ? ` in turn ${String(turn.session.id)}:${turn.turn}` : ` (standalone, session ${conversationId || "unknown"})`}` + // 请求体 / 响应体是否采集到（只记长度）：排查 span 上缺 input / output 时先看这里
+      (this.config.features.captureMessageContent ? ` (request body: ${contentSize(record.input)}, response body: ${contentSize(record.output)})` : "")
     );
   }
   /** memory.call 事件：公共属性取自白名单字段构成的基础事件，memory 字段取自观测记录 */
@@ -47593,12 +47597,68 @@ function requestSignal(input, init) {
   const signal = init?.signal ?? (input && typeof input === "object" ? input.signal : void 0);
   return signal && typeof signal === "object" ? signal : void 0;
 }
-function readRequestBody(init) {
+function cancelCopy(stream) {
+  return () => {
+    try {
+      void stream?.cancel?.()?.catch?.(() => {
+      });
+    } catch {
+    }
+  };
+}
+function formText(form) {
+  const entries = {};
+  for (const [name, value] of form.entries()) {
+    entries[String(name)] = typeof value === "string" ? value : `[file ${String(value.name ?? "")} ${Number(value.size ?? 0)} bytes]`;
+  }
+  return JSON.stringify(entries);
+}
+async function streamToText(stream) {
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  for (; ; ) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    text += typeof value === "string" ? value : decoder.decode(value, { stream: true });
+  }
+  return text + decoder.decode();
+}
+function describeBody(body) {
+  const name = body?.constructor?.name;
+  return typeof name === "string" && name !== "" ? name : typeof body;
+}
+function captureRequestInput(input, init) {
   const body = init?.body;
-  if (typeof body === "string") return body;
-  if (body instanceof Uint8Array) return Buffer.from(body).toString("utf8");
-  if (body instanceof ArrayBuffer) return Buffer.from(new Uint8Array(body)).toString("utf8");
-  return void 0;
+  if (body === void 0 || body === null) {
+    if (!(typeof input?.url === "string" && typeof input.clone === "function" && typeof input.text === "function")) {
+      return { init };
+    }
+    if (input.bodyUsed === true) return { init, unreadable: "Request body already consumed" };
+    let copy;
+    try {
+      copy = input.clone();
+    } catch {
+      return { init, unreadable: "Request cannot be cloned" };
+    }
+    if (copy.body === null) return { init };
+    return { init, copy: { read: () => copy.text(), cancel: cancelCopy(copy.body) } };
+  }
+  if (typeof body === "string") return { init, text: body };
+  if (body instanceof Uint8Array) return { init, text: Buffer.from(body).toString("utf8") };
+  if (body instanceof ArrayBuffer) return { init, text: Buffer.from(new Uint8Array(body)).toString("utf8") };
+  if (ArrayBuffer.isView(body)) return { init, text: Buffer.from(body.buffer, body.byteOffset, body.byteLength).toString("utf8") };
+  if (body instanceof URLSearchParams) return { init, text: body.toString() };
+  if (typeof FormData !== "undefined" && body instanceof FormData) return { init, text: formText(body) };
+  if (typeof Blob !== "undefined" && body instanceof Blob) {
+    return { init, copy: { read: () => body.text(), cancel: () => {
+    } } };
+  }
+  if (typeof body.getReader === "function" && typeof body.tee === "function") {
+    const [forRequest, forProbe] = body.tee();
+    return { init: { ...init, body: forRequest }, copy: { read: () => streamToText(forProbe), cancel: cancelCopy(forProbe) } };
+  }
+  return { init, unreadable: `unsupported body type: ${describeBody(body)}` };
 }
 function contentLength(response) {
   try {
@@ -47613,24 +47673,14 @@ function describeError(error) {
   const text = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
   return text.replace(/(https?:\/\/)[^/@\s]*@/gi, "$1***@").replace(/(https?:\/\/[^\s?'"]*)\?[^\s'"]*/gi, "$1?[redacted]").slice(0, ERROR_MESSAGE_MAX_CHARS2);
 }
-function readResponseBody(response) {
-  let clone;
-  try {
-    clone = response.clone();
-  } catch {
-    return Promise.resolve(void 0);
-  }
+function readCopy(read, cancel) {
   return new Promise((resolve2) => {
     const timer = setTimeout(() => {
-      try {
-        void clone.body?.cancel?.()?.catch?.(() => {
-        });
-      } catch {
-      }
+      cancel();
       resolve2(void 0);
     }, MEMORY_BODY_READ_TIMEOUT_MS);
     timer.unref?.();
-    clone.text().then(
+    read().then(
       (text) => {
         clearTimeout(timer);
         resolve2(typeof text === "string" ? text : void 0);
@@ -47641,6 +47691,15 @@ function readResponseBody(response) {
       }
     );
   });
+}
+function readResponseBody(response) {
+  let clone;
+  try {
+    clone = response.clone();
+  } catch {
+    return Promise.resolve(void 0);
+  }
+  return readCopy(() => clone.text(), cancelCopy(clone.body));
 }
 function copyOwnProperties(source, target) {
   for (const key of [...Object.getOwnPropertyNames(source), ...Object.getOwnPropertySymbols(source)]) {
@@ -47654,11 +47713,21 @@ function observeMemoryCall(original, self2, input, init, info, observer) {
   const startMs = Date.now();
   let ticket;
   let capture = false;
+  let callInit = init;
+  let inputCopy;
   const partial = {};
   try {
     ticket = observer.onStart?.(info);
     capture = observer.captureContent?.() === true;
-    if (capture) partial.input = readRequestBody(init);
+    if (capture) {
+      const captured = captureRequestInput(input, init);
+      partial.input = captured.text;
+      inputCopy = captured.copy;
+      callInit = captured.init;
+      if (captured.unreadable !== void 0) {
+        observer.debug?.(`memory ${info.spanName}: request body was not captured (${captured.unreadable})`);
+      }
+    }
   } catch {
   }
   let endMs = startMs;
@@ -47671,7 +47740,7 @@ function observeMemoryCall(original, self2, input, init, info, observer) {
         ...info,
         startMs,
         endMs,
-        input: partial.input,
+        input: outcome.input ?? partial.input,
         responseSizeBytes: outcome.responseSizeBytes ?? partial.responseSizeBytes,
         statusCode: outcome.statusCode,
         errorCode: memoryErrorCode(outcome.error, outcome.statusCode, requestSignal(input, init)),
@@ -47686,15 +47755,17 @@ function observeMemoryCall(original, self2, input, init, info, observer) {
     try {
       endMs = Date.now();
       if (response !== void 0) partial.responseSizeBytes = contentLength(response);
-      if (response === void 0 || !capture) {
+      const outputCopy = response === void 0 || !capture ? void 0 : readResponseBody(response);
+      if (inputCopy === void 0 && outputCopy === void 0) {
         finalize({ statusCode, error, responseSizeBytes: partial.responseSizeBytes });
         return;
       }
-      void readResponseBody(response).then(
-        (text) => finalize({
+      void Promise.all([inputCopy ? readCopy(inputCopy.read, inputCopy.cancel) : Promise.resolve(void 0), outputCopy ?? Promise.resolve(void 0)]).then(
+        ([input2, output]) => finalize({
           statusCode,
-          output: text === void 0 ? void 0 : text,
-          responseSizeBytes: text === void 0 ? void 0 : Buffer.byteLength(text)
+          input: input2,
+          output,
+          responseSizeBytes: output === void 0 ? void 0 : Buffer.byteLength(output)
         }),
         () => finalize({ statusCode, responseSizeBytes: partial.responseSizeBytes })
       );
@@ -47704,7 +47775,7 @@ function observeMemoryCall(original, self2, input, init, info, observer) {
   };
   let promise;
   try {
-    promise = original.call(self2, input, init);
+    promise = original.call(self2, input, callInit);
   } catch (error) {
     settle(void 0, error, void 0);
     throw error;
@@ -47923,7 +47994,9 @@ var DshMetricsPlugin = class {
           memoryFetch = installMemoryFetchPatch({
             onStart: (info) => coordinator.beginMemoryCall(info),
             onEnd: (ticket, record) => coordinator.endMemoryCall(ticket, record),
-            captureContent: () => coordinator.config.features.captureMessageContent === true
+            captureContent: () => coordinator.config.features.captureMessageContent === true,
+            // 请求体读不了时说明形态（只在 features.debug 开启时写入日志）
+            debug: (message) => logDebug(`[agentarts-dsh] ${message}`)
           });
           log("[agentarts-dsh] memory observability enabled (globalThis.fetch patched for the memory data plane)");
           return;

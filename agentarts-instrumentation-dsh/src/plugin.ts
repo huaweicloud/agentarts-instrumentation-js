@@ -14,7 +14,16 @@ import {
   validateConfig,
   watchConfig
 } from "./config.js"
-import { initLogger, log, logError, redactEndpoint, setDebugEnabled, setLogRetentionDays, setRedactedValues } from "./logger.js"
+import {
+  initLogger,
+  log,
+  logDebug,
+  logError,
+  redactEndpoint,
+  setDebugEnabled,
+  setLogRetentionDays,
+  setRedactedValues
+} from "./logger.js"
 import { noteObserverError } from "./health.js"
 import { DshTraceCoordinator } from "./coordinator.js"
 import {
@@ -220,7 +229,9 @@ export default class DshMetricsPlugin {
           memoryFetch = installMemoryFetchPatch({
             onStart: (info) => coordinator.beginMemoryCall(info),
             onEnd: (ticket, record) => coordinator.endMemoryCall(ticket, record),
-            captureContent: () => coordinator.config.features.captureMessageContent === true
+            captureContent: () => coordinator.config.features.captureMessageContent === true,
+            // 请求体读不了时说明形态（只在 features.debug 开启时写入日志）
+            debug: (message) => logDebug(`[agentarts-dsh] ${message}`)
           })
           log("[agentarts-dsh] memory observability enabled (globalThis.fetch patched for the memory data plane)")
           return

@@ -421,6 +421,10 @@ function main() {
         input: memoryAttrs["gen_ai.memory.input.messages"],
         output: memoryAttrs["gen_ai.memory.output.messages"]
       })}`)
+    const captureInput = memoryCapture?.attributes["gen_ai.memory.input.messages"]
+    if (captureInput === JSON.stringify({ messages: [] }))
+      ok("以 fetch(Request) 发出的 memory.add_messages 也带 gen_ai.memory.input.messages（请求体取自 Request 的副本）")
+    else fail(`以 fetch(Request) 发出的 memory span 缺少请求体：${JSON.stringify(captureInput)}`)
     if (
       memoryList &&
       memoryList.attributes["gen_ai.memory.session.id"] === "sess-e2e" &&

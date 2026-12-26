@@ -71,12 +71,19 @@ const memoryServer = http.createServer((req, res) => {
 await new Promise((resolve) => memoryServer.listen(0, "127.0.0.1", resolve))
 const memoryBase = `http://127.0.0.1:${memoryServer.address().port}/v1/core/spaces/space-e2e`
 const memoryStatus = {}
+const memoryHeaders = { authorization: "Bearer e2e-memory-key", "content-type": "application/json" }
 /** 发起一次 memory 调用（仿记忆插件的 MemoryGateway：裸 fetch + Bearer 鉴权） */
 const memoryCall = async (label, urlPath, init) => {
   const response = await fetch(`${memoryBase}${urlPath}`, {
     ...init,
-    headers: { authorization: "Bearer e2e-memory-key", "content-type": "application/json" }
+    headers: memoryHeaders
   })
+  memoryStatus[label] = response.status
+  await response.text()
+}
+/** 以 fetch(Request) 写法发起一次 memory 调用：请求体在 Request 对象上，不在 init 里 */
+const memoryCallViaRequest = async (label, urlPath, init) => {
+  const response = await fetch(new Request(`${memoryBase}${urlPath}`, { ...init, headers: memoryHeaders }))
   memoryStatus[label] = response.status
   await response.text()
 }
@@ -151,9 +158,10 @@ emit("session/event", session, {
 })
 emit("session/event", session, { type: "step/end", time: now(), data: { turn: 1, step: 1 } })
 emit("session/event", session, { type: "turn/end", time: now(), data: { turn: 1, reason: { kind: "stop" } } })
-// capture：会话销毁后才推送会话消息（此时 turn 级根 span 已结束 → 独立根 span）
+// capture：会话销毁后才推送会话消息（此时 turn 级根 span 已结束 → 独立根 span）；
+// 用 fetch(Request) 写法发出，验证探针能从 Request 的副本读到请求体
 emit("session/disposed", session)
-await memoryCall("capture", "/sessions/sess-e2e/messages", { method: "POST", body: JSON.stringify({ messages: [] }) })
+await memoryCallViaRequest("capture", "/sessions/sess-e2e/messages", { method: "POST", body: JSON.stringify({ messages: [] }) })
 await sleep(50)
 
 // ── 卸载插件：解除监听、收尾 span、最终 flush 并关闭上报管线 ────────────────

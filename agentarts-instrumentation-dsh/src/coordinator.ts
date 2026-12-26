@@ -242,6 +242,11 @@ function errorMessage(error: unknown) {
   return error instanceof Error ? `${error.name}: ${error.message}` : String(error)
 }
 
+/** memory 调用请求体 / 响应体的长度描述（debug 日志用；没有内容时说明是没有请求体还是没有采集到） */
+function contentSize(text: string | undefined) {
+  return text === undefined ? "none" : `${text.length} chars`
+}
+
 /** 取出 DSH HarnessError / LlmFailure 的稳定失败码（没有则返回 undefined） */
 function failureCode(error: unknown): string | undefined {
   if (typeof error === "object" && error !== null) {
@@ -563,7 +568,11 @@ export class DshTraceCoordinator {
     })
     this.debug(
       `memory ${record.operation} ${record.errorCode === undefined ? "ok" : `failed (${record.errorCode})`}` +
-        `${live ? ` in turn ${String(turn!.session.id)}:${turn!.turn}` : ` (standalone, session ${conversationId || "unknown"})`}`
+        `${live ? ` in turn ${String(turn!.session.id)}:${turn!.turn}` : ` (standalone, session ${conversationId || "unknown"})`}` +
+        // 请求体 / 响应体是否采集到（只记长度）：排查 span 上缺 input / output 时先看这里
+        (this.config.features.captureMessageContent
+          ? ` (request body: ${contentSize(record.input)}, response body: ${contentSize(record.output)})`
+          : "")
     )
   }
 

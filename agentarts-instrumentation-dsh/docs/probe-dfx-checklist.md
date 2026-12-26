@@ -79,7 +79,7 @@ DSH 宿主进程
 |---|---|---|---|
 | 业务路径零网络 | P0 | ✅ | 事件回调只做内存聚合；导出发生在 SDK 定时器上；日志为异步追加；没有会在回调里等待的锁。每条 span 的明细日志已降为 debug 级别 |
 | 全回调异常隔离 | P0 | ✅ | 投影、span 构建、指标派生、flush、shutdown 每层独立捕获；状态类指标采样失败只丢状态指标，已取走的调用指标窗口照常导出；配置热重载回调运行在定时器里，也有兜底（`src/metrics/producer.ts` `collect`、`src/plugin.ts` `watchConfig` 回调） |
-| fetch 补丁不影响业务请求 | P0 | ✅ | 记忆观测的整个观测逻辑（识别、挂靠、读请求 / 响应体）都在 try/catch 内；观测回调抛错、响应体副本读取失败或超时（5s）只影响观测记录，业务请求与响应对象不受影响；memory 请求返回的 Promise 与原始调用同生同灭（同样的响应对象 / 拒绝原因）；不读流式请求体（`src/memory/fetch-patch.ts` `observeMemoryCall`） |
+| fetch 补丁不影响业务请求 | P0 | ✅ | 记忆观测的整个观测逻辑（识别、挂靠、读请求 / 响应体）都在 try/catch 内；观测回调抛错、请求体 / 响应体副本读取失败或超时（5s）只影响观测记录，业务请求与响应对象不受影响；memory 请求返回的 Promise 与原始调用同生同灭（同样的响应对象 / 拒绝原因）。请求体只读字符串 / 字节与副本：`Request` 对象经 clone、流经 tee 后读副本（业务请求收到相同的字节；流式请求体发给原始 fetch 的是 tee 出来的一份），内容采集关闭时不做任何复制（`src/memory/fetch-patch.ts` `captureRequestInput` / `observeMemoryCall`） |
 | 投影失败回退 | P0 | ✅ | 映射函数对畸形输入设防：`content` 不是数组、缺少 `source` 等情况返回空结果而不是抛错，`tool.result` 事件照常生成，工具不会被误判为被 harness 中断的失败；异常计入 `observer.errors`（`src/mapping.ts`、`src/coordinator.ts` `endTool`） |
 | 不污染全局状态 | P0 | ✅ | 私有 `TracerProvider` / `MeterProvider`，从不调用全局注册；context manager 只在尚未注册时注册；OTel diag logger 只作用于 bundle 内的 API 副本。唯一的全局改动是记忆观测对 `globalThis.fetch` 的包装（`features.memory.enabled`，默认开启）：非 memory 请求原样透传（同一个 Promise），关闭开关时补丁是纯透传，插件卸载时还原；同进程只保留一层补丁，新实例安装前先还原遗留补丁（`src/memory/fetch-patch.ts`） |
 | 构造 / 关闭清理 | P0 | ✅ | APM 与 AOM 初始化各自捕获异常，一路失败不影响另一路；关闭时两通道并行、各自带超时、`allSettled` 汇合；构造失败时逐项回收已登记的资源 |
