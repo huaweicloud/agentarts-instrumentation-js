@@ -41695,7 +41695,7 @@ var PLUGIN_HOME = path.join(
 var CONFIG_PATH = path.join(PLUGIN_HOME, "config.json");
 var DEFAULT_CONFIG = {
   // 基础配置
-  version: "1.1.0-rc.2",
+  version: "1.1.0-rc.3",
   enabled: true,
   agent_name: "",
   outputDir: path.join(PLUGIN_HOME, "data"),
@@ -43770,7 +43770,7 @@ init_esm();
 var import_resources2 = __toESM(require_src2(), 1);
 
 // src/probe-version.generated.ts
-var PROBE_VERSION = "1.1.0-rc.2";
+var PROBE_VERSION = "1.1.0-rc.3";
 
 // src/otel/pipeline.ts
 var import_core = __toESM(require_src(), 1);
