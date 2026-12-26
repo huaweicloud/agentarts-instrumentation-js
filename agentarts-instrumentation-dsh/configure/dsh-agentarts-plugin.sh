@@ -61,6 +61,8 @@ ENABLE_AOM=0
 # 空字符串 = 不修改配置中的现有值
 LINK_SUBAGENT_TRACE=""
 CAPTURE_MESSAGE_CONTENT=""
+# 是否观测记忆数据面调用（memory.* 子 span 与 MEMORY 指标）；空字符串 = 不修改
+MEMORY_ENABLED=""
 
 info() { echo "[agentarts-config] $*"; }
 warn() { echo "[agentarts-config] WARN: $*"; }
@@ -115,6 +117,8 @@ Optional:
   --capture-message-content <true|false>  Report conversation content (messages,
                                           system instructions, tool arguments/results)
   --no-message-content                    Shorthand for --capture-message-content false
+  --memory-enabled <true|false>           Observe memory data-plane calls made by the
+                                          memory plugin (memory.* spans and MEMORY metrics)
 
 Credential inputs:
   Prefer the environment variables DSH_AGENTARTS_APM_TOKEN and
@@ -145,6 +149,7 @@ while [ $# -gt 0 ]; do
         --link-subagent-trace) LINK_SUBAGENT_TRACE="${2:-}"; shift 2 ;;
         --capture-message-content) CAPTURE_MESSAGE_CONTENT="${2:-}"; shift 2 ;;
         --no-message-content)  CAPTURE_MESSAGE_CONTENT="false"; shift ;;
+        --memory-enabled)     MEMORY_ENABLED="${2:-}"; shift 2 ;;
         -h|--help)             usage; exit 0 ;;
         *)
             err "unknown option: $1"
@@ -163,6 +168,10 @@ esac
 case "$CAPTURE_MESSAGE_CONTENT" in
     ""|true|false) ;;
     *) err "--capture-message-content must be true or false (got '$CAPTURE_MESSAGE_CONTENT')"; exit 1 ;;
+esac
+case "$MEMORY_ENABLED" in
+    ""|true|false) ;;
+    *) err "--memory-enabled must be true or false (got '$MEMORY_ENABLED')"; exit 1 ;;
 esac
 
 # 凭据支持从环境变量读取，避免出现在命令行（会进入 shell 历史与进程列表）
@@ -218,7 +227,7 @@ cmd_configure() {
     updates_file="$(mktemp)"
     # 该临时文件含明文凭据：即使后续失败退出也要删除
     trap 'rm -f "$updates_file"' EXIT
-    AGENT_ID="$AGENT_ID" AGENT_NAME="$AGENT_NAME" RESOURCE_TYPE="$RESOURCE_TYPE" LINK_SUBAGENT_TRACE="$LINK_SUBAGENT_TRACE" CAPTURE_MESSAGE_CONTENT="$CAPTURE_MESSAGE_CONTENT" \
+    AGENT_ID="$AGENT_ID" AGENT_NAME="$AGENT_NAME" RESOURCE_TYPE="$RESOURCE_TYPE" LINK_SUBAGENT_TRACE="$LINK_SUBAGENT_TRACE" CAPTURE_MESSAGE_CONTENT="$CAPTURE_MESSAGE_CONTENT" MEMORY_ENABLED="$MEMORY_ENABLED" \
     TOKEN="$TOKEN" ENDPOINT="$ENDPOINT" AOM_ACCESS_CODE="$AOM_ACCESS_CODE" \
     AOM_ENDPOINT="$AOM_ENDPOINT" AOM_PROMETHEUS_ID="$AOM_PROMETHEUS_ID" \
     PROJECT_ID="$PROJECT_ID" ENABLE_AOM="$ENABLE_AOM" \
@@ -243,6 +252,7 @@ if (process.env.AGENT_NAME) updates['agent_name'] = process.env.AGENT_NAME
 const features = {}
 if (process.env.LINK_SUBAGENT_TRACE) features.linkSubagentTrace = process.env.LINK_SUBAGENT_TRACE === 'true'
 if (process.env.CAPTURE_MESSAGE_CONTENT) features.captureMessageContent = process.env.CAPTURE_MESSAGE_CONTENT === 'true'
+if (process.env.MEMORY_ENABLED) features.memory = { enabled: process.env.MEMORY_ENABLED === 'true' }
 if (Object.keys(features).length) updates.features = features
 if (Object.keys(otel).length) updates.otel = otel
 // 脚本经 stdin（node - 参数）执行时 argv[1] 是 "-"，真实参数从 argv[2] 开始
@@ -280,7 +290,7 @@ if (!existed) {
     enabled: true,
     outputDir: path.join(os.homedir(), '.dsh', 'plugins', 'agentarts-instrumentation-dsh', 'data').replaceAll('\\\\', '/'),
     agent_name: '', 'user.id': '',
-    features: { debug: false, captureMessageContent: true, linkSubagentTrace: true, logRetentionDays: 14 },
+    features: { debug: false, captureMessageContent: true, linkSubagentTrace: true, logRetentionDays: 14, memory: { enabled: true } },
     otel: { agentarts_agentops_otel_agent_apm_enable: true, agentarts_agentops_otel_agent_aom_enable: false,
       agent_resource_id: '', agentarts_project_id: '',
       agentarts_agentops_apm_token: '', agentarts_agentops_apm_exporter_endpoint: '',
@@ -364,7 +374,7 @@ if (otel) {
   console.log('WARN: otel section missing, nothing will be reported')
 }
 const f = cfg.features
-if (f) console.log('content      : ' + offIfFalse(f.captureMessageContent) + '  subagent-link: ' + offIfFalse(f.linkSubagentTrace))
+if (f) console.log('content      : ' + offIfFalse(f.captureMessageContent) + '  subagent-link: ' + offIfFalse(f.linkSubagentTrace) + '  memory: ' + offIfFalse(f.memory && f.memory.enabled))
 console.log('')
 console.log('[agentarts-config] logs: ' + pluginHome + '/data/logs/plugin-YYYY-MM-DD.log')
 NODE_STATUS

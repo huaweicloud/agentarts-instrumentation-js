@@ -8,6 +8,7 @@
 //                            关闭时取消在途导出、地址归一化）、健康快照（health.json）
 //   otel/trace.ts            调用链通道（APM）：导出器、按字节分批、失败批次内存缓冲补报、处理器链
 //   otel/spans.ts            EventRecord → span 层级（invoke_agent / react step / chat / execute_tool）
+//                            与记忆数据面调用的 memory.* 子 span（独立调用见 reportMemoryEvent）
 //   otel/metrics.ts          指标通道（AOM）：导出器、失败数据块补发、周期增量指标、旧的累计型指标
 //   otel/shutdown.ts         关闭流程：宿主关闭预算、最终导出、最终健康快照
 import { diag, DiagLogLevel } from "@opentelemetry/api"
@@ -162,6 +163,7 @@ export {
   resolveRootSpanName,
   beginRootSpan,
   reportEvents,
+  reportMemoryEvent,
   setAgentName,
   setCaptureContentEnabled,
   setContentCharsLimit,

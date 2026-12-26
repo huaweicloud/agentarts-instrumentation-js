@@ -18,6 +18,8 @@ import { DEFAULT_RESOURCE_TYPE, detectDshVersion } from "./config.js"
 import type { Span } from "@opentelemetry/api"
 import { classifyErrorType } from "./metrics/error-type.js"
 import type { CallMetricEvent } from "./metrics/types.js"
+import type { MemoryCallRecord } from "./memory/fetch-patch.js"
+import type { MemoryRequestInfo } from "./memory/operations.js"
 
 export interface RootSpanContext {
   traceId: string
@@ -27,6 +29,24 @@ export interface RootSpanContext {
 export interface RootSpanHandle {
   span: Span
   context: RootSpanContext
+}
+
+/**
+ * memory 数据面调用的挂靠票据：请求发出时从探针当前活动上下文截取，请求结束时据此归入 turn
+ * 的 span 树（工具 → 步骤 → 根 span）或建立独立根 span（没有活动 turn，如 capture 在会话销毁后推送）。
+ */
+export interface MemoryCallTicket {
+  /** 请求发出时所在的活动 turn；undefined 表示没有活动 turn */
+  turn?: TurnState
+  /** 当时所在步骤的 gen_ai.step.id */
+  stepId?: string
+  /** 当时正在执行的工具调用 ID（gen_ai.tool.call.id） */
+  toolCallId?: string
+  /**
+   * 已确定属于哪个 DSH 会话（URL 里的 memory 会话 ID 此前登记过归属，或挂靠到了活动 turn）。
+   * 没有活动 turn 时据此归属，不再按「最近结束 / 销毁的会话」推断。
+   */
+  sessionId?: string
 }
 
 /** AgentArts 事件记录（gen_ai.* 规范字段 + 事件元数据） */
@@ -134,12 +154,25 @@ interface TurnState {
     firstTokenMs: number | null
     /** 已结束步骤的失败子调用（按发生顺序），第一个即 AGENT 级 error_type 的来源 */
   failures: FailureRecord[]
+  /** 最近一次活动（turn / 步骤 / 工具 / LLM 开始）的时刻：多个会话同时活跃时据此判断 memory 调用属于谁 */
+  lastActivityMs: number
 }
 
 interface SessionState {
   session: DshSession
   turn?: TurnState
   parentSessionId?: string
+  /** 最近一个 turn 的 other 事件：没有活动 turn 的 memory 调用据此带上会话与资源属性（只沿用标识类字段） */
+  lastTurnEvent?: TurnEventRecord
+  /** 最近一个 turn 的结束时刻：没有活动 turn 的 memory 调用据此推断归属的会话 */
+  lastTurnEndMs?: number
+}
+
+/** 已销毁会话的登记项（只留标识与资源类字段的快照）：会话销毁后到达的 memory 调用（capture 推送）据此带上会话属性 */
+interface RememberedSession {
+  sessionId: string
+  disposedAt: number
+  base: TurnEventRecord
 }
 
 export interface CoordinatorConfig {
@@ -152,6 +185,51 @@ export interface CoordinatorConfig {
   }
 }
 
+/** 会话销毁后，到达的 memory 调用仍可归属于该会话的时间窗口 */
+const MEMORY_SESSION_MEMORY_MS = 60_000
+/** 最多记住多少个已销毁的会话 */
+const MEMORY_REMEMBERED_SESSIONS = 8
+/** memory 会话 ID → DSH 会话 ID 的登记上限：长期运行的进程里会话不断更替，避免无界增长 */
+const MEMORY_SESSION_OWNERS = 256
+/**
+ * 有工具正在执行的 turn 优先于「最近有活动的 turn」的时间窗口。
+ * 记忆工具在开始后随即发起数据面调用，这段时间里别的会话即使插入了事件，调用仍更可能来自该工具；
+ * 而另一个会话的工具长时间运行期间，最近有活动的会话发起的调用（如 recall）不应被归到那个工具下。
+ */
+const MEMORY_TOOL_PRIORITY_WINDOW_MS = 1_000
+
+/**
+ * memory.call 事件从所属会话的基础事件（turn 的 other 事件）沿用的字段：只取标识与资源类字段。
+ * 不能整体展开：turn 的根事件上带有整轮对话的输入 / 输出与 token 用量，它们不属于 memory 调用。
+ */
+const MEMORY_BASE_FIELDS = [
+  "trace_id",
+  "gen_ai.session.id",
+  "gen_ai.conversation.id",
+  "gen_ai.turn.id",
+  "dsh.session.id",
+  "dsh.turn",
+  "dsh.session.parent_id",
+  "dsh.session.origin",
+  "user.id",
+  "gen_ai.agent.type",
+  "gen_ai.agent.name",
+  "gen_ai.resource.id",
+  "gen_ai.resource.type",
+  "gen_ai.project.id",
+  "resource_version"
+] as const
+
+/** 从基础事件里取出 memory.call 事件可以沿用的字段（新对象，不带对话内容与用量） */
+function memoryBaseFields(base: TurnEventRecord): TurnEventRecord {
+  const out: TurnEventRecord = { "time_unix_nano": base.time_unix_nano, "event.name": "memory.call" }
+  for (const key of MEMORY_BASE_FIELDS) {
+    const value = base[key]
+    if (value !== undefined && value !== null && value !== "") out[key] = value
+  }
+  return out
+}
+
 function nowNanos() {
   return String(Date.now() * 1e6)
 }
@@ -162,6 +240,11 @@ function msToNanos(ms: number) {
 
 function errorMessage(error: unknown) {
   return error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+}
+
+/** memory 调用请求体 / 响应体的长度描述（debug 日志用；没有内容时说明是没有请求体还是没有采集到） */
+function contentSize(text: string | undefined) {
+  return text === undefined ? "none" : `${text.length} chars`
 }
 
 /** 取出 DSH HarnessError / LlmFailure 的稳定失败码（没有则返回 undefined） */
@@ -268,6 +351,10 @@ export class DshTraceCoordinator {
   // 子 agent 独立名称：key = childSessionId，value = subagent/catalog 事件注册的 name
   //（父 session 的 catalog 事件写入；子 startTurn 查名用于 root span 名）
   subagentNames = new Map<string, string>()
+  // 最近销毁的会话（按销毁先后）：会话销毁后到达的 memory 调用（capture 推送）据此推断归属的会话
+  private rememberedSessions: RememberedSession[] = []
+  // memory 会话 ID → DSH 会话 ID：带 memory 会话 ID 的调用据此精确归属（按活动上下文推断成功时登记）
+  private memorySessionOwners = new Map<string, string>()
 
   adoptSession(session: DshSession) {
     const id = String(session.id)
@@ -285,6 +372,7 @@ export class DshTraceCoordinator {
     const state = this.sessions.get(String(session.id))
     if (state === undefined || state.session !== session) return
     if (state.turn !== undefined) this.closeTurn(state, { kind: "interrupted" }, Date.now())
+    this.rememberSession(state, Date.now())
     this.sessions.delete(String(session.id))
     this.rootSpanRegistry.delete(String(session.id))
     this.subagentNames.delete(String(session.id))
@@ -387,6 +475,219 @@ export class DshTraceCoordinator {
     }
     this.sessions.clear()
     this.rootSpanRegistry.clear()
+    this.rememberedSessions = []
+    this.memorySessionOwners.clear()
+  }
+
+  // -------------------------------------------------------------------------
+  // memory 数据面调用（由 fetch 补丁驱动）
+  // -------------------------------------------------------------------------
+
+  /**
+   * memory 数据面请求发出：截取探针当前活动上下文，返回挂靠票据。
+   *
+   * 会话归属（哪个 DSH 会话发出的调用）与挂靠位置（工具 → 步骤 → 根 span）分开判断：
+   * - URL 里带 memory 会话 ID、且此前登记过它属于哪个 DSH 会话的调用：以登记为准。该会话有活动
+   *   turn 时挂到它的 span 树，否则按独立调用处理（如会话销毁后的 capture 推送）。
+   * - 其余调用按活动上下文推断：正在执行的工具调用（execute_tool）→ 当前步骤（react step）→
+   *   当前 turn 的根 span；多个会话同时活跃时的取舍见 resolveMemoryTurn。推断成功后，带 memory
+   *   会话 ID 的调用顺便登记归属，之后的调用就能精确归属。
+   * - 没有活动 turn：独立根 span，会话归属在请求结束时再推断（见 endMemoryCall）。
+   */
+  beginMemoryCall(info: MemoryRequestInfo): MemoryCallTicket {
+    const memorySessionId = info.memorySessionId
+    const owner = memorySessionId === undefined ? undefined : this.memorySessionOwners.get(memorySessionId)
+    let turn = this.resolveMemoryTurn()
+    if (owner === undefined) {
+      if (turn !== undefined && memorySessionId !== undefined) {
+        this.rememberMemorySession(memorySessionId, String(turn.session.id))
+      }
+      if (turn === undefined) return {}
+    } else {
+      // 已登记归属：以它为准，不再按活动上下文推断
+      const ownerTurn = this.sessions.get(owner)?.turn
+      turn = ownerTurn !== undefined && !ownerTurn.ended ? ownerTurn : undefined
+      if (turn === undefined) return { sessionId: owner }
+    }
+    if (turn !== undefined) {
+      const step = turn.step
+      return {
+        turn,
+        stepId: step === undefined ? undefined : `${String(turn.session.id)}:${turn.turn}:${step.step}`,
+        toolCallId: this.runningTool(turn)?.callId,
+        sessionId: String(turn.session.id)
+      }
+    }
+  }
+
+  /**
+   * memory 数据面请求结束：生成 memory.call 事件并即时产出 MEMORY 指标。
+   *
+   * 发起时的 turn 仍在进行中：事件并入该 turn，随 turn 结束一起建成 span（挂在该次工具调用 /
+   * 步骤 / 根 span 之下）；turn 已结束或本来就没有活动 turn（capture 在会话销毁后推送，此时
+   * turn 级根 span 已结束，OTel 不允许再向它添加子 span）：交给 onMemoryStandalone 建立独立根 span，
+   * 靠 gen_ai.conversation.id 关联到同一会话。
+   */
+  endMemoryCall(ticket: MemoryCallTicket | undefined, record: MemoryCallRecord) {
+    const turn = ticket?.turn
+    const live =
+      turn !== undefined && !turn.ended && this.sessions.get(String(turn.session.id))?.turn === turn
+    // 公共属性只沿用标识与资源类字段（memoryBaseFields）：turn 根事件上的对话内容与用量
+    // 不能带到 memory 调用上。没有活动 turn 时，会话归属取已确定的会话（memory 会话 ID 的归属），
+    // 否则取最近结束 turn（或销毁）的会话
+    let conversationId: string
+    let base: TurnEventRecord
+    if (live) {
+      conversationId = String(turn.session.id)
+      base = memoryBaseFields(turn.events[0])
+    } else if (ticket?.sessionId !== undefined) {
+      conversationId = ticket.sessionId
+      base = this.baseEventOfSession(ticket.sessionId) ?? this.createBaseEvent(undefined, undefined, "memory.call")
+    } else {
+      const remembered = this.resolveRememberedSession(Date.now())
+      conversationId = remembered?.sessionId ?? ""
+      base = remembered?.base ?? this.createBaseEvent(undefined, undefined, "memory.call")
+    }
+    const event = this.memoryEvent(base, ticket, record)
+    if (live) {
+      turn.events.push(event)
+    } else {
+      try {
+        this.onMemoryStandalone?.(event)
+      } catch (error) {
+        this.warn("memory-standalone", `onMemoryStandalone callback failed: ${errorMessage(error)}`)
+      }
+    }
+    // 与 LLM / 工具调用一致：调用结束即产出指标事件；失败归 memory_error，用户取消（ABORTED）不计入错误
+    this.emitMetric({
+      spanKind: "MEMORY",
+      conversationId,
+      userId: this.userId,
+      durationSeconds: Math.max(0, record.endMs - record.startMs) / 1e3,
+      errorType: record.errorCode === undefined ? undefined : classifyErrorType("MEMORY", record.errorCode)
+    })
+    this.debug(
+      `memory ${record.operation} ${record.errorCode === undefined ? "ok" : `failed (${record.errorCode})`}` +
+        `${live ? ` in turn ${String(turn!.session.id)}:${turn!.turn}` : ` (standalone, session ${conversationId || "unknown"})`}` +
+        // 请求体 / 响应体是否采集到（只记长度）：排查 span 上缺 input / output 时先看这里
+        (this.config.features.captureMessageContent
+          ? ` (request body: ${contentSize(record.input)}, response body: ${contentSize(record.output)})`
+          : "")
+    )
+  }
+
+  /** memory.call 事件：公共属性取自白名单字段构成的基础事件，memory 字段取自观测记录 */
+  private memoryEvent(base: TurnEventRecord, ticket: MemoryCallTicket | undefined, record: MemoryCallRecord): TurnEventRecord {
+    const event: TurnEventRecord = {
+      ...base,
+      "event.name": "memory.call",
+      "time_unix_nano": msToNanos(record.startMs),
+      "gen_ai.call.status": record.errorCode === undefined,
+      // 结束时刻只用于建 span（span 的 end time 与所在步骤 / 根 span 的时间范围），不作为属性上报
+      "dsh.memory.end_time_unix_nano": msToNanos(record.endMs),
+      "dsh.memory.span_name": record.spanName,
+      "gen_ai.memory.operation": record.operation,
+      "gen_ai.memory.endpoint": record.endpoint
+    }
+    const set = (key: string, value: unknown) => {
+      if (value !== undefined && value !== null && value !== "") event[key] = value
+    }
+    set("gen_ai.step.id", ticket?.stepId)
+    set("gen_ai.tool.call.id", ticket?.toolCallId)
+    set("gen_ai.memory.type", record.memoryType)
+    set("gen_ai.memory.space.id", record.spaceId)
+    set("gen_ai.memory.session.id", record.memorySessionId)
+    set("gen_ai.memory.operation.latency_ms", Math.max(0, record.endMs - record.startMs))
+    set("http.status_code", record.statusCode)
+    set("gen_ai.memory.response.size_bytes", record.responseSizeBytes)
+    set("gen_ai.memory.error.type", record.errorCode)
+    set("error.message", record.errorMessage)
+    // 请求 / 响应正文属于记忆类 span，走 gen_ai.memory.* 命名空间（与 AgentArts TRACE 语义规范的 MEMORY 章节、
+    // Python 版记忆探针一致）；gen_ai.input.messages / gen_ai.output.messages 是 LLM / 根 span 的规范内命名，不用于 memory 调用
+    if (this.config.features.captureMessageContent) {
+      set("gen_ai.memory.input.messages", record.input)
+      set("gen_ai.memory.output.messages", record.output)
+    }
+    return event
+  }
+
+  /**
+   * 按活动上下文推断 memory 调用属于哪个 turn；没有活动 turn 时返回 undefined。
+   *
+   * 有工具正在执行的 turn 优先（memory 调用通常来自记忆工具的执行过程），但只在它同时也是最近有活动的
+   * turn，或者它的工具刚开始不久（MEMORY_TOOL_PRIORITY_WINDOW_MS）时：别的会话在那之后很久才有活动，
+   * 调用更可能来自那个会话（如它的 recall），不该归到这个长时间运行的工具下。其余情况取最近有活动的 turn。
+   */
+  private resolveMemoryTurn(): TurnState | undefined {
+    let withTool: { turn: TurnState; toolStartMs: number } | undefined
+    let latest: TurnState | undefined
+    for (const state of this.sessions.values()) {
+      const turn = state.turn
+      if (turn === undefined || turn.ended) continue
+      if (latest === undefined || turn.lastActivityMs > latest.lastActivityMs) latest = turn
+      const tool = this.runningTool(turn)
+      if (tool !== undefined && (withTool === undefined || turn.lastActivityMs > withTool.turn.lastActivityMs)) {
+        withTool = { turn, toolStartMs: tool.startTimeMs }
+      }
+    }
+    if (withTool === undefined || withTool.turn === latest) return withTool?.turn ?? latest
+    return latest!.lastActivityMs - withTool.toolStartMs <= MEMORY_TOOL_PRIORITY_WINDOW_MS ? withTool.turn : latest
+  }
+
+  /** 步骤内最近开始、尚未结束的工具调用（并行工具调用时取最后开始的那个） */
+  private runningTool(turn: TurnState): ToolCallState | undefined {
+    const tools = turn.step?.tools
+    if (tools === undefined) return undefined
+    let running: ToolCallState | undefined
+    for (const tool of tools.values()) {
+      if (!tool.ended) running = tool
+    }
+    return running
+  }
+
+  /** 已确定归属的会话的基础事件快照：存活会话取其最近一个 turn 的根事件，已销毁的会话取登记的快照 */
+  private baseEventOfSession(sessionId: string): TurnEventRecord | undefined {
+    const state = this.sessions.get(sessionId)
+    if (state?.lastTurnEvent !== undefined) return memoryBaseFields(state.lastTurnEvent)
+    return this.rememberedSessions.find((entry) => entry.sessionId === sessionId)?.base
+  }
+
+  /**
+   * 没有活动 turn 且没有登记归属时，memory 调用最可能属于的会话：MEMORY_SESSION_MEMORY_MS 内最近结束过 turn 的存活会话，
+   * 或最近销毁的会话（capture 在会话销毁后推送），取两者中时间更近的一个。推断不出时返回 undefined。
+   * 会话销毁的监听器可能晚于记忆插件的推送执行，所以在请求结束时而不是发出时推断。
+   */
+  private resolveRememberedSession(nowMs: number): RememberedSession | undefined {
+    let best: { sessionId: string; base: TurnEventRecord; at: number } | undefined
+    const consider = (sessionId: string, base: TurnEventRecord, at: number) => {
+      if (nowMs - at <= MEMORY_SESSION_MEMORY_MS && (best === undefined || at > best.at)) best = { sessionId, base, at }
+    }
+    for (const state of this.sessions.values()) {
+      if (state.turn !== undefined || state.lastTurnEndMs === undefined || state.lastTurnEvent === undefined) continue
+      consider(String(state.session.id), memoryBaseFields(state.lastTurnEvent), state.lastTurnEndMs)
+    }
+    for (const remembered of this.rememberedSessions) {
+      consider(remembered.sessionId, remembered.base, remembered.disposedAt)
+    }
+    return best === undefined ? undefined : { sessionId: best.sessionId, base: best.base, disposedAt: best.at }
+  }
+
+  /** 会话销毁时登记：只保留标识与资源类字段的快照，不保留上一轮对话的内容 */
+  private rememberSession(state: SessionState, disposedAt: number) {
+    const sessionId = String(state.session.id)
+    const base = state.lastTurnEvent === undefined ? this.createBaseEvent(state.session, undefined, "other") : memoryBaseFields(state.lastTurnEvent)
+    this.rememberedSessions.push({ sessionId, disposedAt, base })
+    if (this.rememberedSessions.length > MEMORY_REMEMBERED_SESSIONS) this.rememberedSessions.shift()
+  }
+
+  /** 登记 memory 会话 ID 属于哪个 DSH 会话；超出上限时淘汰最早登记的 */
+  private rememberMemorySession(memorySessionId: string, sessionId: string) {
+    if (this.memorySessionOwners.has(memorySessionId)) this.memorySessionOwners.delete(memorySessionId)
+    this.memorySessionOwners.set(memorySessionId, sessionId)
+    if (this.memorySessionOwners.size > MEMORY_SESSION_OWNERS) {
+      const oldest = this.memorySessionOwners.keys().next().value
+      if (oldest !== undefined) this.memorySessionOwners.delete(oldest)
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -431,7 +732,8 @@ export class DshTraceCoordinator {
       ended: false,
       rootSpanHandle,
       firstTokenMs: null,
-      failures: []
+      failures: [],
+      lastActivityMs: startTime
     }
     if (rootSpanHandle) {
       this.rootSpanRegistry.set(sessionId, rootSpanHandle.context)
@@ -441,6 +743,7 @@ export class DshTraceCoordinator {
     turnEvent["gen_ai.agent.type"] = "dsh"
     Object.assign(turnEvent, scalarAttributes(state.session, turn, this.config.agent_name))
     state.turn.events.push(turnEvent)
+    state.lastTurnEvent = turnEvent
     this.debug(`started turn ${sessionId}:${turn}${parentCtx ? " (linked to parent trace)" : ""}`)
   }
 
@@ -458,6 +761,7 @@ export class DshTraceCoordinator {
       lastEndTimeMs: startTime,
       failures: []
     }
+    active.lastActivityMs = Math.max(active.lastActivityMs, startTime)
     this.debug(`started step ${turn}:${step}`)
   }
 
@@ -507,6 +811,7 @@ export class DshTraceCoordinator {
     const turn = state.turn
     if (turn === undefined || turn.ended) return
     turn.ended = true
+    state.lastTurnEndMs = endTime
     if (turn.step !== undefined) this.closeStep(turn, endTime, "interrupted", reason)
     turn.events[0]["dsh.turn.end_reason"] = reason.kind
     const failure = finishFailure(reason)
@@ -629,6 +934,7 @@ export class DshTraceCoordinator {
     if (session === undefined || turn === undefined || step === undefined) return undefined
     const attempt = step.nextAttempt++
     const startTimeMs = Date.now()
+    turn.lastActivityMs = Math.max(turn.lastActivityMs, startTimeMs)
     const inputMessages = this.config.features.captureMessageContent ? mapInputMessages(turn.contextMessages) : []
     const requestEvent = this.createBaseEvent(session.session, turn.turn, "llm.request")
     requestEvent.time_unix_nano = msToNanos(startTimeMs)
@@ -860,6 +1166,7 @@ export class DshTraceCoordinator {
       if (skillName) callEvent["gen_ai.tool.call.arguments"] = JSON.stringify({ name: skillName })
     }
     turn.events.push(callEvent)
+    turn.lastActivityMs = Math.max(turn.lastActivityMs, startTime)
     step.tools.set(data.callId, {
       callId: data.callId,
       name: data.name,
@@ -970,13 +1277,15 @@ export class DshTraceCoordinator {
   // -------------------------------------------------------------------------
   // private: EventRecord 创建
   // -------------------------------------------------------------------------
-  private createBaseEvent(session: DshSession, turn: number, eventName: string): TurnEventRecord {
+  /** 事件记录的公共字段；session / turn 省略时（无法归属到会话的 memory 调用）会话类字段留空 */
+  private createBaseEvent(session: DshSession | undefined, turn: number | undefined, eventName: string): TurnEventRecord {
     const otel = this.config.otel
+    const sessionId = session === undefined ? "" : String(session.id)
     return {
       "time_unix_nano": nowNanos(),
-      "trace_id": `${String(session.id)}:${turn}`,
-      "gen_ai.session.id": String(session.id),
-      "gen_ai.turn.id": `${String(session.id)}:${turn}`,
+      "trace_id": turn === undefined ? sessionId : `${sessionId}:${turn}`,
+      "gen_ai.session.id": sessionId,
+      "gen_ai.turn.id": turn === undefined ? sessionId : `${sessionId}:${turn}`,
       "user.id": this.userId,
       "gen_ai.agent.type": "dsh",
       "gen_ai.agent.name": this.config.agent_name || "deepseek-harness",
@@ -1009,6 +1318,12 @@ export class DshTraceCoordinator {
    * 不受日志限频影响），由 plugin.ts 注入健康计数。
    */
   onObserverError: ((message: string) => void) | null = null
+  /**
+   * 独立 memory 调用回调：请求发出时没有活动 turn，或请求结束前所属 turn 已结束
+   * （如 capture 在会话销毁后推送）。由 plugin.ts 注入 otel-reporter 的 reportMemoryEvent，
+   * 为这类调用建立独立根 span。
+   */
+  onMemoryStandalone: ((event: TurnEventRecord) => void) | null = null
 
   private debug(message: string) {
     if (this.config.features.debug) this.logger.debug?.(`[agentarts-dsh] ${message}`)

@@ -59,6 +59,8 @@ param(
     [string]$CaptureMessageContent,
     # 等价于 -CaptureMessageContent false
     [switch]$NoMessageContent,
+    # 是否观测记忆数据面调用（memory.* 子 span 与 MEMORY 指标）：true / false（不传则保持现状）
+    [string]$MemoryEnabled,
 
     [switch]$Help
 )
@@ -111,7 +113,7 @@ if (!existed) {
     enabled: true,
     outputDir: path.join(os.homedir(), '.dsh', 'plugins', 'agentarts-instrumentation-dsh', 'data').replaceAll('\\\\', '/'),
     agent_name: '', 'user.id': '',
-    features: { debug: false, captureMessageContent: true, linkSubagentTrace: true, logRetentionDays: 14 },
+    features: { debug: false, captureMessageContent: true, linkSubagentTrace: true, logRetentionDays: 14, memory: { enabled: true } },
     otel: { agentarts_agentops_otel_agent_apm_enable: true, agentarts_agentops_otel_agent_aom_enable: false,
       agent_resource_id: '', agentarts_project_id: '',
       agentarts_agentops_apm_token: '', agentarts_agentops_apm_exporter_endpoint: '',
@@ -237,9 +239,11 @@ function Write-PluginConfig {
     $features = [ordered]@{}
     $linkValue = ConvertTo-OptionalBool $LinkSubagentTrace "-LinkSubagentTrace"
     $captureValue = ConvertTo-OptionalBool $CaptureMessageContent "-CaptureMessageContent"
+    $memoryValue = ConvertTo-OptionalBool $MemoryEnabled "-MemoryEnabled"
     if ($NoMessageContent) { $captureValue = $false }
     if ($null -ne $linkValue) { $features["linkSubagentTrace"] = $linkValue }
     if ($null -ne $captureValue) { $features["captureMessageContent"] = $captureValue }
+    if ($null -ne $memoryValue) { $features["memory"] = @{ enabled = $memoryValue } }
     if ($features.Count -gt 0) { $updates["features"] = $features }
     if ($otel.Count -gt 0) { $updates["otel"] = $otel }
 
@@ -340,7 +344,8 @@ function Invoke-Status {
     }
     $features = $cfg.features
     if ($features) {
-        Write-Host ("content      : {0}  subagent-link: {1}" -f $(if ($features.captureMessageContent -eq $false) { "off" } else { "on" }), $(if ($features.linkSubagentTrace -eq $false) { "off" } else { "on" }))
+        $memory = $features.memory
+        Write-Host ("content      : {0}  subagent-link: {1}  memory: {2}" -f $(if ($features.captureMessageContent -eq $false) { "off" } else { "on" }), $(if ($features.linkSubagentTrace -eq $false) { "off" } else { "on" }), $(if ($memory.enabled -eq $false) { "off" } else { "on" }))
     }
     Write-Host ""
     Write-Info "logs: $($script:PluginHome)\data\logs\plugin-YYYY-MM-DD.log"
@@ -394,8 +399,10 @@ Optional:
   -CaptureMessageContent <true|false>   Report conversation content: messages, system
                                         instructions, tool arguments and results
   -NoMessageContent                     Shorthand for -CaptureMessageContent false
+  -MemoryEnabled <true|false>           Observe memory data-plane calls made by the
+                                         memory plugin (memory.* spans and MEMORY metrics)
 
-Leaving -LinkSubagentTrace / -CaptureMessageContent out keeps the current value.
+Leaving -LinkSubagentTrace / -CaptureMessageContent / -MemoryEnabled out keeps the current value.
 
 Credential inputs:
   Prefer the environment variables DSH_AGENTARTS_APM_TOKEN and

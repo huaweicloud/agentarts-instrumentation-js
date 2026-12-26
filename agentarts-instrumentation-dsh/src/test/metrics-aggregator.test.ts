@@ -91,7 +91,8 @@ test("累加器：空闲周期对基础 Label 集合补 0，用于区分无数�
   const idle = aggregator.takeWindow()
   assert.equal(idle.series.length, 0)
   const registered = idle.baseLabelSets.map((b) => `${b.spanKind}/${b.modelName}`).sort()
-  assert.deepEqual(registered, ["AGENT/", "STEP/", "TOOL/"], "启动即登记 DSH 可产出的无模型维度类型")
+  // MEMORY（记忆数据面调用）由记忆插件经 fetch 发出，与 AGENT / TOOL / STEP 一样在启动时登记心跳
+  assert.deepEqual(registered, ["AGENT/", "MEMORY/", "STEP/", "TOOL/"], "启动即登记 DSH 可产出的无模型维度类型（含 MEMORY）")
 })
 
 test("累加器：LLM 按模型登记基础 Label 集合，其余类型不登记模型", () => {
@@ -100,7 +101,7 @@ test("累加器：LLM 按模型登记基础 Label 集合，其余类型不登记
   aggregator.record(base({ modelName: "m2" }))
   aggregator.record(base({ spanKind: "TOOL", modelName: "ignored" }))
   const registered = aggregator.takeWindow().baseLabelSets.map((b) => `${b.spanKind}/${b.modelName}`).sort()
-  assert.deepEqual(registered, ["AGENT/", "LLM/m1", "LLM/m2", "STEP/", "TOOL/"])
+  assert.deepEqual(registered, ["AGENT/", "LLM/m1", "LLM/m2", "MEMORY/", "STEP/", "TOOL/"])
 })
 
 test("累加器：耗时桶随 le 单调累计，+Inf 桶等于调用数", () => {

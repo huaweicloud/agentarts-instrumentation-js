@@ -83,6 +83,66 @@ test("配置脚本：合并模式保留已有的 stateScope，不用默认值覆
   })
 })
 
+test("配置脚本：首次生成 config.json 时 features.memory.enabled 默认开启，与插件的默认值一致", () => {
+  withTempDir((dir) => {
+    const config = generate(mergeScriptFromPs1, dir)
+    assert.deepEqual(config.features.memory, { enabled: true }, "记忆观测默认开启")
+  })
+})
+
+test("配置脚本：两个脚本都提供记忆观测开关（-MemoryEnabled / --memory-enabled），写入 features.memory.enabled", () => {
+  assert.match(ps1, /\[string\]\$MemoryEnabled/)
+  assert.match(ps1, /\$features\["memory"\] = @\{ enabled = \$memoryValue \}/)
+  assert.match(sh, /--memory-enabled\)\s+MEMORY_ENABLED=/)
+  assert.match(sh, /features\.memory = \{ enabled: process\.env\.MEMORY_ENABLED === 'true' \}/)
+})
+
+/** 执行 sh 脚本里由环境变量生成 updates.json 的内嵌 node 脚本（heredoc `<<'EOF'`），返回生成的 updates */
+function shUpdates(env: Record<string, string>): Record<string, unknown> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agentarts-config-updates-"))
+  try {
+    const updatesPath = path.join(dir, "updates.json")
+    // 注意：usage() 的帮助文本也用 `<<'EOF'` 起止，这里按 node 命令行定位生成 updates 的那一段
+    const lines = sh.replace(/\r\n/g, "\n").split("\n")
+    const start = lines.findIndex((line) => line.includes('node --input-type=commonjs - "$updates_file" <<\'EOF\''))
+    assert.ok(start >= 0, "找不到生成 updates 的内嵌脚本")
+    const end = lines.findIndex((line, index) => index > start && line.trim() === "EOF")
+    assert.ok(end > start, "找不到内嵌脚本的结束标记")
+    const result = spawnSync(process.execPath, ["--input-type=commonjs", "-", updatesPath], {
+      input: lines.slice(start + 1, end).join("\n") + "\n",
+      encoding: "utf8",
+      env: { ...process.env, ...env }
+    })
+    assert.equal(result.status, 0, `updates 脚本执行失败：${result.stderr}`)
+    return JSON.parse(fs.readFileSync(updatesPath, "utf8"))
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+test("配置脚本：--memory-enabled false 经内嵌脚本写成布尔 false，再由合并脚本写入 config.json", () => {
+  const updates = shUpdates({ MEMORY_ENABLED: "false" })
+  assert.deepEqual(updates.features, { memory: { enabled: false } }, "写成布尔的 features.memory.enabled")
+  assert.deepEqual(shUpdates({}).features, undefined, "不传参数时不产生 features 更新（保持现状）")
+  withTempDir((dir) => {
+    const config = generate(mergeScriptFromSh, dir, updates)
+    assert.deepEqual(config.features.memory, { enabled: false })
+  })
+})
+
+test("配置脚本：合并模式下 memory.enabled 不传则保留、传了则覆盖", () => {
+  withTempDir((dir) => {
+    const configPath = path.join(dir, "config.json")
+    fs.writeFileSync(configPath, JSON.stringify({ features: { memory: { enabled: false } } }))
+    const kept = generate(mergeScriptFromPs1, dir, { otel: { agent_resource_id: "agent-1" } })
+    assert.equal(kept.features.memory.enabled, false, "不带 memory 更新时保留已有的 false")
+    const overridden = generate(mergeScriptFromPs1, dir, shUpdates({ MEMORY_ENABLED: "true" }))
+    assert.equal(overridden.features.memory.enabled, true, "传入 true 时覆盖为 true")
+    // deepMerge 只合并对象：features 下的其他键不受影响
+    assert.equal(overridden.features.captureMessageContent, undefined, "合并不凭空补写其他 features 键")
+  })
+})
+
 test("配置脚本：开启 AOM 但必填项缺失时输出告警", () => {
   withTempDir((dir) => {
     const scriptPath = path.join(dir, "merge.cjs")

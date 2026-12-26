@@ -7,7 +7,8 @@
 //   2. 在隔离的 HOME（临时目录）下启动子进程 scripts/e2e-harness.mjs：加载 dist/plugin.mjs，
 //      用环境变量配置 APM / AOM 两路通道指向本地接收端，模拟一轮对话后卸载插件；
 //   3. 解码收到的 OTLP protobuf：断言调用链层级（invoke_agent → react step → chat / execute_tool）、
-//      关键 span 属性、指标名与取值、鉴权 metadata，以及 health.json 的计数。
+//      关键 span 属性、指标名与取值、鉴权 metadata，以及 health.json 的计数；记忆观测断言
+//      memory.* 子 span 的挂靠层级（execute_tool / react step / 独立根 span）、属性与 MEMORY 指标。
 //   4. 再跑一遍「沙箱环境变量」场景：按 AgentArts 平台注入运行沙箱的方式设置 5 个项目维度
 //      环境变量（AGENT_VERSION、AGENTARTS_*），断言每一个导出的 span 都带 agentarts.* 属性、
 //      取值与环境变量一致、日志不记录变量值；第一轮不注入这些变量，断言 span 上不出现 agentarts.* 属性。
@@ -332,6 +333,11 @@ function main() {
     ok(`子进程完成一轮对话：LLM 分片 ${summary.llmChunks} 个，卸载后残留监听 ${summary.leftoverListeners} 个`)
     if (summary.probeRegistryCleared === true) ok("卸载后同进程探针登记项已清除")
     else fail("卸载后同进程探针登记项未被清除")
+    if (summary.fetchRestored === true) ok("卸载后 globalThis.fetch 已还原为加载插件之前的函数")
+    else fail("卸载后 globalThis.fetch 没有还原")
+    if (summary.memoryStatus && summary.memoryStatus.search === 200 && summary.memoryStatus.recall === 200 && summary.memoryStatus.capture === 200)
+      ok(`三次 memory 调用均得到响应：${JSON.stringify(summary.memoryStatus)}`)
+    else fail(`memory 调用的响应状态不符：${JSON.stringify(summary.memoryStatus)}`)
 
     // 调用链
     const spans = traceRequests.flatMap((request) => decodeSpans(request.bytes))
@@ -352,12 +358,81 @@ function main() {
     else fail("chat 没有挂在 react step 之下")
     if (step && tool && tool.parentSpanId === step.spanId) ok("execute_tool 的父 span 是 react step")
     else fail("execute_tool 没有挂在 react step 之下")
-    if (root && root.traceId && spans.every((span) => span.traceId === root.traceId)) ok("整轮对话在同一个 trace 内")
+    // 会话销毁后的 memory 调用是独立根 span（另起 trace），其余 span 都应在本轮对话的 trace 内
+    const inTurn = spans.filter((span) => !(span.name.startsWith("memory.") && span.parentSpanId === ""))
+    if (root && root.traceId && inTurn.every((span) => span.traceId === root.traceId)) ok("整轮对话（含挂靠的 memory.* 子 span）在同一个 trace 内")
     else fail("存在不属于本轮对话 trace 的 span")
     if (root && root.resource["service.name"] === "AgentArts.agent-e2e.default") ok("service.name 由资源 ID 生成")
     else fail(`service.name 不符：${root && root.resource["service.name"]}`)
     if (root && root.statusCode === 1) ok("根 span 状态为 OK")
     else fail(`根 span 状态应为 OK，实际 ${root && root.statusCode}`)
+
+    // 记忆观测：memory.* 子 span 的挂靠层级与属性
+    const memorySearch = spans.find((span) => span.name === "memory.search_memories")
+    const memoryList = spans.find((span) => span.name === "memory.list_messages")
+    const memoryCapture = spans.find((span) => span.name === "memory.add_messages")
+    const memoryNames = spans.map((span) => span.name).filter((name) => name.startsWith("memory."))
+    if (memorySearch && memoryList && memoryCapture) ok(`收到 3 个 memory.* span：${memoryNames.join(" | ")}`)
+    else fail(`memory.* span 不齐全：${memoryNames.join(" | ") || "(没有收到)"}`)
+    if (tool && memorySearch && memorySearch.parentSpanId === tool.spanId) ok("memory.search_memories 挂在 execute_tool 之下（工具执行过程中发起）")
+    else fail("memory.search_memories 没有挂在 execute_tool 之下")
+    if (step && memoryList && memoryList.parentSpanId === step.spanId) ok("memory.list_messages 挂在 react step 之下（步骤内、工具之外发起）")
+    else fail("memory.list_messages 没有挂在 react step 之下")
+    if (
+      memoryCapture &&
+      memoryCapture.parentSpanId === "" &&
+      root &&
+      memoryCapture.traceId !== root.traceId &&
+      memoryCapture.attributes["gen_ai.conversation.id"] === "e2e-session"
+    )
+      ok("会话销毁后的 memory.add_messages 是独立根 span，靠 gen_ai.conversation.id 关联到同一会话")
+    else fail(`会话销毁后的 memory 调用应为带会话 ID 的独立根 span：${JSON.stringify({
+      parent: memoryCapture && memoryCapture.parentSpanId,
+      conversation: memoryCapture && memoryCapture.attributes["gen_ai.conversation.id"]
+    })}`)
+    const memoryAttrs = memorySearch?.attributes ?? {}
+    const searchInput = JSON.stringify({ query: "files", top_k: 3 })
+    if (
+      memoryAttrs["gen_ai.span.kind"] === "MEMORY" &&
+      memoryAttrs["traceloop.span.type"] === "MEMORY" &&
+      memoryAttrs["gen_ai.call.type"] === "SDK" &&
+      memoryAttrs["gen_ai.operation.name"] === "memory.search_memories" &&
+      memoryAttrs["gen_ai.memory.operation"] === "search_memories" &&
+      memoryAttrs["gen_ai.memory.type"] === "long_term" &&
+      memoryAttrs["gen_ai.memory.space.id"] === "space-e2e" &&
+      memoryAttrs["http.status_code"] === 200 &&
+      typeof memoryAttrs["gen_ai.memory.operation.latency_ms"] === "number" &&
+      memoryAttrs["gen_ai.call.status"] === true &&
+      memorySearch.statusCode === 1
+    )
+      ok("memory span 属性齐全：span.kind / traceloop.span.type / call.type / operation.name / memory.* / http.status_code / latency_ms，状态 OK")
+    else fail(`memory span 属性不符：${JSON.stringify(memoryAttrs)}`)
+    if (
+      memoryAttrs["gen_ai.memory.input.messages"] === searchInput &&
+      String(memoryAttrs["gen_ai.memory.output.messages"] ?? "").includes('"path":"/v1/core/spaces/space-e2e/memories/search"') &&
+      typeof memoryAttrs["gen_ai.memory.response.size_bytes"] === "number" &&
+      // gen_ai.input.messages / gen_ai.output.messages 是 LLM / 根 span 的命名，memory span 不使用
+      !("gen_ai.input.messages" in memoryAttrs) &&
+      !("gen_ai.output.messages" in memoryAttrs)
+    )
+      ok("内容采集开启时 memory span 带 gen_ai.memory.input/output.messages（请求体 / 响应体）与响应长度")
+    else
+      fail(`memory span 的请求 / 响应体不符：${JSON.stringify({
+        input: memoryAttrs["gen_ai.memory.input.messages"],
+        output: memoryAttrs["gen_ai.memory.output.messages"]
+      })}`)
+    const captureInput = memoryCapture?.attributes["gen_ai.memory.input.messages"]
+    if (captureInput === JSON.stringify({ messages: [] }))
+      ok("以 fetch(Request) 发出的 memory.add_messages 也带 gen_ai.memory.input.messages（请求体取自 Request 的副本）")
+    else fail(`以 fetch(Request) 发出的 memory span 缺少请求体：${JSON.stringify(captureInput)}`)
+    if (
+      memoryList &&
+      memoryList.attributes["gen_ai.memory.session.id"] === "sess-e2e" &&
+      memoryList.attributes["gen_ai.memory.type"] === "short_term" &&
+      memoryList.attributes["gen_ai.memory.endpoint"].endsWith("/sessions/sess-e2e/messages")
+    )
+      ok("会话级端点的 memory span 带 gen_ai.memory.session.id，记忆类型为 short_term")
+    else fail(`会话级 memory span 属性不符：${JSON.stringify(memoryList && memoryList.attributes)}`)
     if (chat && chat.attributes["gen_ai.usage.input_tokens"] === 15) ok("LLM span 的 input_tokens 含缓存读 token（12 + 3）")
     else fail(`LLM span 的 token 属性不符：${JSON.stringify(chat && chat.attributes["gen_ai.usage.input_tokens"])}`)
     if (tool && tool.attributes["gen_ai.tool.call.result"] === "a.txt\nb.txt") ok("工具 span 携带工具结果原文")
@@ -416,6 +491,19 @@ function main() {
     const heartbeat = callCount("AGENT").filter((point) => point.attributes.conversation_id === "")
     if (heartbeat.length === 1 && heartbeat[0].value === 0) ok("空闲心跳序列 conversation_id 为空、值为 0")
     else fail("缺少空闲心跳序列")
+    // 记忆观测：三次 memory 调用计入 MEMORY 序列；MEMORY 也有空闲心跳
+    const memoryActive = callCount("MEMORY").filter((point) => point.attributes.conversation_id === "e2e-session")
+    const memoryTotal = memoryActive.reduce((sum, point) => sum + (point.value ?? 0), 0)
+    if (memoryActive.length === 1 && memoryTotal === 3) ok("genai_call_count{span_kind=MEMORY} = 3")
+    else fail(`genai_call_count{span_kind=MEMORY} 应为 3，实际 ${memoryTotal}（${memoryActive.length} 个数据点）`)
+    const memoryHeartbeat = callCount("MEMORY").filter((point) => point.attributes.conversation_id === "")
+    if (memoryHeartbeat.length === 1 && memoryHeartbeat[0].value === 0) ok("MEMORY 的空闲心跳序列已登记（conversation_id 为空、值为 0）")
+    else fail("缺少 MEMORY 的空闲心跳序列")
+    const memoryDuration = points.filter(
+      (point) => point.name === "genai_call_duration_seconds_sum" && point.attributes.span_kind === "MEMORY" && point.attributes.conversation_id === "e2e-session"
+    )
+    if (memoryDuration.length === 1 && memoryDuration[0].value > 0) ok("genai_call_duration_seconds_sum{span_kind=MEMORY} 记录了三次调用的耗时")
+    else fail(`MEMORY 的耗时指标不符：${JSON.stringify(memoryDuration)}`)
     // 心跳只上报 genai_call_count：conversation_id 为空的 genai_* 数据点不应出现在其他指标上
     //（此前心跳会为错误数、耗时、TTFT、Token 一并补 0，平台上 Token 看起来恒为 0）
     const paddedGenai = points.filter(
@@ -460,6 +548,8 @@ function main() {
     const logs = readPluginLogs(home)
     if (!logs.includes("e2e-apm-token-000000") && !logs.includes("e2e-aom-access-code")) ok("插件日志中没有出现凭据")
     else fail("插件日志中出现了凭据明文")
+    if (!logs.includes("e2e-memory-key")) ok("插件日志中没有出现 memory 数据面的鉴权头")
+    else fail("插件日志中出现了 memory 数据面的鉴权头")
 
     // ── 沙箱环境变量 → 项目维度属性（第二轮，隔离 HOME，注入 5 个变量） ──────────
     const traceMark = traceRequests.length
