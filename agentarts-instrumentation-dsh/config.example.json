@@ -1,0 +1,81 @@
+// AgentArts 观测插件运行配置模板（带注释的 JSONC；运行时读取同目录结构下的 config.json，
+// 会剥离 // 与 /* */ 注释）。配置脚本 configure/dsh-agentarts-plugin.(ps1|sh) 会把
+// 命令行参数合并写入 ~/.dsh/plugins/agentarts-instrumentation-dsh/config.json。
+{
+  "version": "1.1.0-rc.3",
+  // 总开关：false 时插件加载后不采集、不上报
+  "enabled": true,
+  // 数据/日志目录（~ 展开为用户主目录；Windows 下的 msys 风格路径也会被归一化）
+  "outputDir": "~/.dsh/plugins/agentarts-instrumentation-dsh/data",
+  // Agent 名称：写入 gen_ai.agent.name（span 名与资源属性；为空兜底 deepseek-harness）
+  "agent_name": "",
+  // 用户/租户标识：写入 user.id（为空兜底主机名）
+  "user.id": "",
+  // 功能开关
+  "features": {
+    // debug 日志开关（默认关闭；开启后写 DEBUG 级明细到 data/logs/plugin-YYYY-MM-DD.log）
+    "debug": false,
+    // 采集 trace 的输入/输出消息内容（**默认开启**）。
+    // 开启时会上报到 AgentArts 的内容包括：
+    //   - 用户消息、助手回复（gen_ai.input/output.messages）
+    //   - 系统提示词（gen_ai.system_instructions）
+    //   - 工具调用的参数与返回值（gen_ai.tool.call.arguments/result）
+    // 若会话中会出现敏感信息（代码、内部文档、凭据等），请设为 false：
+    // 关闭后仍上报 span 结构、耗时、token 用量等指标，仅不含上述内容文本。
+    "captureMessageContent": true,
+    // 串联子 agent trace 到父 trace（默认开启；false 时子 agent trace 独立上报）
+    "linkSubagentTrace": true,
+    // 日志保留天数：自动删除更早的 plugin-YYYY-MM-DD.log（0 关闭清理）
+    "logRetentionDays": 14,
+    // 每个内容属性（输入 / 输出消息、工具参数与结果）的字符预算：超出时优先保留最新的内容，
+    // 较早的内容被截断（末尾带标记）或省略，避免超大上下文 / 工具结果让单个 span 超过服务端接收上限。
+    // 0 表示不限制。热生效。
+    "maxContentChars": 200000,
+    // 记忆观测（默认开启）：识别记忆插件（dsh-agentarts-memory）发往 AgentArts memory 数据面的 REST 调用，
+    // 在调用链上生成 memory.* 子 span（挂在触发它的工具调用 / 步骤 / 根 span 之下）并上报 MEMORY 指标。
+    // 探针不新增任何数据面配置（端点与密钥由记忆插件管理）；请求 / 响应体内容同样受 captureMessageContent 控制。热生效。
+    "memory": {
+      "enabled": true
+    }
+  },
+  // OpenTelemetry 上报配置（APM 调用链 / AOM 指标；默认不配置则不上报）
+  "otel": {
+    // APM（trace）总开关
+    "agentarts_agentops_otel_agent_apm_enable": true,
+    // ── AgentArts 控制台参数 ──
+    "agent_resource_id": "", // Agent 资源 ID（gen_ai.resource.id；指标公共 Label resource_id，上报指标时必填）
+    // 智能体项目 ID：开启 AOM 时必填。用作 AOM 的 projectid 头，写入 span 的
+    // gen_ai.project.id，并作为指标公共 Label agentarts_project_id
+    "agentarts_project_id": "",
+    // 资源版本不在此配置：统一取运行中的 DSH 版本。
+    // ── APM（trace）OTLP gRPC ──
+    "agentarts_agentops_apm_token": "", // APM 认证 token（gRPC metadata: authentication）
+    // 上报地址不做格式校验，以下写法均可（脚本原样写入，插件侧统一归一化）：
+    //   https://apm-access.<region>.myhuaweicloud.com   （生产域名，TLS/443）
+    //   apm-access.<region>.myhuaweicloud.com:443       （域名:端口）
+    //   10.x.x.x:4317                                   （内网明文 gRPC）
+    "agentarts_agentops_apm_exporter_endpoint": "",
+    // ── AOM（指标）总开关：开启需同时配置以下四项，缺一则指标通道不启用 ──
+    "agentarts_agentops_otel_agent_aom_enable": false,
+    "agentarts_agentops_aom_access_code": "", // AOM 接入码
+    // 形如 https://aom-access.<region>.myhuaweicloud.com:443
+    "agentarts_agentops_aom_exporter_endpoint": "",
+    "agentarts_agentops_aom_prometheus_id": "" // AOM Prometheus 实例 ID
+  },
+  // 指标上报设置（仅 AOM 开启时生效；修改后需重启 DSH）
+  "metrics": {
+    // 上报周期（秒）：每个周期只统计本周期新增量（周期增量 Gauge），规范建议 30 或 60；周期边界与 UTC 整分对齐
+    "exportIntervalSeconds": 60,
+    // 高基数 Label 的基数上限：容量满后新出现的会话 / 用户归并为 other；0 表示不限制
+    "maxConversationCardinality": 10000,
+    "maxUserCardinality": 100,
+    // 单个上报周期内的序列总数上限：超过后新出现的序列折叠到 other（会话与用户均为 other）；0 表示不限制
+    "maxSeriesPerWindow": 2000,
+    // 过渡期双发旧的累计型指标（gen_ai.* / gen_ai_*）：默认关闭，旧看板迁移到 genai_* 后保持关闭即可
+    "legacyMetrics": false,
+    // 状态类指标：CPU 与内存使用率（指标定义只保留这两项）
+    "stateMetrics": true,
+    // CPU / 内存口径：system（整机，默认）| process（DSH 进程自身）
+    "stateScope": "system"
+  }
+}
