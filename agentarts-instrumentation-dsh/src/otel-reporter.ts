@@ -87,8 +87,6 @@ function initOtel(config: AgentArtsOtelConfig, options: InitOtelOptions = {}): s
     metrics: {
       exportIntervalSeconds: settings.exportIntervalSeconds,
       legacyMetrics: settings.legacyMetrics,
-      stateMetrics: settings.stateMetrics,
-      stateScope: settings.stateScope,
       maxConversationCardinality: settings.maxConversationCardinality,
       maxUserCardinality: settings.maxUserCardinality,
       maxSeriesPerWindow: settings.maxSeriesPerWindow

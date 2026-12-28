@@ -296,7 +296,7 @@ if (!existed) {
       agentarts_agentops_apm_token: '', agentarts_agentops_apm_exporter_endpoint: '',
       agentarts_agentops_aom_access_code: '', agentarts_agentops_aom_exporter_endpoint: '', agentarts_agentops_aom_prometheus_id: '' },
     metrics: { exportIntervalSeconds: 60, maxConversationCardinality: 10000, maxUserCardinality: 100,
-      legacyMetrics: false, stateMetrics: true, stateScope: 'system' }
+      legacyMetrics: false }
   }
   const merged = JSON.parse(JSON.stringify(defaults))
   deepMerge(merged, JSON.parse(JSON.stringify(updates)))
@@ -368,7 +368,7 @@ if (otel) {
     console.log('access code  : ' + (otel.agentarts_agentops_aom_access_code ? '(set, ' + String(otel.agentarts_agentops_aom_access_code).length + ' chars)' : '(not set)'))
     console.log('project id   : ' + (otel.agentarts_project_id ? '(set, ' + String(otel.agentarts_project_id).length + ' chars)' : '(not set)'))
     const m = cfg.metrics
-    if (m) console.log('metrics      : interval=' + (m.exportIntervalSeconds || 60) + 's scope=' + (m.stateScope || 'system') + ' legacy=' + (m.legacyMetrics === true ? 'on' : 'off') + ' state=' + (m.stateMetrics === false ? 'off' : 'on'))
+    if (m) console.log('metrics      : interval=' + (m.exportIntervalSeconds || 60) + 's legacy=' + (m.legacyMetrics === true ? 'on' : 'off'))
   }
 } else {
   console.log('WARN: otel section missing, nothing will be reported')

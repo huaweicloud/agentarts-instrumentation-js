@@ -26,8 +26,8 @@ import type { MetricsSettings } from "../config.js"
 import { CallMetricsAggregator } from "../metrics/aggregator.js"
 import { nextWindowBoundary } from "../metrics/aggregator.js"
 import type { WindowSnapshot } from "../metrics/aggregator.js"
+import { createInstanceId } from "../metrics/instance.js"
 import { GenaiMetricProducer, isPermanentMetricRejection, PERMANENT_REJECTION_REASON } from "../metrics/producer.js"
-import { StateMetricsSampler } from "../metrics/state.js"
 import type { CallMetricEvent } from "../metrics/types.js"
 import type { TurnEventRecord } from "../coordinator.js"
 import {
@@ -891,8 +891,8 @@ export function initMetricsPipeline(
       // 周期边界与上报周期对齐（UTC 整分），采集只取走已经结束的窗口
       windowIntervalMillis: exportIntervalMillis
     })
-    // 采样器同时提供进程级实例标识：状态类指标与探针自监控指标共用同一个，两者的 instance 一致
-    const sampler = new StateMetricsSampler(settings.stateScope)
+    // 进程级实例标识：探针自监控指标带 instance，区分同一用户同时运行的多个 DSH 进程
+    const instanceId = createInstanceId()
     const producer = new GenaiMetricProducer({
       commonLabels: {
         resource_id: config.agent_resource_id ?? "",
@@ -903,11 +903,13 @@ export function initMetricsPipeline(
       userId: options.userId ?? "",
       aggregator: pipelineState.callMetrics,
       scope: { name: SCOPE_NAME, version: PROBE_VERSION },
-      // 状态类指标只有 CPU / 内存使用率，由采样器采样；instance 也取自采样器
-      state: settings.stateMetrics ? { sampler } : undefined,
-      onStateError: (error) => {
+      onAncillaryError: (error) => {
         noteObserverError(error)
-        logErrorLimited("state-metrics", "[agentarts-dsh] state metrics sampling failed (call metrics unaffected):", error)
+        logErrorLimited(
+          "supplementary-metrics",
+          "[agentarts-dsh] supplementary metrics failed (call metrics unaffected):",
+          error
+        )
       },
       // 探针自监控指标：本周期各通道的导出次数与导出失败次数（周期增量），经 AOM 通道上报；
       // 只上报计数，成功率与缓冲水位不作为指标上报
@@ -920,7 +922,7 @@ export function initMetricsPipeline(
             metrics: { ok: metrics.exportOk, fail: metrics.exportFail }
           }
         },
-        instanceId: sampler.instanceId
+        instanceId
       }
     })
     pipeline.producer = producer
@@ -954,8 +956,6 @@ export function initMetricsPipeline(
       maxAttempts: EXPORT_MAX_ATTEMPTS,
       retryBackoffMs: EXPORT_RETRY_BACKOFF_MS,
       legacyMetrics: settings.legacyMetrics,
-      stateMetrics: settings.stateMetrics,
-      stateScope: settings.stateScope,
       maxConversationCardinality: settings.maxConversationCardinality,
       maxUserCardinality: settings.maxUserCardinality,
       maxSeriesPerWindow: settings.maxSeriesPerWindow,

@@ -37,7 +37,7 @@
 - `features.memory.enabled`：记忆观测开关，默认 `true`，热生效；关闭时补丁对请求纯透传，插件卸载时还原原始 `fetch`。
   配置脚本新增 `-MemoryEnabled` / `--memory-enabled`。
 - **指标上报（AOM）**：LLM / 工具 / 步骤 / turn 每次结束即累计，按周期（默认 60 秒，可配 10~3600 秒）以周期增量 Gauge
-  上报 `genai_*` 指标（调用量、错误数、耗时与 TTFT 分布、Token 用量）和状态类指标 `agent_*`（CPU、内存使用率）。
+  上报 `genai_*` 指标（调用量、错误数、耗时与 TTFT 分布、Token 用量）；不上报 CPU / 内存使用率等状态类指标（见「变更」）。
   公共 Label 为 Span 属性的去点号投影，`conversation_id` / `user_id` 设有基数上限，空闲周期对基础 Label 补 0
   的心跳只上报 `genai_call_count`（值为 0），其余指标不补 0。(#4)
 - **项目维度 span 属性**：从运行沙箱的环境变量读取 `AGENT_VERSION`、`AGENTARTS_AGENT_PROJECT_ID`、`AGENTARTS_WORKSPACE_ID`、
@@ -45,7 +45,7 @@
   未设置的变量不写空属性。(#5)
 - **探针自监控**：`health.json`（每次导出后更新）记录两条通道的入队 / 导出 / 失败 / 重试 / 丢弃 / 队列深度与最近一次成功、失败的原因；
   探针自身的导出次数与导出失败次数作为 `agentarts_probe_export_count` / `agentarts_probe_export_failure_count` 经 AOM 上报。(#4)
-- **配置**：新增 `metrics` 段（上报周期、基数上限、`legacyMetrics`、`stateMetrics`、`stateScope`、`maxSeriesPerWindow`），
+- **配置**：新增 `metrics` 段（上报周期、基数上限、`legacyMetrics`、`maxSeriesPerWindow`），
   全部支持同名环境变量；配置脚本新增 `-ProjectId` / `--project-id` 与 `-EnableAom` / `--enable-aom`。(#4)
 - `features.maxContentChars`：每个内容属性（输入 / 输出消息、工具参数与结果）的字符预算，默认 200000，`0` 不限制，热生效，
   避免超大上下文让单个 span 超过服务端接收上限。(#4)
@@ -69,17 +69,18 @@
 - 指标上报周期的边界与 UTC 整分对齐：每个周期固定为整分到下一个整分，调用按结束时刻归入所在周期，
   周期结束后才导出；采集定时器的抖动不再影响周期的时间范围，相邻周期不会重复计数或漏计。
   启动后的第一个周期从启动时刻算到下一个整分，关闭时的最终导出把最后一个未满的周期导出到关闭时刻。
-- `metrics.stateScope` 默认值由 `process` 改为 `system`：状态类指标 `agent_cpu_utilization_ratio` 与
-  `agent_memory_utilization_ratio` 默认统计整机；只关心 DSH 进程自身时可设回 `process`。
-  配置脚本首次生成的 `config.json` 同步写入 `"stateScope": "system"`（此前仍写入 `process`），
-  `status` 子命令在未配置该项时也按 `system` 显示；已有配置中显式设置的取值在合并时保持不变。
+- **升级注意（1.1.0 候选版用户）**：为与 openjiuwen 保持一致，探针不再上报 CPU 与内存使用率
+  （`agent_cpu_utilization_ratio`、`agent_memory_utilization_ratio`），依赖这两项指标的看板与告警需要移除
+  （告警最佳实践中的 E1 / E2 资源水位告警对本探针不再适用）。`metrics.stateMetrics` 与 `metrics.stateScope` 随之废弃：
+  已有配置里保留这两个键不会报错，启动时只提示可以删除；同名环境变量不再读取；配置脚本不再写入它们。
+  探针自监控指标的 `instance` 标签不变。
 - `metrics.maxConversationCardinality` 默认值由 `100` 提高到 `10000`：`conversation_id` 的基数上限过小，长时间运行的 DSH 进程里
   新会话很快被归并为 `other`。配置脚本首次生成的 `config.json` 与 `config.example.json` 同步更新；
   `maxUserCardinality`（默认 100）与单个周期内的序列总数上限 `maxSeriesPerWindow`（默认 2000）不变，
   需要在单个周期内保留更多会话时可一并调大。
 - **升级注意（1.1.0-rc.1 用户）**：按最新版指标定义（第 5 节），状态类指标只保留 `agent_cpu_utilization_ratio` 与
   `agent_memory_utilization_ratio`；`agent_active_sessions` 与 `agent_instances` 已从规范移除，探针不再上报，
-  依赖这两项指标的看板与告警需要移除。`metrics.stateMetrics` 开关不变，仍控制 CPU / 内存使用率的上报。
+  依赖这两项指标的看板与告警需要移除。CPU 与内存使用率也不再上报（见上一条）。
 - DSH 收到 SIGINT / SIGTERM 后只给插件树 5 秒卸载：该路径上的最终导出预算改为 3 秒、最多重试 2 次（普通卸载仍为 35 秒预算），
   关闭顺序改为「导出队列 → 内存缓冲补报 → 关闭 exporter」。(#4)
 - **升级注意（平台侧）**：项目维度属性 `agentarts.project.id` 对应的沙箱环境变量由 `AGENTARTS_PROJECT_ID`
@@ -121,11 +122,10 @@
 ### 指标契约
 
 - 新增周期增量 Gauge：`genai_call_count`、`genai_call_errors_count`、`genai_call_duration_seconds_{sum,bucket}`、
-  `genai_time_to_first_token_seconds_{sum,bucket}`、`genai_token_usage_count`；状态类指标 `agent_cpu_utilization_ratio`、
-  `agent_memory_utilization_ratio`（带 `instance` 标签）；探针自监控指标
-  `agentarts_probe_export_count`、`agentarts_probe_export_failure_count`。
-- 状态类指标只上报指标定义第 5 节保留的 CPU 与内存使用率：`agent_active_sessions`、`agent_instances`、
-  `agent_network_io_bytes_interval` 与 `knowledge_base_remaining_capacity_bytes` 不在规范内，探针不上报。
+  `genai_time_to_first_token_seconds_{sum,bucket}`、`genai_token_usage_count`；探针自监控指标
+  `agentarts_probe_export_count`、`agentarts_probe_export_failure_count`（带 `instance` 标签）。
+- 不上报任何状态类指标：CPU 与内存使用率为与 openjiuwen 保持一致而去掉；`agent_active_sessions`、`agent_instances`、
+  `agent_network_io_bytes_interval` 与 `knowledge_base_remaining_capacity_bytes` 不在规范内。
 - 空闲周期的心跳只为 `genai_call_count` 补 0：`genai_call_errors_count`、`genai_call_duration_seconds_{sum,bucket}`、
   `genai_time_to_first_token_seconds_{sum,bucket}` 与 `genai_token_usage_count` 只在本周期出现对应的调用时上报，不再在空闲周期补 0。
   没有调用 / 失败的周期没有这些指标的数据点（`sum_over_time` 的结果为空而不是 0，错误率类查询同样无数据）。

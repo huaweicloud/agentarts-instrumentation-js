@@ -17,7 +17,6 @@ import type {
 import { emptyResource } from "@opentelemetry/resources"
 import { millisToHrTime, nowHrTime } from "./aggregator.js"
 import type { BaseLabelSet, SeriesAccumulator, WindowSnapshot } from "./aggregator.js"
-import type { StateMetricsSampler, StateSample } from "./state.js"
 import {
   CALL_DURATION_BUCKET_BOUNDARIES,
   INF_LE,
@@ -58,11 +57,6 @@ export interface SeriesValues {
   outputTokens: number
 }
 
-export interface StateMetricsSource {
-  /** 采样器（含口径与实例标识） */
-  sampler: StateMetricsSampler
-}
-
 /** 探针自身的上报通道 */
 export type ProbeChannel = "trace" | "metrics"
 
@@ -75,14 +69,14 @@ export interface ProbeExportCountersSource {
    * fail 为重试耗尽后仍失败的导出调用次数
    */
   counters: () => Record<ProbeChannel, { ok: number; fail: number }>
-  /** 进程级实例标识：与状态类指标一致，区分同一用户同时运行的多个 DSH 进程 */
+  /** 进程级实例标识：区分同一用户同时运行的多个 DSH 进程 */
   instanceId: string
 }
 
 export interface GenaiMetricProducerOptions {
   /** 进程内恒定的公共 Label */
   commonLabels: CommonLabels
-  /** 进程级用户标识：用于空闲心跳序列与状态类指标 */
+  /** 进程级用户标识：用于空闲心跳序列与探针自监控指标 */
   userId: string
   /** 调用类指标累加器：采集时取走应导出的窗口（对齐模式下为已经结束的窗口） */
   aggregator: {
@@ -90,10 +84,8 @@ export interface GenaiMetricProducerOptions {
     requestFinalWindow(): void
   }
   scope?: { name: string; version?: string }
-  /** 未提供时不上报状态类指标（CPU / 内存使用率） */
-  state?: StateMetricsSource
-  /** 状态类指标采样 / 构造失败时的回调（调用类指标不受影响，仍正常导出） */
-  onStateError?: (error: unknown) => void
+  /** 附加指标构造失败（自监控指标）或保留的窗口无法重建时的回调（调用类指标不受影响，仍正常导出） */
+  onAncillaryError?: (error: unknown) => void
   /** 未提供时不上报探针自监控指标 */
   probeExport?: ProbeExportCountersSource
   /** 当前时刻（毫秒时间戳）的来源，默认取系统时间；测试时可注入固定时刻 */
@@ -248,50 +240,6 @@ export function heartbeatIdentities(base: BaseLabelSet[], userId: string): Serie
     conversationId: "",
     userId
   }))
-}
-
-/**
- * 状态类指标：CPU 与内存使用率（指标定义第 5 节保留的两项），取采样时刻的当前值。
- *
- * 两者都是进程级的当前值，统一带 instance：同一用户同时运行多个 DSH 进程（如 desktop 与 web）时，
- * 各进程的序列由 instance 区分，不会相互覆盖——否则只剩最后一个上报进程的取值。
- * 使用率是比率，多进程时不对 instance 求和，按 resource_id 取各进程的最大值或平均值。
- */
-export function buildStateMetrics(
-  common: CommonLabels,
-  userId: string,
-  instanceId: string,
-  sample: StateSample,
-  startTime: HrTime,
-  endTime: HrTime
-): MetricData[] {
-  const attrs: Attributes = {
-    [LABELS.resourceId]: common.resource_id,
-    [LABELS.resourceType]: common.resource_type,
-    [LABELS.userId]: userId,
-    [LABELS.conversationId]: "",
-    [LABELS.projectId]: common.agentarts_project_id,
-    [LABELS.probeVersion]: common.probe_version,
-    [LABELS.instance]: instanceId
-  }
-  const points: MetricPoint[] = []
-  if (sample.cpuRatio !== null) {
-    points.push({
-      name: METRIC_NAMES.cpuUtilization,
-      value: sample.cpuRatio,
-      attributes: attrs,
-      valueType: DOUBLE
-    })
-  }
-  if (sample.memoryRatio !== null) {
-    points.push({
-      name: METRIC_NAMES.memoryUtilization,
-      value: sample.memoryRatio,
-      attributes: attrs,
-      valueType: DOUBLE
-    })
-  }
-  return groupGaugeMetrics(points, startTime, endTime)
 }
 
 /** 按指标名分组并组装成 GaugeMetricData；unit 留空，指标名原样落库 */
@@ -495,7 +443,7 @@ export class GenaiMetricProducer implements MetricProducer {
 
   /**
    * 采集阶段构造失败时保留已取走的窗口：补发时再由快照构造数据点。
-   * 由快照只能重建调用类指标（状态类与自监控指标是采集时构造的，不在快照里）；
+   * 由快照只能重建调用类指标（自监控指标是采集时构造的，不在快照里）；
    * 经 settleUnsent 保留的已构造数据块则原样补发。
    */
   settle(snapshot: WindowSnapshot | null, ok: boolean): void {
@@ -550,7 +498,7 @@ export class GenaiMetricProducer implements MetricProducer {
         else if (unit.snapshot) chunks.push(this.buildSnapshotPayload(unit.snapshot))
       } catch (error) {
         failed += 1
-        this.options.onStateError?.(error)
+        this.options.onAncillaryError?.(error)
       }
     }
     if (failed > 0) {
@@ -617,33 +565,15 @@ export class GenaiMetricProducer implements MetricProducer {
       for (const window of windows) {
         metrics.push(...buildWindowMetrics(window, this.options.commonLabels, this.options.userId))
       }
-      // 状态类与自监控指标是采集时刻的当前值 / 自上次采集以来的增量：时间范围从本次最早窗口的起点算起
+      // 自监控指标是自上次采集以来的增量：时间范围从本次最早窗口的起点算起
       const rangeStart = windows.length > 0 ? windows[0].startTime : this.startedAt
-      const state = this.options.state
-      if (state) {
-        try {
-          metrics.push(
-            ...buildStateMetrics(
-              this.options.commonLabels,
-              this.options.userId,
-              state.sampler.instanceId,
-              state.sampler.sample(),
-              this.startedAt,
-              endTime
-            )
-          )
-        } catch (error) {
-          // 状态类指标只是附加信息：采样或构造失败不能带走已取走的调用指标窗口
-          this.options.onStateError?.(error)
-        }
-      }
       const probe = this.options.probeExport
       if (probe) {
         try {
           metrics.push(...this.takeProbeExportMetrics(probe, rangeStart, endTime))
         } catch (error) {
           // 自监控指标同样只是附加信息：构造失败不能带走已取走的调用指标窗口
-          this.options.onStateError?.(error)
+          this.options.onAncillaryError?.(error)
         }
       }
       return {

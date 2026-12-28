@@ -6530,7 +6530,7 @@ var require_ProcessDetector = __commonJS({
     exports.processDetector = void 0;
     var api_1 = (init_esm(), __toCommonJS(esm_exports));
     var semconv_1 = require_semconv2();
-    var os4 = __require("os");
+    var os3 = __require("os");
     var ProcessDetector = class {
       detect(_config) {
         const attributes = {
@@ -6550,7 +6550,7 @@ var require_ProcessDetector = __commonJS({
           attributes[semconv_1.ATTR_PROCESS_COMMAND] = process.argv[1];
         }
         try {
-          const userInfo = os4.userInfo();
+          const userInfo = os3.userInfo();
           attributes[semconv_1.ATTR_PROCESS_OWNER] = userInfo.username;
         } catch (e) {
           api_1.diag.debug(`error obtaining process owner: ${e}`);
@@ -10375,7 +10375,7 @@ var require_service_config = __commonJS({
     exports.validateRetryThrottling = validateRetryThrottling;
     exports.validateServiceConfig = validateServiceConfig;
     exports.extractAndSelectServiceConfig = extractAndSelectServiceConfig;
-    var os4 = __require("os");
+    var os3 = __require("os");
     var constants_1 = require_constants2();
     var DURATION_REGEX = /^\d+(\.\d{1,9})?s$/;
     var CLIENT_LANGUAGE_STRING = "node";
@@ -10674,7 +10674,7 @@ var require_service_config = __commonJS({
         if (Array.isArray(validatedConfig.clientHostname)) {
           let hostnameMatched = false;
           for (const hostname2 of validatedConfig.clientHostname) {
-            if (hostname2 === os4.hostname()) {
+            if (hostname2 === os3.hostname()) {
               hostnameMatched = true;
             }
           }
@@ -25230,7 +25230,7 @@ var require_subchannel_call = __commonJS({
     Object.defineProperty(exports, "__esModule", { value: true });
     exports.Http2SubchannelCall = void 0;
     var http2 = __require("http2");
-    var os4 = __require("os");
+    var os3 = __require("os");
     var constants_1 = require_constants2();
     var metadata_1 = require_metadata();
     var stream_decoder_1 = require_stream_decoder();
@@ -25238,7 +25238,7 @@ var require_subchannel_call = __commonJS({
     var constants_2 = require_constants2();
     var TRACER_NAME = "subchannel_call";
     function getSystemErrorName(errno) {
-      for (const [name, num] of Object.entries(os4.constants.errno)) {
+      for (const [name, num] of Object.entries(os3.constants.errno)) {
         if (num === errno) {
           return name;
         }
@@ -41679,7 +41679,7 @@ var require_src14 = __commonJS({
 });
 
 // src/plugin.ts
-import * as os3 from "node:os";
+import * as os2 from "node:os";
 import * as path4 from "node:path";
 
 // src/config.ts
@@ -41728,12 +41728,8 @@ var DEFAULT_CONFIG = {
     // user_id 基数上限，同上
     maxSeriesPerWindow: 2e3,
     // 单个上报周期内的序列总数上限，超限的新序列折叠到 other（0 表示不限制）
-    legacyMetrics: false,
+    legacyMetrics: false
     // 过渡期双发旧的累计型指标（gen_ai.* / gen_ai_*）
-    stateMetrics: true,
-    // 上报状态类指标（CPU、内存使用率）
-    stateScope: "system"
-    // CPU / 内存口径：system（整机，默认）| process（DSH 进程）
   }
 };
 var KNOWN_ROOT_KEYS = [
@@ -41760,18 +41756,16 @@ var KNOWN_METRICS_KEYS = [
   "maxConversationCardinality",
   "maxUserCardinality",
   "maxSeriesPerWindow",
-  "legacyMetrics",
-  "stateMetrics",
-  "stateScope"
+  "legacyMetrics"
 ];
-var METRICS_BOOLEAN_KEYS = ["legacyMetrics", "stateMetrics"];
+var DEPRECATED_METRICS_KEYS = ["stateMetrics", "stateScope"];
+var METRICS_BOOLEAN_KEYS = ["legacyMetrics"];
 var METRICS_INTEGER_RANGES = {
   exportIntervalSeconds: { min: 10, max: 3600 },
   maxConversationCardinality: { min: 0, max: 1e5 },
   maxUserCardinality: { min: 0, max: 1e5 },
   maxSeriesPerWindow: { min: 0, max: 2e5 }
 };
-var METRICS_STATE_SCOPES = ["process", "system"];
 var KNOWN_OTEL_KEYS = [
   "agentarts_agentops_otel_agent_apm_enable",
   "agentarts_agentops_otel_agent_aom_enable",
@@ -42024,12 +42018,6 @@ function applyDirectEnvOverrides(config, env = process.env) {
         continue;
       }
       metrics2[key] = parsed;
-    } else if (key === "stateScope") {
-      if (!METRICS_STATE_SCOPES.includes(raw.trim())) {
-        console.warn(`[agentarts-dsh] env stateScope expects process|system, got "${raw}"; ignored`);
-        continue;
-      }
-      metrics2[key] = raw.trim();
     } else {
       metrics2[key] = raw;
     }
@@ -42048,8 +42036,7 @@ var BOOLEAN_CONFIG_PATHS = [
   ["features", "debug"],
   ["features", "captureMessageContent"],
   ["features", "linkSubagentTrace"],
-  ["metrics", "legacyMetrics"],
-  ["metrics", "stateMetrics"]
+  ["metrics", "legacyMetrics"]
 ];
 function normalizeBooleanConfig(config) {
   const out = { ...config };
@@ -42135,15 +42122,12 @@ function resolveMetricsSettings(config) {
     const value = raw[key];
     return typeof value === "boolean" ? value : defaults[key];
   };
-  const scope = raw.stateScope;
   return {
     exportIntervalSeconds: integer("exportIntervalSeconds"),
     maxConversationCardinality: integer("maxConversationCardinality"),
     maxUserCardinality: integer("maxUserCardinality"),
     maxSeriesPerWindow: integer("maxSeriesPerWindow"),
-    legacyMetrics: bool("legacyMetrics"),
-    stateMetrics: bool("stateMetrics"),
-    stateScope: METRICS_STATE_SCOPES.includes(scope) ? scope : defaults.stateScope
+    legacyMetrics: bool("legacyMetrics")
   };
 }
 function stripBom(text) {
@@ -42279,7 +42263,9 @@ function validateConfig(config) {
     if (typeof config.metrics !== "object" || config.metrics === null || Array.isArray(config.metrics)) {
       issues.push({ field: "metrics", message: `expected object, got ${typeof config.metrics}` });
     } else {
-      issues.push(...unknownKeyIssues("metrics", config.metrics, KNOWN_METRICS_KEYS));
+      issues.push(
+        ...unknownKeyIssues("metrics", config.metrics, [...KNOWN_METRICS_KEYS, ...DEPRECATED_METRICS_KEYS])
+      );
       for (const key of METRICS_BOOLEAN_KEYS) {
         const value = config.metrics[key];
         if (value !== void 0 && typeof value !== "boolean") {
@@ -42296,12 +42282,13 @@ function validateConfig(config) {
           });
         }
       }
-      const scope = config.metrics.stateScope;
-      if (scope !== void 0 && !METRICS_STATE_SCOPES.includes(scope)) {
-        issues.push({
-          field: "metrics.stateScope",
-          message: `expected ${METRICS_STATE_SCOPES.join(" | ")}, got ${JSON.stringify(scope)}; using the default`
-        });
+      for (const key of DEPRECATED_METRICS_KEYS) {
+        if (config.metrics[key] !== void 0) {
+          issues.push({
+            field: `metrics.${key}`,
+            message: "ignored: the probe no longer reports CPU / memory utilization; you can remove this key"
+          });
+        }
       }
     }
   }
@@ -44958,9 +44945,6 @@ var METRIC_NAMES = {
   ttftSum: "genai_time_to_first_token_seconds_sum",
   ttftBucket: "genai_time_to_first_token_seconds_bucket",
   tokenUsage: "genai_token_usage_count",
-  // 状态类指标：指标定义第 5 节只保留 CPU 与内存使用率
-  cpuUtilization: "agent_cpu_utilization_ratio",
-  memoryUtilization: "agent_memory_utilization_ratio",
   // 探针自监控：只上报导出次数与导出失败次数两类计数
   probeExportCount: "agentarts_probe_export_count",
   probeExportFailure: "agentarts_probe_export_failure_count"
@@ -44973,8 +44957,6 @@ var METRIC_DESCRIPTIONS = {
   [METRIC_NAMES.ttftSum]: "Total time to first token of streaming calls in the current export interval",
   [METRIC_NAMES.ttftBucket]: "Time to first token histogram buckets of streaming calls in the current export interval",
   [METRIC_NAMES.tokenUsage]: "LLM token usage in the current export interval",
-  [METRIC_NAMES.cpuUtilization]: "CPU utilization of the agent process, 0 to 1",
-  [METRIC_NAMES.memoryUtilization]: "Memory utilization of the agent process, 0 to 1",
   [METRIC_NAMES.probeExportCount]: "Number of probe export calls completed in the current export interval",
   [METRIC_NAMES.probeExportFailure]: "Number of probe export calls that failed after retries in the current export interval"
 };
@@ -45302,6 +45284,11 @@ var CallMetricsAggregator = class {
   }
 };
 
+// src/metrics/instance.ts
+function createInstanceId(startedAtMs = Date.now()) {
+  return `dsh-${process.pid}-${startedAtMs}`;
+}
+
 // src/metrics/producer.ts
 init_esm();
 var import_sdk_metrics = __toESM(require_src10(), 1);
@@ -45418,35 +45405,6 @@ function heartbeatIdentities(base, userId) {
     conversationId: "",
     userId
   }));
-}
-function buildStateMetrics(common, userId, instanceId, sample, startTime, endTime) {
-  const attrs = {
-    [LABELS.resourceId]: common.resource_id,
-    [LABELS.resourceType]: common.resource_type,
-    [LABELS.userId]: userId,
-    [LABELS.conversationId]: "",
-    [LABELS.projectId]: common.agentarts_project_id,
-    [LABELS.probeVersion]: common.probe_version,
-    [LABELS.instance]: instanceId
-  };
-  const points = [];
-  if (sample.cpuRatio !== null) {
-    points.push({
-      name: METRIC_NAMES.cpuUtilization,
-      value: sample.cpuRatio,
-      attributes: attrs,
-      valueType: DOUBLE
-    });
-  }
-  if (sample.memoryRatio !== null) {
-    points.push({
-      name: METRIC_NAMES.memoryUtilization,
-      value: sample.memoryRatio,
-      attributes: attrs,
-      valueType: DOUBLE
-    });
-  }
-  return groupGaugeMetrics(points, startTime, endTime);
 }
 function groupGaugeMetrics(points, startTime, endTime) {
   const grouped = /* @__PURE__ */ new Map();
@@ -45592,7 +45550,7 @@ var GenaiMetricProducer = class {
   }
   /**
    * 采集阶段构造失败时保留已取走的窗口：补发时再由快照构造数据点。
-   * 由快照只能重建调用类指标（状态类与自监控指标是采集时构造的，不在快照里）；
+   * 由快照只能重建调用类指标（自监控指标是采集时构造的，不在快照里）；
    * 经 settleUnsent 保留的已构造数据块则原样补发。
    */
   settle(snapshot, ok) {
@@ -45641,7 +45599,7 @@ var GenaiMetricProducer = class {
         else if (unit.snapshot) chunks.push(this.buildSnapshotPayload(unit.snapshot));
       } catch (error) {
         failed += 1;
-        this.options.onStateError?.(error);
+        this.options.onAncillaryError?.(error);
       }
     }
     if (failed > 0) {
@@ -45699,29 +45657,12 @@ var GenaiMetricProducer = class {
         metrics2.push(...buildWindowMetrics(window2, this.options.commonLabels, this.options.userId));
       }
       const rangeStart = windows.length > 0 ? windows[0].startTime : this.startedAt;
-      const state2 = this.options.state;
-      if (state2) {
-        try {
-          metrics2.push(
-            ...buildStateMetrics(
-              this.options.commonLabels,
-              this.options.userId,
-              state2.sampler.instanceId,
-              state2.sampler.sample(),
-              this.startedAt,
-              endTime
-            )
-          );
-        } catch (error) {
-          this.options.onStateError?.(error);
-        }
-      }
       const probe = this.options.probeExport;
       if (probe) {
         try {
           metrics2.push(...this.takeProbeExportMetrics(probe, rangeStart, endTime));
         } catch (error) {
-          this.options.onStateError?.(error);
+          this.options.onAncillaryError?.(error);
         }
       }
       return {
@@ -45742,59 +45683,6 @@ var GenaiMetricProducer = class {
   }
 };
 var EMPTY_RESOURCE = (0, import_resources.emptyResource)();
-
-// src/metrics/state.ts
-import * as os2 from "node:os";
-function clampRatio(value) {
-  if (!Number.isFinite(value)) return null;
-  return Math.min(1, Math.max(0, value));
-}
-var StateMetricsSampler = class {
-  constructor(scope = "system", startedAtMs = Date.now()) {
-    this.scope = scope;
-    this.startedAtMs = startedAtMs;
-    this.instanceId = `dsh-${process.pid}-${startedAtMs}`;
-  }
-  scope;
-  startedAtMs;
-  previous = null;
-  /** 本进程的实例标识：用于区分同一用户同时运行的多个 DSH 进程（如 desktop 与 web） */
-  instanceId;
-  /** 采样一次；两次采样之间取差分，首次采样回退为「自进程启动 / 自开机以来的平均值」 */
-  sample() {
-    const now = Date.now();
-    const cores = Math.max(1, os2.cpus().length || 1);
-    const usage = process.cpuUsage();
-    const processCpuUs = usage.user + usage.system;
-    let systemBusyMs = 0;
-    let systemTotalMs = 0;
-    if (this.scope === "system") {
-      for (const cpu of os2.cpus()) {
-        const t = cpu.times;
-        systemBusyMs += t.user + t.nice + t.sys + t.irq;
-        systemTotalMs += t.user + t.nice + t.sys + t.idle + t.irq;
-      }
-    }
-    const previous = this.previous;
-    this.previous = { timeMs: now, processCpuUs, systemBusyMs, systemTotalMs };
-    let cpuRatio;
-    if (this.scope === "system") {
-      cpuRatio = previous && now > previous.timeMs && systemTotalMs > previous.systemTotalMs ? (systemBusyMs - previous.systemBusyMs) / (systemTotalMs - previous.systemTotalMs) : systemTotalMs > 0 ? systemBusyMs / systemTotalMs : null;
-    } else {
-      const elapsedMs = previous && now > previous.timeMs ? now - previous.timeMs : Math.max(1, process.uptime() * 1e3);
-      const usedUs = previous ? processCpuUs - previous.processCpuUs : processCpuUs;
-      cpuRatio = usedUs / (elapsedMs * 1e3 * cores);
-    }
-    const totalBytes = os2.totalmem();
-    let memoryRatio;
-    if (this.scope === "system") {
-      memoryRatio = totalBytes > 0 ? (totalBytes - os2.freemem()) / totalBytes : null;
-    } else {
-      memoryRatio = totalBytes > 0 ? process.memoryUsage().rss / totalBytes : null;
-    }
-    return { cpuRatio: clampRatio(cpuRatio), memoryRatio: clampRatio(memoryRatio) };
-  }
-};
 
 // src/otel/metrics.ts
 function createResendingMetricExport(rawExport, maxExportDataPoints, producer, hooks, retryBackoffMs = EXPORT_RETRY_BACKOFF_MS) {
@@ -46467,7 +46355,7 @@ function initMetricsPipeline(config, resource, settings, options, apmEnabled) {
       // 周期边界与上报周期对齐（UTC 整分），采集只取走已经结束的窗口
       windowIntervalMillis: exportIntervalMillis
     });
-    const sampler = new StateMetricsSampler(settings.stateScope);
+    const instanceId = createInstanceId();
     const producer = new GenaiMetricProducer({
       commonLabels: {
         resource_id: config.agent_resource_id ?? "",
@@ -46478,11 +46366,13 @@ function initMetricsPipeline(config, resource, settings, options, apmEnabled) {
       userId: options.userId ?? "",
       aggregator: pipelineState.callMetrics,
       scope: { name: SCOPE_NAME, version: PROBE_VERSION },
-      // 状态类指标只有 CPU / 内存使用率，由采样器采样；instance 也取自采样器
-      state: settings.stateMetrics ? { sampler } : void 0,
-      onStateError: (error) => {
+      onAncillaryError: (error) => {
         noteObserverError(error);
-        logErrorLimited("state-metrics", "[agentarts-dsh] state metrics sampling failed (call metrics unaffected):", error);
+        logErrorLimited(
+          "supplementary-metrics",
+          "[agentarts-dsh] supplementary metrics failed (call metrics unaffected):",
+          error
+        );
       },
       // 探针自监控指标：本周期各通道的导出次数与导出失败次数（周期增量），经 AOM 通道上报；
       // 只上报计数，成功率与缓冲水位不作为指标上报
@@ -46495,7 +46385,7 @@ function initMetricsPipeline(config, resource, settings, options, apmEnabled) {
             metrics: { ok: metrics2.exportOk, fail: metrics2.exportFail }
           };
         },
-        instanceId: sampler.instanceId
+        instanceId
       }
     });
     pipeline.producer = producer;
@@ -46529,8 +46419,6 @@ function initMetricsPipeline(config, resource, settings, options, apmEnabled) {
       maxAttempts: EXPORT_MAX_ATTEMPTS,
       retryBackoffMs: EXPORT_RETRY_BACKOFF_MS,
       legacyMetrics: settings.legacyMetrics,
-      stateMetrics: settings.stateMetrics,
-      stateScope: settings.stateScope,
       maxConversationCardinality: settings.maxConversationCardinality,
       maxUserCardinality: settings.maxUserCardinality,
       maxSeriesPerWindow: settings.maxSeriesPerWindow,
@@ -47456,8 +47344,6 @@ function initOtel(config, options = {}) {
     metrics: {
       exportIntervalSeconds: settings.exportIntervalSeconds,
       legacyMetrics: settings.legacyMetrics,
-      stateMetrics: settings.stateMetrics,
-      stateScope: settings.stateScope,
       maxConversationCardinality: settings.maxConversationCardinality,
       maxUserCardinality: settings.maxUserCardinality,
       maxSeriesPerWindow: settings.maxSeriesPerWindow
@@ -47958,7 +47844,7 @@ var DshMetricsPlugin = class {
         dsh.logger.warn(`[agentarts-dsh] failed to stop the previous probe instance cleanly: ${String(error)}`);
       }
     }
-    const userId = config["user.id"] || os3.hostname();
+    const userId = config["user.id"] || os2.hostname();
     this.pipelineToken = initOtel(
       {
         ...config.otel,

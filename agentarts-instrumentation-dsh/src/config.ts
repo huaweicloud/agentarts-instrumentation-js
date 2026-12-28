@@ -39,9 +39,7 @@ const DEFAULT_CONFIG = {
     maxConversationCardinality: 10_000, // conversation_id 基数上限，超限归并为 other（0 表示不限制）
     maxUserCardinality: 100, // user_id 基数上限，同上
     maxSeriesPerWindow: 2000, // 单个上报周期内的序列总数上限，超限的新序列折叠到 other（0 表示不限制）
-    legacyMetrics: false, // 过渡期双发旧的累计型指标（gen_ai.* / gen_ai_*）
-    stateMetrics: true, // 上报状态类指标（CPU、内存使用率）
-    stateScope: "system" // CPU / 内存口径：system（整机，默认）| process（DSH 进程）
+    legacyMetrics: false // 过渡期双发旧的累计型指标（gen_ai.* / gen_ai_*）
   }
 }
 
@@ -74,13 +72,17 @@ export const KNOWN_METRICS_KEYS = [
   "maxConversationCardinality",
   "maxUserCardinality",
   "maxSeriesPerWindow",
-  "legacyMetrics",
-  "stateMetrics",
-  "stateScope"
+  "legacyMetrics"
 ] as const
 
+/**
+ * 已废弃的 metrics 键：探针不再上报 CPU / 内存使用率（与 openjiuwen 保持一致），
+ * 这两个键只为兼容旧配置而保留识别，出现时给出可删除的提示
+ */
+export const DEPRECATED_METRICS_KEYS = ["stateMetrics", "stateScope"] as const
+
 /** metrics 段的布尔键 */
-export const METRICS_BOOLEAN_KEYS = ["legacyMetrics", "stateMetrics"] as const
+export const METRICS_BOOLEAN_KEYS = ["legacyMetrics"] as const
 /** metrics 段的整数键及其取值范围 */
 export const METRICS_INTEGER_RANGES: Readonly<Record<string, { min: number; max: number }>> = {
   exportIntervalSeconds: { min: 10, max: 3600 },
@@ -88,8 +90,6 @@ export const METRICS_INTEGER_RANGES: Readonly<Record<string, { min: number; max:
   maxUserCardinality: { min: 0, max: 100_000 },
   maxSeriesPerWindow: { min: 0, max: 200_000 }
 }
-/** CPU / 内存口径的合法取值 */
-export const METRICS_STATE_SCOPES = ["process", "system"] as const
 
 export const KNOWN_OTEL_KEYS = [
   "agentarts_agentops_otel_agent_apm_enable",
@@ -426,12 +426,6 @@ export function applyDirectEnvOverrides(
         continue
       }
       metrics[key] = parsed
-    } else if (key === "stateScope") {
-      if (!(METRICS_STATE_SCOPES as readonly string[]).includes(raw.trim())) {
-        console.warn(`[agentarts-dsh] env stateScope expects process|system, got "${raw}"; ignored`)
-        continue
-      }
-      metrics[key] = raw.trim()
     } else {
       metrics[key] = raw
     }
@@ -453,8 +447,7 @@ const BOOLEAN_CONFIG_PATHS: ReadonlyArray<readonly [string, string]> = [
   ["features", "debug"],
   ["features", "captureMessageContent"],
   ["features", "linkSubagentTrace"],
-  ["metrics", "legacyMetrics"],
-  ["metrics", "stateMetrics"]
+  ["metrics", "legacyMetrics"]
 ]
 
 /**
@@ -596,8 +589,6 @@ export interface MetricsSettings {
   maxUserCardinality: number
   maxSeriesPerWindow: number
   legacyMetrics: boolean
-  stateMetrics: boolean
-  stateScope: (typeof METRICS_STATE_SCOPES)[number]
 }
 
 /**
@@ -618,15 +609,12 @@ export function resolveMetricsSettings(config: Record<string, any> | undefined):
     const value = raw[key]
     return typeof value === "boolean" ? value : (defaults[key as keyof typeof defaults] as boolean)
   }
-  const scope = raw.stateScope
   return {
     exportIntervalSeconds: integer("exportIntervalSeconds"),
     maxConversationCardinality: integer("maxConversationCardinality"),
     maxUserCardinality: integer("maxUserCardinality"),
     maxSeriesPerWindow: integer("maxSeriesPerWindow"),
-    legacyMetrics: bool("legacyMetrics"),
-    stateMetrics: bool("stateMetrics"),
-    stateScope: (METRICS_STATE_SCOPES as readonly string[]).includes(scope) ? scope : defaults.stateScope
+    legacyMetrics: bool("legacyMetrics")
   }
 }
 
@@ -823,7 +811,10 @@ export function validateConfig(config: Record<string, any>): ConfigIssue[] {
     if (typeof config.metrics !== "object" || config.metrics === null || Array.isArray(config.metrics)) {
       issues.push({ field: "metrics", message: `expected object, got ${typeof config.metrics}` })
     } else {
-      issues.push(...unknownKeyIssues("metrics", config.metrics, KNOWN_METRICS_KEYS))
+      // 已废弃的键仍按已知键识别（不报 unknown），下面单独给出可删除的提示
+      issues.push(
+        ...unknownKeyIssues("metrics", config.metrics, [...KNOWN_METRICS_KEYS, ...DEPRECATED_METRICS_KEYS])
+      )
       for (const key of METRICS_BOOLEAN_KEYS) {
         const value = config.metrics[key]
         if (value !== undefined && typeof value !== "boolean") {
@@ -840,12 +831,14 @@ export function validateConfig(config: Record<string, any>): ConfigIssue[] {
           })
         }
       }
-      const scope = config.metrics.stateScope
-      if (scope !== undefined && !(METRICS_STATE_SCOPES as readonly unknown[]).includes(scope)) {
-        issues.push({
-          field: "metrics.stateScope",
-          message: `expected ${METRICS_STATE_SCOPES.join(" | ")}, got ${JSON.stringify(scope)}; using the default`
-        })
+      // 已废弃的键：探针不再上报 CPU / 内存使用率，配置里写了也不会生效，提示用户删除
+      for (const key of DEPRECATED_METRICS_KEYS) {
+        if (config.metrics[key] !== undefined) {
+          issues.push({
+            field: `metrics.${key}`,
+            message: "ignored: the probe no longer reports CPU / memory utilization; you can remove this key"
+          })
+        }
       }
     }
   }

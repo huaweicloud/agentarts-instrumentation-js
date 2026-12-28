@@ -63,11 +63,27 @@ test("validateConfig：默认与合法的 metrics 段都不告警", () => {
     maxConversationCardinality: 0,
     maxUserCardinality: 5000,
     maxSeriesPerWindow: 0,
-    legacyMetrics: true,
-    stateMetrics: false,
-    stateScope: "system"
+    legacyMetrics: true
   }
   assert.deepEqual(validateConfig(config), [])
+})
+
+test("validateConfig：已废弃的 stateMetrics / stateScope 不按未知键告警，而是提示可删除", () => {
+  const config = aomConfig()
+  config.metrics = { legacyMetrics: false, stateMetrics: true, stateScope: "process" }
+  const issues = validateConfig(config).filter((i) => i.field.startsWith("metrics"))
+  assert.deepEqual(
+    issues.map((i) => i.field).sort(),
+    ["metrics.stateMetrics", "metrics.stateScope"],
+    "其余合法键不告警"
+  )
+  for (const issue of issues) {
+    assert.match(issue.message, /ignored: the probe no longer reports CPU \/ memory utilization; you can remove this key/)
+    assert.equal(/unknown config key/.test(issue.message), false, "已废弃键仍按已知键识别")
+  }
+  for (const key of ["stateMetrics", "stateScope"]) {
+    assert.equal((KNOWN_METRICS_KEYS as readonly string[]).includes(key), false, `${key} 已不是有效的 metrics 键`)
+  }
 })
 
 test("validateConfig：metrics 段的未知键、类型错误与越界取值都会告警", () => {
@@ -77,8 +93,7 @@ test("validateConfig：metrics 段的未知键、类型错误与越界取值都�
     exportIntervalSeconds: 5,
     maxConversationCardinality: -1,
     maxSeriesPerWindow: -1,
-    legacyMetrics: "yes",
-    stateScope: "host"
+    legacyMetrics: "yes"
   }
   const issues = validateConfig(config).filter((i) => i.field.startsWith("metrics"))
   const fields = issues.map((i) => i.field)
@@ -91,8 +106,7 @@ test("validateConfig：metrics 段的未知键、类型错误与越界取值都�
   assert.ok(fields.includes("metrics.maxConversationCardinality"), "负数应告警")
   assert.ok(fields.includes("metrics.maxSeriesPerWindow"), "序列上限为负应告警")
   assert.ok(fields.includes("metrics.legacyMetrics"), "非布尔应告警")
-  assert.ok(fields.includes("metrics.stateScope"), "非法口径应告警")
-  for (const key of KNOWN_METRICS_KEYS.filter((k) => k !== "stateScope")) {
+  for (const key of KNOWN_METRICS_KEYS) {
     assert.equal(
       issues.some((i) => i.field === `metrics.${key}` && /unknown config key/.test(i.message)),
       false,
@@ -124,8 +138,6 @@ test("loadConfig：metrics 段与默认值浅合并", () => {
     assert.equal(config.metrics.exportIntervalSeconds, 30)
     assert.equal(config.metrics.maxConversationCardinality, 10_000, "未覆盖项取默认值")
     assert.equal(config.metrics.legacyMetrics, false)
-    assert.equal(config.metrics.stateMetrics, true)
-    assert.equal(config.metrics.stateScope, "system")
   })
 })
 
@@ -135,9 +147,7 @@ test("resolveMetricsSettings：缺省与非法取值回退默认值", () => {
     maxConversationCardinality: 10_000,
     maxUserCardinality: 100,
     maxSeriesPerWindow: 2000,
-    legacyMetrics: false,
-    stateMetrics: true,
-    stateScope: "system"
+    legacyMetrics: false
   })
   assert.deepEqual(
     resolveMetricsSettings({
@@ -146,9 +156,7 @@ test("resolveMetricsSettings：缺省与非法取值回退默认值", () => {
         maxConversationCardinality: 1.5,
         maxUserCardinality: -3,
         maxSeriesPerWindow: 2.5,
-        legacyMetrics: "true",
-        stateMetrics: 0,
-        stateScope: "container"
+        legacyMetrics: "true"
       }
     }),
     resolveMetricsSettings(undefined)
@@ -159,16 +167,14 @@ test("resolveMetricsSettings：缺省与非法取值回退默认值", () => {
 
 test("键名环境变量：metrics 段可用同名环境变量覆盖", () => {
   withConfigFile(
-    { metrics: { exportIntervalSeconds: 60, legacyMetrics: false, stateScope: "process" } },
+    { metrics: { exportIntervalSeconds: 60, legacyMetrics: false } },
     (configPath) => {
       withEnv(
         {
           exportIntervalSeconds: "30",
           maxConversationCardinality: "0",
           maxSeriesPerWindow: "500",
-          legacyMetrics: "true",
-          stateMetrics: "0",
-          stateScope: "system"
+          legacyMetrics: "true"
         },
         () => {
           const settings = resolveMetricsSettings(loadConfig(configPath))
@@ -176,8 +182,6 @@ test("键名环境变量：metrics 段可用同名环境变量覆盖", () => {
           assert.equal(settings.maxConversationCardinality, 0)
           assert.equal(settings.maxSeriesPerWindow, 500)
           assert.equal(settings.legacyMetrics, true)
-          assert.equal(settings.stateMetrics, false)
-          assert.equal(settings.stateScope, "system")
         }
       )
       assert.equal(resolveMetricsSettings(loadConfig(configPath)).exportIntervalSeconds, 60, "环境变量优先级高于配置文件")
@@ -187,23 +191,21 @@ test("键名环境变量：metrics 段可用同名环境变量覆盖", () => {
 
 test("键名环境变量：metrics 段非法值被忽略并保留原配置", () => {
   withConfigFile(
-    { metrics: { exportIntervalSeconds: 45, legacyMetrics: true, stateScope: "process" } },
+    { metrics: { exportIntervalSeconds: 45, legacyMetrics: true } },
     (configPath) => {
-      withEnv({ exportIntervalSeconds: "5", legacyMetrics: "maybe", stateScope: "host" }, () => {
+      withEnv({ exportIntervalSeconds: "5", legacyMetrics: "maybe" }, () => {
         const settings = resolveMetricsSettings(loadConfig(configPath))
         assert.equal(settings.exportIntervalSeconds, 45, "越界值不应覆盖")
         assert.equal(settings.legacyMetrics, true, "非法布尔不应覆盖")
-        assert.equal(settings.stateScope, "process", "非法口径不应覆盖")
       })
     }
   )
 })
 
 test("布尔归一化：metrics 段写成字符串 \"true\" 也按 true 处理", () => {
-  withConfigFile({ metrics: { legacyMetrics: "true", stateMetrics: "false" } }, (configPath) => {
+  withConfigFile({ metrics: { legacyMetrics: "true" } }, (configPath) => {
     const config = loadConfig(configPath)
     assert.equal(config.metrics.legacyMetrics, true)
-    assert.equal(config.metrics.stateMetrics, false)
   })
 })
 

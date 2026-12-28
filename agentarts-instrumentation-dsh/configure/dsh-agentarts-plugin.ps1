@@ -119,7 +119,7 @@ if (!existed) {
       agentarts_agentops_apm_token: '', agentarts_agentops_apm_exporter_endpoint: '',
       agentarts_agentops_aom_access_code: '', agentarts_agentops_aom_exporter_endpoint: '', agentarts_agentops_aom_prometheus_id: '' },
     metrics: { exportIntervalSeconds: 60, maxConversationCardinality: 10000, maxUserCardinality: 100,
-      legacyMetrics: false, stateMetrics: true, stateScope: 'system' }
+      legacyMetrics: false }
   }
   const merged = JSON.parse(JSON.stringify(defaults))
   deepMerge(merged, JSON.parse(JSON.stringify(updates)))
@@ -336,7 +336,7 @@ function Invoke-Status {
             Write-Host ("project id   : {0}" -f $(if ($otel.agentarts_project_id) { "(set, " + $otel.agentarts_project_id.Length + " chars)" } else { "(not set)" }))
             $metrics = $cfg.metrics
             if ($metrics) {
-                Write-Host ("metrics      : interval={0}s scope={1} legacy={2} state={3}" -f $(if ($metrics.exportIntervalSeconds) { $metrics.exportIntervalSeconds } else { 60 }), $(if ($metrics.stateScope) { $metrics.stateScope } else { "system" }), $(if ($metrics.legacyMetrics -eq $true) { "on" } else { "off" }), $(if ($metrics.stateMetrics -eq $false) { "off" } else { "on" }))
+                Write-Host ("metrics      : interval={0}s legacy={1}" -f $(if ($metrics.exportIntervalSeconds) { $metrics.exportIntervalSeconds } else { 60 }), $(if ($metrics.legacyMetrics -eq $true) { "on" } else { "off" }))
             }
         }
     } else {

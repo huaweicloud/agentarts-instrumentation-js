@@ -78,9 +78,8 @@ DSH 运行时 ── session/created|event|disposed、llm/stream ──▶ coord
 
 - **指标**：LLM / 工具 / 步骤 / turn 每次结束都即时累计，每个上报周期（默认 60 秒，周期边界与 UTC 整分对齐）以**周期增量 Gauge** 导出
   `genai_call_count`、`genai_call_errors_count`（`error_type`）、`genai_call_duration_seconds_{sum,bucket}`、
-  `genai_time_to_first_token_seconds_{sum,bucket}`、`genai_token_usage_count`（`usage_type`），以及状态类指标
-  `agent_cpu_utilization_ratio`、`agent_memory_utilization_ratio`（带 `instance`，区分同一用户的多个 DSH 进程；
-  指标定义只保留这两项状态类指标）。
+  `genai_time_to_first_token_seconds_{sum,bucket}`、`genai_token_usage_count`（`usage_type`）。
+  探针不上报 CPU / 内存使用率等状态类指标（与 openjiuwen 保持一致）。
   记忆数据面调用同样计入 `span_kind=MEMORY` 的序列（失败归 `memory_error`）。
   探针自身的导出次数与导出失败次数也作为周期增量指标上报（`agentarts_probe_export_count`、
   `agentarts_probe_export_failure_count`，按 `channel` 区分），用于对导出失败告警。
@@ -112,7 +111,7 @@ DSH 运行时 ── session/created|event|disposed、llm/stream ──▶ coord
 - `enabled`：总开关（false 时不采集）。
 - `otel.*`：APM / AOM 端点、认证信息与 AgentArts 控制台参数；`agentarts_agentops_otel_agent_apm_enable` 控制 trace 上报，
   `agentarts_agentops_otel_agent_aom_enable` 控制指标上报（AOM 还需要接入码、Prometheus 实例 ID、`agentarts_project_id` 与 `agent_resource_id`）。
-- `metrics.*`：指标上报周期（边界与 UTC 整分对齐）、`conversation_id` / `user_id` 基数上限、状态类指标开关与 CPU / 内存口径（`stateScope` 默认 `system`，即整机）、
+- `metrics.*`：指标上报周期（边界与 UTC 整分对齐）、`conversation_id` / `user_id` 基数上限、
   旧指标过渡期双发开关（`legacyMetrics`，默认关闭）。修改后需重启 DSH。
 - **升级注意**：已开启 AOM（指标）的用户升级后需补配 `agentarts_project_id` 与 `agent_resource_id`（均为必填），旧的累计型指标默认不再上报；
   详见 [docs/接入指导.md](docs/接入指导.md) 的「从旧版本升级」。

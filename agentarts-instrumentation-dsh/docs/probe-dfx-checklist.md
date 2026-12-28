@@ -78,7 +78,7 @@ DSH 宿主进程
 | 项 | 优先级 | 状态 | 说明与证据 |
 |---|---|---|---|
 | 业务路径零网络 | P0 | ✅ | 事件回调只做内存聚合；导出发生在 SDK 定时器上；日志为异步追加；没有会在回调里等待的锁。每条 span 的明细日志已降为 debug 级别 |
-| 全回调异常隔离 | P0 | ✅ | 投影、span 构建、指标派生、flush、shutdown 每层独立捕获；状态类指标采样失败只丢状态指标，已取走的调用指标窗口照常导出；配置热重载回调运行在定时器里，也有兜底（`src/metrics/producer.ts` `collect`、`src/plugin.ts` `watchConfig` 回调） |
+| 全回调异常隔离 | P0 | ✅ | 投影、span 构建、指标派生、flush、shutdown 每层独立捕获；探针自监控指标构造失败只丢自监控指标，已取走的调用指标窗口照常导出；配置热重载回调运行在定时器里，也有兜底（`src/metrics/producer.ts` `collect`、`src/plugin.ts` `watchConfig` 回调） |
 | fetch 补丁不影响业务请求 | P0 | ✅ | 记忆观测的整个观测逻辑（识别、挂靠、读请求 / 响应体）都在 try/catch 内；观测回调抛错、请求体 / 响应体副本读取失败或超时（5s）只影响观测记录，业务请求与响应对象不受影响；memory 请求返回的 Promise 与原始调用同生同灭（同样的响应对象 / 拒绝原因）。请求体只读字符串 / 字节与副本：`Request` 对象经 clone、流经 tee 后读副本（业务请求收到相同的字节；流式请求体发给原始 fetch 的是 tee 出来的一份），内容采集关闭时不做任何复制（`src/memory/fetch-patch.ts` `captureRequestInput` / `observeMemoryCall`） |
 | 投影失败回退 | P0 | ✅ | 映射函数对畸形输入设防：`content` 不是数组、缺少 `source` 等情况返回空结果而不是抛错，`tool.result` 事件照常生成，工具不会被误判为被 harness 中断的失败；异常计入 `observer.errors`（`src/mapping.ts`、`src/coordinator.ts` `endTool`） |
 | 不污染全局状态 | P0 | ✅ | 私有 `TracerProvider` / `MeterProvider`，从不调用全局注册；context manager 只在尚未注册时注册；OTel diag logger 只作用于 bundle 内的 API 副本。唯一的全局改动是记忆观测对 `globalThis.fetch` 的包装（`features.memory.enabled`，默认开启）：非 memory 请求原样透传（同一个 Promise），关闭开关时补丁是纯透传，插件卸载时还原；同进程只保留一层补丁，新实例安装前先还原遗留补丁（`src/memory/fetch-patch.ts`） |
@@ -175,7 +175,7 @@ DSH 宿主进程
 | 记忆数据面调用 | 宿主没有 memory 事件、记忆插件也不发事件：探针包装 `globalThis.fetch`，按 URL 路径 `/v1/core/spaces/` 识别记忆插件发往 AgentArts memory 数据面的 REST 调用，生成 `memory.*` 子 span（`gen_ai.span.kind=MEMORY`）与 `MEMORY` 指标。挂靠按发起时的活动上下文：正在执行的工具 → 当前步骤 → 当前 turn 的根 span → 独立根 span（会话销毁后 capture 推送的调用，靠 `gen_ai.conversation.id` 关联会话）；URL 里带 memory 会话 ID 且登记过归属的调用按登记精确归属，其余调用的会话归属是推断（规则与局限见接入指导「限制说明」）。span 在 turn 结束时随其他事件一起构建，与 LLM / 工具 span 的方式一致；独立调用的公共属性只按白名单沿用会话的标识字段，不带入该会话的对话内容 |
 | 上下文传播 | 自定义 `MetricProducer` 直接构造数据点，不经过 SDK 仪表存储，避开单仪表 2000 个 Label 集合的上限与历史序列重发 |
 | 热重载 | `features.*` 与 `agent_name` 即时生效；`otel` / `metrics` / `enabled` / `outputDir` / `user.id` 变更提示重启 |
-| 进程模型 | 每个 DSH 进程各自上报，状态类指标带 `instance`（`dsh-<pid>-<启动时间>`）区分；同一进程只允许一个探针实例上报 |
+| 进程模型 | 每个 DSH 进程各自上报，探针自监控指标带 `instance`（`dsh-<pid>-<启动时间>`）区分；同一进程只允许一个探针实例上报 |
 
 ## 5. 发布前 Definition of Done（验收 10 问）
 
