@@ -6530,7 +6530,7 @@ var require_ProcessDetector = __commonJS({
     exports.processDetector = void 0;
     var api_1 = (init_esm(), __toCommonJS(esm_exports));
     var semconv_1 = require_semconv2();
-    var os4 = __require("os");
+    var os3 = __require("os");
     var ProcessDetector = class {
       detect(_config) {
         const attributes = {
@@ -6550,7 +6550,7 @@ var require_ProcessDetector = __commonJS({
           attributes[semconv_1.ATTR_PROCESS_COMMAND] = process.argv[1];
         }
         try {
-          const userInfo = os4.userInfo();
+          const userInfo = os3.userInfo();
           attributes[semconv_1.ATTR_PROCESS_OWNER] = userInfo.username;
         } catch (e) {
           api_1.diag.debug(`error obtaining process owner: ${e}`);
@@ -10375,7 +10375,7 @@ var require_service_config = __commonJS({
     exports.validateRetryThrottling = validateRetryThrottling;
     exports.validateServiceConfig = validateServiceConfig;
     exports.extractAndSelectServiceConfig = extractAndSelectServiceConfig;
-    var os4 = __require("os");
+    var os3 = __require("os");
     var constants_1 = require_constants2();
     var DURATION_REGEX = /^\d+(\.\d{1,9})?s$/;
     var CLIENT_LANGUAGE_STRING = "node";
@@ -10674,7 +10674,7 @@ var require_service_config = __commonJS({
         if (Array.isArray(validatedConfig.clientHostname)) {
           let hostnameMatched = false;
           for (const hostname2 of validatedConfig.clientHostname) {
-            if (hostname2 === os4.hostname()) {
+            if (hostname2 === os3.hostname()) {
               hostnameMatched = true;
             }
           }
@@ -25230,7 +25230,7 @@ var require_subchannel_call = __commonJS({
     Object.defineProperty(exports, "__esModule", { value: true });
     exports.Http2SubchannelCall = void 0;
     var http2 = __require("http2");
-    var os4 = __require("os");
+    var os3 = __require("os");
     var constants_1 = require_constants2();
     var metadata_1 = require_metadata();
     var stream_decoder_1 = require_stream_decoder();
@@ -25238,7 +25238,7 @@ var require_subchannel_call = __commonJS({
     var constants_2 = require_constants2();
     var TRACER_NAME = "subchannel_call";
     function getSystemErrorName(errno) {
-      for (const [name, num] of Object.entries(os4.constants.errno)) {
+      for (const [name, num] of Object.entries(os3.constants.errno)) {
         if (num === errno) {
           return name;
         }
@@ -41679,7 +41679,7 @@ var require_src14 = __commonJS({
 });
 
 // src/plugin.ts
-import * as os3 from "node:os";
+import * as os2 from "node:os";
 import * as path4 from "node:path";
 
 // src/config.ts
@@ -41721,19 +41721,15 @@ var DEFAULT_CONFIG = {
   // 指标（AOM）配置：周期增量 Gauge 的上报周期、基数上限与开关
   metrics: {
     exportIntervalSeconds: 60,
-    // 上报周期（秒），规范建议 30 或 60
+    // 上报周期（秒），规范建议统一为 60
     maxConversationCardinality: 1e4,
     // conversation_id 基数上限，超限归并为 other（0 表示不限制）
     maxUserCardinality: 100,
     // user_id 基数上限，同上
     maxSeriesPerWindow: 2e3,
     // 单个上报周期内的序列总数上限，超限的新序列折叠到 other（0 表示不限制）
-    legacyMetrics: false,
+    legacyMetrics: false
     // 过渡期双发旧的累计型指标（gen_ai.* / gen_ai_*）
-    stateMetrics: true,
-    // 上报状态类指标（CPU、内存使用率）
-    stateScope: "system"
-    // CPU / 内存口径：system（整机，默认）| process（DSH 进程）
   }
 };
 var KNOWN_ROOT_KEYS = [
@@ -41760,23 +41756,25 @@ var KNOWN_METRICS_KEYS = [
   "maxConversationCardinality",
   "maxUserCardinality",
   "maxSeriesPerWindow",
-  "legacyMetrics",
-  "stateMetrics",
-  "stateScope"
+  "legacyMetrics"
 ];
-var METRICS_BOOLEAN_KEYS = ["legacyMetrics", "stateMetrics"];
+var DEPRECATED_METRICS_KEYS = ["stateMetrics", "stateScope"];
+var METRICS_BOOLEAN_KEYS = ["legacyMetrics"];
 var METRICS_INTEGER_RANGES = {
   exportIntervalSeconds: { min: 10, max: 3600 },
   maxConversationCardinality: { min: 0, max: 1e5 },
   maxUserCardinality: { min: 0, max: 1e5 },
   maxSeriesPerWindow: { min: 0, max: 2e5 }
 };
-var METRICS_STATE_SCOPES = ["process", "system"];
 var KNOWN_OTEL_KEYS = [
   "agentarts_agentops_otel_agent_apm_enable",
   "agentarts_agentops_otel_agent_aom_enable",
   "agent_domain_id",
+  // IAM 项目 ID：AOM 的 gRPC projectid 头、指标公共 Label agentarts_project_id、span 属性 gen_ai.project.id
   "agentarts_project_id",
+  // 智能体项目 ID：指标公共 Label agentarts_agent_project_id、span 属性 agentarts.project.id
+  //（沙箱环境变量 AGENTARTS_AGENT_PROJECT_ID 优先，见 resolveAgentProjectId）
+  "agentarts_agent_project_id",
   "agent_resource_id",
   "resource_type",
   // 已废弃：资源版本改由运行中的 DSH 版本提供，此键仅为兼容旧配置而保留识别
@@ -41801,8 +41799,18 @@ var HEADER_VALUE_KEYS = [
 function sanitizeHeaderValue(value) {
   return String(value ?? "").replace(/[\u0000-\u001f\u007f]/g, "");
 }
-var DEFAULT_RESOURCE_TYPE = "agent";
-var KNOWN_RESOURCE_TYPES = ["agent", "deepseekharness", "multiagents", "workflow"];
+var AGENT_PROJECT_ID_SANDBOX_ENV = "AGENTARTS_AGENT_PROJECT_ID";
+function resolveAgentProjectId(otel, env = process.env) {
+  const sandbox = readEnvExact(AGENT_PROJECT_ID_SANDBOX_ENV, env);
+  const sandboxValue = typeof sandbox === "string" ? sandbox.trim() : "";
+  if (sandboxValue) return { value: sandboxValue, source: "sandbox" };
+  const configured = otel?.agentarts_agent_project_id;
+  const configValue = typeof configured === "string" ? configured.trim() : "";
+  if (configValue) return { value: configValue, source: "config" };
+  return { value: "", source: null };
+}
+var DEFAULT_RESOURCE_TYPE = "api";
+var KNOWN_RESOURCE_TYPES = ["api", "agent", "deepseekharness", "multiagents", "workflow"];
 var cachedDshVersion = null;
 function detectDshVersion() {
   if (cachedDshVersion !== null) return cachedDshVersion;
@@ -42024,12 +42032,6 @@ function applyDirectEnvOverrides(config, env = process.env) {
         continue;
       }
       metrics2[key] = parsed;
-    } else if (key === "stateScope") {
-      if (!METRICS_STATE_SCOPES.includes(raw.trim())) {
-        console.warn(`[agentarts-dsh] env stateScope expects process|system, got "${raw}"; ignored`);
-        continue;
-      }
-      metrics2[key] = raw.trim();
     } else {
       metrics2[key] = raw;
     }
@@ -42048,8 +42050,7 @@ var BOOLEAN_CONFIG_PATHS = [
   ["features", "debug"],
   ["features", "captureMessageContent"],
   ["features", "linkSubagentTrace"],
-  ["metrics", "legacyMetrics"],
-  ["metrics", "stateMetrics"]
+  ["metrics", "legacyMetrics"]
 ];
 function normalizeBooleanConfig(config) {
   const out = { ...config };
@@ -42135,15 +42136,12 @@ function resolveMetricsSettings(config) {
     const value = raw[key];
     return typeof value === "boolean" ? value : defaults[key];
   };
-  const scope = raw.stateScope;
   return {
     exportIntervalSeconds: integer("exportIntervalSeconds"),
     maxConversationCardinality: integer("maxConversationCardinality"),
     maxUserCardinality: integer("maxUserCardinality"),
     maxSeriesPerWindow: integer("maxSeriesPerWindow"),
-    legacyMetrics: bool("legacyMetrics"),
-    stateMetrics: bool("stateMetrics"),
-    stateScope: METRICS_STATE_SCOPES.includes(scope) ? scope : defaults.stateScope
+    legacyMetrics: bool("legacyMetrics")
   };
 }
 function stripBom(text) {
@@ -42279,7 +42277,9 @@ function validateConfig(config) {
     if (typeof config.metrics !== "object" || config.metrics === null || Array.isArray(config.metrics)) {
       issues.push({ field: "metrics", message: `expected object, got ${typeof config.metrics}` });
     } else {
-      issues.push(...unknownKeyIssues("metrics", config.metrics, KNOWN_METRICS_KEYS));
+      issues.push(
+        ...unknownKeyIssues("metrics", config.metrics, [...KNOWN_METRICS_KEYS, ...DEPRECATED_METRICS_KEYS])
+      );
       for (const key of METRICS_BOOLEAN_KEYS) {
         const value = config.metrics[key];
         if (value !== void 0 && typeof value !== "boolean") {
@@ -42296,12 +42296,13 @@ function validateConfig(config) {
           });
         }
       }
-      const scope = config.metrics.stateScope;
-      if (scope !== void 0 && !METRICS_STATE_SCOPES.includes(scope)) {
-        issues.push({
-          field: "metrics.stateScope",
-          message: `expected ${METRICS_STATE_SCOPES.join(" | ")}, got ${JSON.stringify(scope)}; using the default`
-        });
+      for (const key of DEPRECATED_METRICS_KEYS) {
+        if (config.metrics[key] !== void 0) {
+          issues.push({
+            field: `metrics.${key}`,
+            message: "ignored: the probe no longer reports CPU / memory utilization; you can remove this key"
+          });
+        }
       }
     }
   }
@@ -43489,7 +43490,6 @@ var DshTraceCoordinator = class {
       traceId,
       ended: false,
       rootSpanHandle,
-      firstTokenMs: null,
       failures: [],
       lastActivityMs: startTime
     };
@@ -43620,7 +43620,10 @@ var DshTraceCoordinator = class {
       return void 0;
     }
   }
-  /** turn 结束即产出 AGENT 指标事件（含 AGENT TTFT：turn 开始 → 首个可见 token） */
+  /**
+   * turn 结束即产出 AGENT 指标事件：调用量、错误量与耗时。
+   * 按指标定义 AGENT 不产出 TTFT；经确认 Token 也只对 LLM 上报，AGENT 不上报回合累计的 Token。
+   */
   emitTurnMetric(turn, reason, endTime) {
     const event = {
       spanKind: "AGENT",
@@ -43629,9 +43632,6 @@ var DshTraceCoordinator = class {
       durationSeconds: Math.max(0, endTime - turn.startTimeMs) / 1e3,
       errorType: this.turnErrorType(turn, reason)
     };
-    if (turn.firstTokenMs !== null) {
-      event.ttftSeconds = Math.max(0, turn.firstTokenMs - turn.startTimeMs) / 1e3;
-    }
     this.emitMetric(event);
   }
   /**
@@ -43743,8 +43743,6 @@ var DshTraceCoordinator = class {
         state2.firstTokenMs = Date.now();
         state2.lastTokenMs = state2.firstTokenMs;
         state2.tokenCount = 1;
-        const turn = this.sessions.get(String(state2.options.sessionId))?.turn;
-        if (turn && turn.firstTokenMs === null) turn.firstTokenMs = state2.firstTokenMs;
       } else {
         state2.lastTokenMs = Date.now();
         state2.tokenCount++;
@@ -44903,8 +44901,18 @@ function initTracePipeline(config, resource, options) {
     const projectAttributes = resolveProjectSpanAttributesSafely(process.env, (error) => {
       logError("[agentarts-dsh] project span attributes resolution failed; spans are reported without them:", error);
     });
+    const agentProjectId = resolveAgentProjectId(config);
+    const configFallback = [];
+    const staticAttributes = { ...projectAttributes.attributes };
+    const agentProjectKey = PROJECT_ATTRIBUTE_ENV_KEYS.AGENTARTS_AGENT_PROJECT_ID;
+    if (!staticAttributes[agentProjectKey] && agentProjectId.source === "config") {
+      staticAttributes[agentProjectKey] = agentProjectId.value;
+      configFallback.push(agentProjectKey);
+    }
     log("[agentarts-dsh] project span attributes:", {
-      present: Object.keys(projectAttributes.attributes),
+      present: Object.keys(staticAttributes),
+      // 由配置项回填的属性键（沙箱未注入对应的环境变量）
+      configFallback,
       missingEnv: projectAttributes.missingEnv
     });
     const batchProcessor = new import_sdk_trace_base.BatchSpanProcessor(traceExporter, {
@@ -44917,7 +44925,7 @@ function initTracePipeline(config, resource, options) {
     pipelineState.tracerProvider = new import_sdk_trace_base.BasicTracerProvider({
       resource,
       spanProcessors: [
-        new CountingSpanProcessor(new StaticAttributesSpanProcessor(batchProcessor, projectAttributes.attributes))
+        new CountingSpanProcessor(new StaticAttributesSpanProcessor(batchProcessor, staticAttributes))
       ]
     });
     pipelineState.tracer = pipelineState.tracerProvider.getTracer(SCOPE_NAME, PROBE_VERSION);
@@ -44957,26 +44965,16 @@ var METRIC_NAMES = {
   durationBucket: "genai_call_duration_seconds_bucket",
   ttftSum: "genai_time_to_first_token_seconds_sum",
   ttftBucket: "genai_time_to_first_token_seconds_bucket",
-  tokenUsage: "genai_token_usage_count",
-  // 状态类指标：指标定义第 5 节只保留 CPU 与内存使用率
-  cpuUtilization: "agent_cpu_utilization_ratio",
-  memoryUtilization: "agent_memory_utilization_ratio",
-  // 探针自监控：只上报导出次数与导出失败次数两类计数
-  probeExportCount: "agentarts_probe_export_count",
-  probeExportFailure: "agentarts_probe_export_failure_count"
+  tokenUsage: "genai_token_usage_count"
 };
 var METRIC_DESCRIPTIONS = {
   [METRIC_NAMES.callCount]: "Number of GenAI calls in the current export interval",
   [METRIC_NAMES.callErrors]: "Number of failed GenAI calls in the current export interval",
   [METRIC_NAMES.durationSum]: "Total duration of GenAI calls in the current export interval",
   [METRIC_NAMES.durationBucket]: "Duration histogram buckets of GenAI calls in the current export interval",
-  [METRIC_NAMES.ttftSum]: "Total time to first token of streaming calls in the current export interval",
-  [METRIC_NAMES.ttftBucket]: "Time to first token histogram buckets of streaming calls in the current export interval",
-  [METRIC_NAMES.tokenUsage]: "LLM token usage in the current export interval",
-  [METRIC_NAMES.cpuUtilization]: "CPU utilization of the agent process, 0 to 1",
-  [METRIC_NAMES.memoryUtilization]: "Memory utilization of the agent process, 0 to 1",
-  [METRIC_NAMES.probeExportCount]: "Number of probe export calls completed in the current export interval",
-  [METRIC_NAMES.probeExportFailure]: "Number of probe export calls that failed after retries in the current export interval"
+  [METRIC_NAMES.ttftSum]: "Total time to first token of streaming LLM calls in the current export interval",
+  [METRIC_NAMES.ttftBucket]: "Time to first token histogram buckets of streaming LLM calls in the current export interval",
+  [METRIC_NAMES.tokenUsage]: "LLM token usage in the current export interval"
 };
 var CALL_DURATION_BUCKET_BOUNDARIES = [
   0.01,
@@ -45019,15 +45017,16 @@ var LABELS = {
   resourceType: "resource_type",
   userId: "user_id",
   conversationId: "conversation_id",
+  // IAM 项目 ID（AOM 的 projectid 头）
   projectId: "agentarts_project_id",
+  // 智能体项目 ID（span 属性 agentarts.project.id）
+  agentProjectId: "agentarts_agent_project_id",
   probeVersion: "probe_version",
   spanKind: "span_kind",
   modelName: "model_name",
   usageType: "usage_type",
   errorType: "error_type",
-  le: "le",
-  instance: "instance",
-  channel: "channel"
+  le: "le"
 };
 function formatLe(bound) {
   return String(bound);
@@ -45043,7 +45042,10 @@ function addBucketCount(counts, boundaries, value) {
   for (let i = index; i < counts.length; i++) counts[i] += 1;
 }
 function hasTtft(spanKind) {
-  return spanKind === "AGENT" || spanKind === "LLM";
+  return spanKind === "LLM";
+}
+function hasTokenUsage(spanKind) {
+  return spanKind === "LLM";
 }
 
 // src/metrics/aggregator.ts
@@ -45228,7 +45230,7 @@ var CallMetricsAggregator = class {
       series.ttftSum += ttft;
       addBucketCount(series.ttftBuckets, TTFT_BUCKET_BOUNDARIES, ttft);
     }
-    if (spanKind === "LLM") {
+    if (hasTokenUsage(spanKind)) {
       series.inputTokens += Math.round(safeNumber(event.inputTokens));
       series.outputTokens += Math.round(safeNumber(event.outputTokens));
     }
@@ -45315,6 +45317,7 @@ function seriesAttributes(common, identity) {
     [LABELS.userId]: identity.userId,
     [LABELS.conversationId]: identity.conversationId,
     [LABELS.projectId]: common.agentarts_project_id,
+    [LABELS.agentProjectId]: common.agentarts_agent_project_id,
     [LABELS.probeVersion]: common.probe_version,
     [LABELS.spanKind]: identity.spanKind,
     // model_name 只对 LLM 有值；其余类型按空值聚合
@@ -45365,7 +45368,7 @@ function pushSeriesPoints(points, common, identity, values) {
       valueType: INT
     });
   }
-  if (identity.spanKind === "LLM") {
+  if (hasTokenUsage(identity.spanKind)) {
     points.push({
       name: METRIC_NAMES.tokenUsage,
       value: values.inputTokens,
@@ -45419,35 +45422,6 @@ function heartbeatIdentities(base, userId) {
     userId
   }));
 }
-function buildStateMetrics(common, userId, instanceId, sample, startTime, endTime) {
-  const attrs = {
-    [LABELS.resourceId]: common.resource_id,
-    [LABELS.resourceType]: common.resource_type,
-    [LABELS.userId]: userId,
-    [LABELS.conversationId]: "",
-    [LABELS.projectId]: common.agentarts_project_id,
-    [LABELS.probeVersion]: common.probe_version,
-    [LABELS.instance]: instanceId
-  };
-  const points = [];
-  if (sample.cpuRatio !== null) {
-    points.push({
-      name: METRIC_NAMES.cpuUtilization,
-      value: sample.cpuRatio,
-      attributes: attrs,
-      valueType: DOUBLE
-    });
-  }
-  if (sample.memoryRatio !== null) {
-    points.push({
-      name: METRIC_NAMES.memoryUtilization,
-      value: sample.memoryRatio,
-      attributes: attrs,
-      valueType: DOUBLE
-    });
-  }
-  return groupGaugeMetrics(points, startTime, endTime);
-}
 function groupGaugeMetrics(points, startTime, endTime) {
   const grouped = /* @__PURE__ */ new Map();
   for (const point of points) {
@@ -45480,35 +45454,6 @@ function groupGaugeMetrics(points, startTime, endTime) {
   }
   return metrics2;
 }
-function buildProbeExportMetrics(common, userId, source, deltas, startTime, endTime) {
-  const points = [];
-  for (const channel of source.channels) {
-    const delta = deltas[channel] ?? { exports: 0, failures: 0 };
-    const attributes = {
-      [LABELS.resourceId]: common.resource_id,
-      [LABELS.resourceType]: common.resource_type,
-      [LABELS.userId]: userId,
-      [LABELS.conversationId]: "",
-      [LABELS.projectId]: common.agentarts_project_id,
-      [LABELS.probeVersion]: common.probe_version,
-      [LABELS.instance]: source.instanceId,
-      [LABELS.channel]: channel
-    };
-    points.push({
-      name: METRIC_NAMES.probeExportCount,
-      value: Math.max(0, Math.trunc(delta.exports)),
-      attributes,
-      valueType: INT
-    });
-    points.push({
-      name: METRIC_NAMES.probeExportFailure,
-      value: Math.max(0, Math.trunc(delta.failures)),
-      attributes,
-      valueType: INT
-    });
-  }
-  return groupGaugeMetrics(points, startTime, endTime);
-}
 var MAX_PENDING_WINDOWS = 50;
 var PERMANENT_REJECTION_REASON = "rejected by the backend (400); re-sending the same data cannot succeed";
 function isPermanentMetricRejection(error) {
@@ -45522,7 +45467,6 @@ var GenaiMetricProducer = class {
   }
   options;
   scope;
-  startedAt = nowHrTime();
   /** 等待补发的单元，按失败先后排列 */
   pending = [];
   resentWindows = 0;
@@ -45531,8 +45475,6 @@ var GenaiMetricProducer = class {
   issued = [];
   /** 最近一次丢弃待补发数据的原因 */
   discardReason = null;
-  /** 上一次采集时的探针导出累计值：用于计算本周期的增量 */
-  lastProbeCounters = null;
   /**
    * 已交给导出器、尚未得到结果（成功 / 放回）的补发块数。
    * 关闭时这些块若仍未发出即为丢失，discardPending 把它们一并计入丢弃数。
@@ -45592,7 +45534,7 @@ var GenaiMetricProducer = class {
   }
   /**
    * 采集阶段构造失败时保留已取走的窗口：补发时再由快照构造数据点。
-   * 由快照只能重建调用类指标（状态类与自监控指标是采集时构造的，不在快照里）；
+   * 由快照只能重建调用类指标（自监控指标是采集时构造的，不在快照里）；
    * 经 settleUnsent 保留的已构造数据块则原样补发。
    */
   settle(snapshot, ok) {
@@ -45641,7 +45583,7 @@ var GenaiMetricProducer = class {
         else if (unit.snapshot) chunks.push(this.buildSnapshotPayload(unit.snapshot));
       } catch (error) {
         failed += 1;
-        this.options.onStateError?.(error);
+        this.options.onAncillaryError?.(error);
       }
     }
     if (failed > 0) {
@@ -45672,22 +45614,6 @@ var GenaiMetricProducer = class {
       ]
     };
   }
-  /** 取走本周期的探针导出增量（导出次数 / 导出失败次数），并记下本次的累计值 */
-  takeProbeExportMetrics(source, startTime, endTime) {
-    const current = source.counters();
-    const previous = this.lastProbeCounters;
-    this.lastProbeCounters = current;
-    const deltas = {};
-    for (const channel of source.channels) {
-      const now = current[channel] ?? { ok: 0, fail: 0 };
-      const before = previous?.[channel] ?? { ok: 0, fail: 0 };
-      deltas[channel] = {
-        exports: now.ok + now.fail - (before.ok + before.fail),
-        failures: now.fail - before.fail
-      };
-    }
-    return buildProbeExportMetrics(this.options.commonLabels, this.options.userId, source, deltas, startTime, endTime);
-  }
   async collect() {
     const nowMs = (this.options.now ?? Date.now)();
     const endTime = millisToHrTime(nowMs);
@@ -45697,32 +45623,6 @@ var GenaiMetricProducer = class {
       const metrics2 = [];
       for (const window2 of windows) {
         metrics2.push(...buildWindowMetrics(window2, this.options.commonLabels, this.options.userId));
-      }
-      const rangeStart = windows.length > 0 ? windows[0].startTime : this.startedAt;
-      const state2 = this.options.state;
-      if (state2) {
-        try {
-          metrics2.push(
-            ...buildStateMetrics(
-              this.options.commonLabels,
-              this.options.userId,
-              state2.sampler.instanceId,
-              state2.sampler.sample(),
-              this.startedAt,
-              endTime
-            )
-          );
-        } catch (error) {
-          this.options.onStateError?.(error);
-        }
-      }
-      const probe = this.options.probeExport;
-      if (probe) {
-        try {
-          metrics2.push(...this.takeProbeExportMetrics(probe, rangeStart, endTime));
-        } catch (error) {
-          this.options.onStateError?.(error);
-        }
       }
       return {
         resourceMetrics: {
@@ -45742,59 +45642,6 @@ var GenaiMetricProducer = class {
   }
 };
 var EMPTY_RESOURCE = (0, import_resources.emptyResource)();
-
-// src/metrics/state.ts
-import * as os2 from "node:os";
-function clampRatio(value) {
-  if (!Number.isFinite(value)) return null;
-  return Math.min(1, Math.max(0, value));
-}
-var StateMetricsSampler = class {
-  constructor(scope = "system", startedAtMs = Date.now()) {
-    this.scope = scope;
-    this.startedAtMs = startedAtMs;
-    this.instanceId = `dsh-${process.pid}-${startedAtMs}`;
-  }
-  scope;
-  startedAtMs;
-  previous = null;
-  /** 本进程的实例标识：用于区分同一用户同时运行的多个 DSH 进程（如 desktop 与 web） */
-  instanceId;
-  /** 采样一次；两次采样之间取差分，首次采样回退为「自进程启动 / 自开机以来的平均值」 */
-  sample() {
-    const now = Date.now();
-    const cores = Math.max(1, os2.cpus().length || 1);
-    const usage = process.cpuUsage();
-    const processCpuUs = usage.user + usage.system;
-    let systemBusyMs = 0;
-    let systemTotalMs = 0;
-    if (this.scope === "system") {
-      for (const cpu of os2.cpus()) {
-        const t = cpu.times;
-        systemBusyMs += t.user + t.nice + t.sys + t.irq;
-        systemTotalMs += t.user + t.nice + t.sys + t.idle + t.irq;
-      }
-    }
-    const previous = this.previous;
-    this.previous = { timeMs: now, processCpuUs, systemBusyMs, systemTotalMs };
-    let cpuRatio;
-    if (this.scope === "system") {
-      cpuRatio = previous && now > previous.timeMs && systemTotalMs > previous.systemTotalMs ? (systemBusyMs - previous.systemBusyMs) / (systemTotalMs - previous.systemTotalMs) : systemTotalMs > 0 ? systemBusyMs / systemTotalMs : null;
-    } else {
-      const elapsedMs = previous && now > previous.timeMs ? now - previous.timeMs : Math.max(1, process.uptime() * 1e3);
-      const usedUs = previous ? processCpuUs - previous.processCpuUs : processCpuUs;
-      cpuRatio = usedUs / (elapsedMs * 1e3 * cores);
-    }
-    const totalBytes = os2.totalmem();
-    let memoryRatio;
-    if (this.scope === "system") {
-      memoryRatio = totalBytes > 0 ? (totalBytes - os2.freemem()) / totalBytes : null;
-    } else {
-      memoryRatio = totalBytes > 0 ? process.memoryUsage().rss / totalBytes : null;
-    }
-    return { cpuRatio: clampRatio(cpuRatio), memoryRatio: clampRatio(memoryRatio) };
-  }
-};
 
 // src/otel/metrics.ts
 function createResendingMetricExport(rawExport, maxExportDataPoints, producer, hooks, retryBackoffMs = EXPORT_RETRY_BACKOFF_MS) {
@@ -46400,14 +46247,14 @@ var AlignedPeriodicMetricReader = class extends import_sdk_metrics2.PeriodicExpo
     this.timer.unref?.();
   }
 };
-function initMetricsPipeline(config, resource, settings, options, apmEnabled) {
+function initMetricsPipeline(config, resource, settings, options) {
   try {
     const aomEndpoint = config.agentarts_agentops_aom_exporter_endpoint;
     const metricMetadata = new import_grpc_js2.Metadata();
     metricMetadata.set("authorization", `Bearer ${sanitizeHeaderValue(config.agentarts_agentops_aom_access_code)}`);
     metricMetadata.set("projectid", sanitizeHeaderValue(config.agentarts_project_id));
     metricMetadata.set("promid", sanitizeHeaderValue(config.agentarts_agentops_aom_prometheus_id));
-    const metricExporter = new import_exporter_metrics_otlp_grpc.OTLPMetricExporter({
+    const metricExporter = options.metricExporter ?? new import_exporter_metrics_otlp_grpc.OTLPMetricExporter({
       url: toGrpcUrl(aomEndpoint),
       metadata: metricMetadata,
       timeoutMillis: EXPORT_TIMEOUT_MS
@@ -46467,35 +46314,26 @@ function initMetricsPipeline(config, resource, settings, options, apmEnabled) {
       // 周期边界与上报周期对齐（UTC 整分），采集只取走已经结束的窗口
       windowIntervalMillis: exportIntervalMillis
     });
-    const sampler = new StateMetricsSampler(settings.stateScope);
     const producer = new GenaiMetricProducer({
       commonLabels: {
         resource_id: config.agent_resource_id ?? "",
         resource_type: config.resource_type || DEFAULT_RESOURCE_TYPE,
         agentarts_project_id: config.agentarts_project_id ?? "",
+        // 智能体项目 ID（选填 Label）：沙箱环境变量 AGENTARTS_AGENT_PROJECT_ID 优先，其次配置项；
+        // 与调用链通道写入 span 的 agentarts.project.id 取同一个值，两者都没有时按空值上报
+        agentarts_agent_project_id: resolveAgentProjectId(config).value,
         probe_version: PROBE_VERSION
       },
       userId: options.userId ?? "",
       aggregator: pipelineState.callMetrics,
       scope: { name: SCOPE_NAME, version: PROBE_VERSION },
-      // 状态类指标只有 CPU / 内存使用率，由采样器采样；instance 也取自采样器
-      state: settings.stateMetrics ? { sampler } : void 0,
-      onStateError: (error) => {
+      onAncillaryError: (error) => {
         noteObserverError(error);
-        logErrorLimited("state-metrics", "[agentarts-dsh] state metrics sampling failed (call metrics unaffected):", error);
-      },
-      // 探针自监控指标：本周期各通道的导出次数与导出失败次数（周期增量），经 AOM 通道上报；
-      // 只上报计数，成功率与缓冲水位不作为指标上报
-      probeExport: {
-        channels: apmEnabled ? ["trace", "metrics"] : ["metrics"],
-        counters: () => {
-          const { trace: trace2, metrics: metrics2 } = healthSnapshot().channels;
-          return {
-            trace: { ok: trace2.exportOk, fail: trace2.exportFail },
-            metrics: { ok: metrics2.exportOk, fail: metrics2.exportFail }
-          };
-        },
-        instanceId: sampler.instanceId
+        logErrorLimited(
+          "supplementary-metrics",
+          "[agentarts-dsh] supplementary metrics failed (call metrics unaffected):",
+          error
+        );
       }
     });
     pipeline.producer = producer;
@@ -46529,8 +46367,6 @@ function initMetricsPipeline(config, resource, settings, options, apmEnabled) {
       maxAttempts: EXPORT_MAX_ATTEMPTS,
       retryBackoffMs: EXPORT_RETRY_BACKOFF_MS,
       legacyMetrics: settings.legacyMetrics,
-      stateMetrics: settings.stateMetrics,
-      stateScope: settings.stateScope,
       maxConversationCardinality: settings.maxConversationCardinality,
       maxUserCardinality: settings.maxUserCardinality,
       maxSeriesPerWindow: settings.maxSeriesPerWindow,
@@ -47447,6 +47283,9 @@ function initOtel(config, options = {}) {
     resourceType: config.resource_type || DEFAULT_RESOURCE_TYPE,
     promId: config.agentarts_agentops_aom_prometheus_id,
     projectId: config.agentarts_project_id,
+    // 智能体项目 ID 只记录取值来源（沙箱环境变量 / 配置项），不记录取值：
+    // 沙箱注入的标识不落入本地日志
+    agentProjectIdSource: resolveAgentProjectId(config).source ?? "(not set)",
     export: {
       timeoutMs: EXPORT_TIMEOUT_MS,
       maxAttempts: EXPORT_MAX_ATTEMPTS,
@@ -47456,8 +47295,6 @@ function initOtel(config, options = {}) {
     metrics: {
       exportIntervalSeconds: settings.exportIntervalSeconds,
       legacyMetrics: settings.legacyMetrics,
-      stateMetrics: settings.stateMetrics,
-      stateScope: settings.stateScope,
       maxConversationCardinality: settings.maxConversationCardinality,
       maxUserCardinality: settings.maxUserCardinality,
       maxSeriesPerWindow: settings.maxSeriesPerWindow
@@ -47471,7 +47308,7 @@ function initOtel(config, options = {}) {
     resource_version: detectDshVersion()
   });
   if (apmEnabled) initTracePipeline(config, resource, options);
-  if (aomEnabled) initMetricsPipeline(config, resource, settings, options, apmEnabled);
+  if (aomEnabled) initMetricsPipeline(config, resource, settings, options);
   return token;
 }
 
@@ -47958,7 +47795,7 @@ var DshMetricsPlugin = class {
         dsh.logger.warn(`[agentarts-dsh] failed to stop the previous probe instance cleanly: ${String(error)}`);
       }
     }
-    const userId = config["user.id"] || os3.hostname();
+    const userId = config["user.id"] || os2.hostname();
     this.pipelineToken = initOtel(
       {
         ...config.otel,

@@ -15,9 +15,8 @@ import type {
   ResourceMetrics
 } from "@opentelemetry/sdk-metrics"
 import { emptyResource } from "@opentelemetry/resources"
-import { millisToHrTime, nowHrTime } from "./aggregator.js"
+import { millisToHrTime } from "./aggregator.js"
 import type { BaseLabelSet, SeriesAccumulator, WindowSnapshot } from "./aggregator.js"
-import type { StateMetricsSampler, StateSample } from "./state.js"
 import {
   CALL_DURATION_BUCKET_BOUNDARIES,
   INF_LE,
@@ -26,6 +25,7 @@ import {
   METRIC_NAMES,
   TTFT_BUCKET_BOUNDARIES,
   formatLe,
+  hasTokenUsage,
   hasTtft
 } from "./types.js"
 import type { CommonLabels, SpanKind } from "./types.js"
@@ -58,31 +58,10 @@ export interface SeriesValues {
   outputTokens: number
 }
 
-export interface StateMetricsSource {
-  /** 采样器（含口径与实例标识） */
-  sampler: StateMetricsSampler
-}
-
-/** 探针自身的上报通道 */
-export type ProbeChannel = "trace" | "metrics"
-
-/** 探针自身导出行为的计数：自监控指标的数据来源 */
-export interface ProbeExportCountersSource {
-  /** 本管线启用的上报通道（只为它们产出指标） */
-  channels: ProbeChannel[]
-  /**
-   * 每个通道自启动以来的累计值：ok 为成功的导出调用次数，
-   * fail 为重试耗尽后仍失败的导出调用次数
-   */
-  counters: () => Record<ProbeChannel, { ok: number; fail: number }>
-  /** 进程级实例标识：与状态类指标一致，区分同一用户同时运行的多个 DSH 进程 */
-  instanceId: string
-}
-
 export interface GenaiMetricProducerOptions {
   /** 进程内恒定的公共 Label */
   commonLabels: CommonLabels
-  /** 进程级用户标识：用于空闲心跳序列与状态类指标 */
+  /** 进程级用户标识：用于空闲心跳序列 */
   userId: string
   /** 调用类指标累加器：采集时取走应导出的窗口（对齐模式下为已经结束的窗口） */
   aggregator: {
@@ -90,12 +69,8 @@ export interface GenaiMetricProducerOptions {
     requestFinalWindow(): void
   }
   scope?: { name: string; version?: string }
-  /** 未提供时不上报状态类指标（CPU / 内存使用率） */
-  state?: StateMetricsSource
-  /** 状态类指标采样 / 构造失败时的回调（调用类指标不受影响，仍正常导出） */
-  onStateError?: (error: unknown) => void
-  /** 未提供时不上报探针自监控指标 */
-  probeExport?: ProbeExportCountersSource
+  /** 保留的窗口无法重建为补发数据时的回调（其余调用类指标不受影响，仍正常导出） */
+  onAncillaryError?: (error: unknown) => void
   /** 当前时刻（毫秒时间戳）的来源，默认取系统时间；测试时可注入固定时刻 */
   now?: () => number
 }
@@ -110,6 +85,7 @@ function seriesAttributes(common: CommonLabels, identity: SeriesIdentity): Attri
     [LABELS.userId]: identity.userId,
     [LABELS.conversationId]: identity.conversationId,
     [LABELS.projectId]: common.agentarts_project_id,
+    [LABELS.agentProjectId]: common.agentarts_agent_project_id,
     [LABELS.probeVersion]: common.probe_version,
     [LABELS.spanKind]: identity.spanKind,
     // model_name 只对 LLM 有值；其余类型按空值聚合
@@ -168,7 +144,8 @@ function pushSeriesPoints(
       valueType: INT
     })
   }
-  if (identity.spanKind === "LLM") {
+  // Token 指标：只有 LLM（本次调用的用量）
+  if (hasTokenUsage(identity.spanKind)) {
     points.push({
       name: METRIC_NAMES.tokenUsage,
       value: values.inputTokens,
@@ -250,50 +227,6 @@ export function heartbeatIdentities(base: BaseLabelSet[], userId: string): Serie
   }))
 }
 
-/**
- * 状态类指标：CPU 与内存使用率（指标定义第 5 节保留的两项），取采样时刻的当前值。
- *
- * 两者都是进程级的当前值，统一带 instance：同一用户同时运行多个 DSH 进程（如 desktop 与 web）时，
- * 各进程的序列由 instance 区分，不会相互覆盖——否则只剩最后一个上报进程的取值。
- * 使用率是比率，多进程时不对 instance 求和，按 resource_id 取各进程的最大值或平均值。
- */
-export function buildStateMetrics(
-  common: CommonLabels,
-  userId: string,
-  instanceId: string,
-  sample: StateSample,
-  startTime: HrTime,
-  endTime: HrTime
-): MetricData[] {
-  const attrs: Attributes = {
-    [LABELS.resourceId]: common.resource_id,
-    [LABELS.resourceType]: common.resource_type,
-    [LABELS.userId]: userId,
-    [LABELS.conversationId]: "",
-    [LABELS.projectId]: common.agentarts_project_id,
-    [LABELS.probeVersion]: common.probe_version,
-    [LABELS.instance]: instanceId
-  }
-  const points: MetricPoint[] = []
-  if (sample.cpuRatio !== null) {
-    points.push({
-      name: METRIC_NAMES.cpuUtilization,
-      value: sample.cpuRatio,
-      attributes: attrs,
-      valueType: DOUBLE
-    })
-  }
-  if (sample.memoryRatio !== null) {
-    points.push({
-      name: METRIC_NAMES.memoryUtilization,
-      value: sample.memoryRatio,
-      attributes: attrs,
-      valueType: DOUBLE
-    })
-  }
-  return groupGaugeMetrics(points, startTime, endTime)
-}
-
 /** 按指标名分组并组装成 GaugeMetricData；unit 留空，指标名原样落库 */
 export function groupGaugeMetrics(points: MetricPoint[], startTime: HrTime, endTime: HrTime): MetricData[] {
   const grouped = new Map<string, MetricPoint[]>()
@@ -326,50 +259,6 @@ export function groupGaugeMetrics(points: MetricPoint[], startTime: HrTime, endT
     metrics.push(data)
   }
   return metrics
-}
-
-/** 各通道在一个周期内的导出增量 */
-export type ProbeExportDeltas = Record<ProbeChannel, { exports: number; failures: number }>
-
-/**
- * 探针自监控指标：本周期内各通道的导出次数与导出失败次数（周期增量 Gauge）。
- * 只上报这两类计数；成功率与缓冲水位不上报，可在本机的 health.json 与日志摘要里查看。
- */
-export function buildProbeExportMetrics(
-  common: CommonLabels,
-  userId: string,
-  source: ProbeExportCountersSource,
-  deltas: ProbeExportDeltas,
-  startTime: HrTime,
-  endTime: HrTime
-): MetricData[] {
-  const points: MetricPoint[] = []
-  for (const channel of source.channels) {
-    const delta = deltas[channel] ?? { exports: 0, failures: 0 }
-    const attributes: Attributes = {
-      [LABELS.resourceId]: common.resource_id,
-      [LABELS.resourceType]: common.resource_type,
-      [LABELS.userId]: userId,
-      [LABELS.conversationId]: "",
-      [LABELS.projectId]: common.agentarts_project_id,
-      [LABELS.probeVersion]: common.probe_version,
-      [LABELS.instance]: source.instanceId,
-      [LABELS.channel]: channel
-    }
-    points.push({
-      name: METRIC_NAMES.probeExportCount,
-      value: Math.max(0, Math.trunc(delta.exports)),
-      attributes,
-      valueType: INT
-    })
-    points.push({
-      name: METRIC_NAMES.probeExportFailure,
-      value: Math.max(0, Math.trunc(delta.failures)),
-      attributes,
-      valueType: INT
-    })
-  }
-  return groupGaugeMetrics(points, startTime, endTime)
 }
 
 /** 等待补发的单元数上限：超过后整体丢弃并计数（连续长时间导出失败才会触发） */
@@ -411,7 +300,6 @@ interface PendingResend {
  */
 export class GenaiMetricProducer implements MetricProducer {
   private readonly scope: { name: string; version?: string }
-  private readonly startedAt = nowHrTime()
   /** 等待补发的单元，按失败先后排列 */
   private pending: PendingResend[] = []
   private resentWindows = 0
@@ -420,8 +308,6 @@ export class GenaiMetricProducer implements MetricProducer {
   private issued: WindowSnapshot[] = []
   /** 最近一次丢弃待补发数据的原因 */
   private discardReason: string | null = null
-  /** 上一次采集时的探针导出累计值：用于计算本周期的增量 */
-  private lastProbeCounters: Record<ProbeChannel, { ok: number; fail: number }> | null = null
   /**
    * 已交给导出器、尚未得到结果（成功 / 放回）的补发块数。
    * 关闭时这些块若仍未发出即为丢失，discardPending 把它们一并计入丢弃数。
@@ -495,7 +381,7 @@ export class GenaiMetricProducer implements MetricProducer {
 
   /**
    * 采集阶段构造失败时保留已取走的窗口：补发时再由快照构造数据点。
-   * 由快照只能重建调用类指标（状态类与自监控指标是采集时构造的，不在快照里）；
+   * 由快照只能重建调用类指标（自监控指标是采集时构造的，不在快照里）；
    * 经 settleUnsent 保留的已构造数据块则原样补发。
    */
   settle(snapshot: WindowSnapshot | null, ok: boolean): void {
@@ -550,7 +436,7 @@ export class GenaiMetricProducer implements MetricProducer {
         else if (unit.snapshot) chunks.push(this.buildSnapshotPayload(unit.snapshot))
       } catch (error) {
         failed += 1
-        this.options.onStateError?.(error)
+        this.options.onAncillaryError?.(error)
       }
     }
     if (failed > 0) {
@@ -584,27 +470,6 @@ export class GenaiMetricProducer implements MetricProducer {
     }
   }
 
-  /** 取走本周期的探针导出增量（导出次数 / 导出失败次数），并记下本次的累计值 */
-  private takeProbeExportMetrics(
-    source: ProbeExportCountersSource,
-    startTime: HrTime,
-    endTime: HrTime
-  ): MetricData[] {
-    const current = source.counters()
-    const previous = this.lastProbeCounters
-    this.lastProbeCounters = current
-    const deltas = {} as ProbeExportDeltas
-    for (const channel of source.channels) {
-      const now = current[channel] ?? { ok: 0, fail: 0 }
-      const before = previous?.[channel] ?? { ok: 0, fail: 0 }
-      deltas[channel] = {
-        exports: now.ok + now.fail - (before.ok + before.fail),
-        failures: now.fail - before.fail
-      }
-    }
-    return buildProbeExportMetrics(this.options.commonLabels, this.options.userId, source, deltas, startTime, endTime)
-  }
-
   async collect(): Promise<CollectionResult> {
     const nowMs = (this.options.now ?? Date.now)()
     const endTime = millisToHrTime(nowMs)
@@ -616,35 +481,6 @@ export class GenaiMetricProducer implements MetricProducer {
       const metrics: MetricData[] = []
       for (const window of windows) {
         metrics.push(...buildWindowMetrics(window, this.options.commonLabels, this.options.userId))
-      }
-      // 状态类与自监控指标是采集时刻的当前值 / 自上次采集以来的增量：时间范围从本次最早窗口的起点算起
-      const rangeStart = windows.length > 0 ? windows[0].startTime : this.startedAt
-      const state = this.options.state
-      if (state) {
-        try {
-          metrics.push(
-            ...buildStateMetrics(
-              this.options.commonLabels,
-              this.options.userId,
-              state.sampler.instanceId,
-              state.sampler.sample(),
-              this.startedAt,
-              endTime
-            )
-          )
-        } catch (error) {
-          // 状态类指标只是附加信息：采样或构造失败不能带走已取走的调用指标窗口
-          this.options.onStateError?.(error)
-        }
-      }
-      const probe = this.options.probeExport
-      if (probe) {
-        try {
-          metrics.push(...this.takeProbeExportMetrics(probe, rangeStart, endTime))
-        } catch (error) {
-          // 自监控指标同样只是附加信息：构造失败不能带走已取走的调用指标窗口
-          this.options.onStateError?.(error)
-        }
       }
       return {
         resourceMetrics: {

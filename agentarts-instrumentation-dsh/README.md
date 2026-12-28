@@ -78,14 +78,12 @@ DSH 运行时 ── session/created|event|disposed、llm/stream ──▶ coord
 
 - **指标**：LLM / 工具 / 步骤 / turn 每次结束都即时累计，每个上报周期（默认 60 秒，周期边界与 UTC 整分对齐）以**周期增量 Gauge** 导出
   `genai_call_count`、`genai_call_errors_count`（`error_type`）、`genai_call_duration_seconds_{sum,bucket}`、
-  `genai_time_to_first_token_seconds_{sum,bucket}`、`genai_token_usage_count`（`usage_type`），以及状态类指标
-  `agent_cpu_utilization_ratio`、`agent_memory_utilization_ratio`（带 `instance`，区分同一用户的多个 DSH 进程；
-  指标定义只保留这两项状态类指标）。
+  `genai_time_to_first_token_seconds_{sum,bucket}`（仅 LLM）、`genai_token_usage_count`（`usage_type`，仅 LLM；经确认 AGENT 不上报回合累计 Token）。
+  探针只上报这 7 个指标：不上报 CPU / 内存使用率等状态类指标（与 openjiuwen 保持一致），自身的导出次数与导出失败次数也只在
+  本机 `health.json` 与日志中查看（`agentarts_probe_export_*` 自监控指标已下线）。
   记忆数据面调用同样计入 `span_kind=MEMORY` 的序列（失败归 `memory_error`）。
-  探针自身的导出次数与导出失败次数也作为周期增量指标上报（`agentarts_probe_export_count`、
-  `agentarts_probe_export_failure_count`，按 `channel` 区分），用于对导出失败告警。
-  公共 Label 为 Span 属性的去点号投影（`resource_id`、`resource_type`、`user_id`、`conversation_id`、
-  `agentarts_project_id`、`probe_version`），并用 `span_kind` 区分 `AGENT` / `LLM` / `TOOL` / `STEP` / `MEMORY`。
+  公共 Label 为 Span 属性的去点号投影（`resource_id`、`resource_type`（缺省 `api`）、`user_id`、`conversation_id`、
+  `agentarts_project_id`（IAM 项目 ID）、`agentarts_agent_project_id`（智能体项目 ID，选填）、`probe_version`），并用 `span_kind` 区分 `AGENT` / `LLM` / `TOOL` / `STEP` / `MEMORY`。
   空闲周期只为 `genai_call_count` 上报值为 0 的心跳序列（区分「无数据」与「调用量为零」）；错误数、耗时、TTFT 与 Token 只在周期内出现对应调用时上报，
   不补 0。`conversation_id` / `user_id` 有基数上限。指标随 AOM 通道上报，
   完整口径、`error_type` 映射与配置见 [docs/指标上报说明.md](docs/指标上报说明.md)。
@@ -111,11 +109,15 @@ DSH 运行时 ── session/created|event|disposed、llm/stream ──▶ coord
 
 - `enabled`：总开关（false 时不采集）。
 - `otel.*`：APM / AOM 端点、认证信息与 AgentArts 控制台参数；`agentarts_agentops_otel_agent_apm_enable` 控制 trace 上报，
-  `agentarts_agentops_otel_agent_aom_enable` 控制指标上报（AOM 还需要接入码、Prometheus 实例 ID、`agentarts_project_id` 与 `agent_resource_id`）。
-- `metrics.*`：指标上报周期（边界与 UTC 整分对齐）、`conversation_id` / `user_id` 基数上限、状态类指标开关与 CPU / 内存口径（`stateScope` 默认 `system`，即整机）、
+  `agentarts_agentops_otel_agent_aom_enable` 控制指标上报（AOM 还需要接入码、Prometheus 实例 ID、`agentarts_project_id`（IAM 项目 ID）与 `agent_resource_id`；
+  `agentarts_agent_project_id`（智能体项目 ID）为选填，运行在 AgentArts 沙箱时由平台注入的环境变量 `AGENTARTS_AGENT_PROJECT_ID` 提供）。
+- `metrics.*`：指标上报周期（边界与 UTC 整分对齐）、`conversation_id` / `user_id` 基数上限、
   旧指标过渡期双发开关（`legacyMetrics`，默认关闭）。修改后需重启 DSH。
-- **升级注意**：已开启 AOM（指标）的用户升级后需补配 `agentarts_project_id` 与 `agent_resource_id`（均为必填），旧的累计型指标默认不再上报；
-  详见 [docs/接入指导.md](docs/接入指导.md) 的「从旧版本升级」。
+- **升级注意**：已开启 AOM（指标）的用户升级后需补配 `agentarts_project_id`（IAM 项目 ID）与 `agent_resource_id`（均为必填）；
+  `agentarts_agent_project_id`（智能体项目 ID）为选填，未配置时该 Label 按空值上报；
+  `resource_type` 的缺省值由 `agent` 改为 `api`，需要沿用旧取值的用户请显式配置 `otel.resource_type: "agent"`；
+  AGENT 不再产出 TTFT 指标（Token 仍只对 LLM 上报）；探针自监控指标 `agentarts_probe_export_*` 不再上报，依赖它的看板与告警需要移除；
+  旧的累计型指标默认不再上报；详见 [docs/接入指导.md](docs/接入指导.md) 的「从旧版本升级」。
 - `features.captureMessageContent`：是否采集消息内容（关闭后不上报 `gen_ai.input/output.messages`、工具参数/结果文本等）。配置脚本可直接切换：`-NoMessageContent` / `--no-message-content`（关闭）、`-CaptureMessageContent $true` / `--capture-message-content true`（开启）。关闭时 `skill` 工具仍会上报**仅含技能名**的参数，用于技能维度识别。
 - `features.debug`：开启后写 DEBUG 明细日志。
 - `features.logRetentionDays`：按天保留 `data/logs` 日志，超期自动删除（默认 14，`0` 关闭清理）。
@@ -132,7 +134,7 @@ DSH 运行时 ── session/created|event|disposed、llm/stream ──▶ coord
 
 探针的 DFX（可靠性、可观测性、安全、性能、兼容性、可测试性、可维护性、可运维性）逐项评估与证据见 [docs/probe-dfx-checklist.md](docs/probe-dfx-checklist.md)。
 
-**项目维度属性**：插件初始化时从运行沙箱的环境变量读取 `AGENT_VERSION`、`AGENTARTS_AGENT_PROJECT_ID`、`AGENTARTS_WORKSPACE_ID`、`AGENTARTS_USER_ID`、`AGENTARTS_CHANNEL_ID`，写入每一个上报 span 的 attributes（`agentarts.agent.version`、`agentarts.project.id`、`agentarts.workspace.id`、`agentarts.user.id`、`agentarts.channel.id`），根 span 与各级子 span 全部携带；未设置的变量不写空属性。配置项 `otel.agentarts_project_id` 另外写入 span 属性 `gen_ai.project.id`（指标 Label `agentarts_project_id` 对应的 span 属性），它与 `agentarts.project.id` 是两个独立属性，取值不一定相同。详见接入指导「项目维度属性」。
+**项目维度属性**：插件初始化时从运行沙箱的环境变量读取 `AGENT_VERSION`、`AGENTARTS_AGENT_PROJECT_ID`、`AGENTARTS_WORKSPACE_ID`、`AGENTARTS_USER_ID`、`AGENTARTS_CHANNEL_ID`，写入每一个上报 span 的 attributes（`agentarts.agent.version`、`agentarts.project.id`、`agentarts.workspace.id`、`agentarts.user.id`、`agentarts.channel.id`），根 span 与各级子 span 全部携带；未设置的变量不写空属性。其中 `agentarts.project.id` 是**智能体项目 ID**，沙箱未注入 `AGENTARTS_AGENT_PROJECT_ID` 时取配置项 `otel.agentarts_agent_project_id`，同时也是指标选填 Label `agentarts_agent_project_id` 的取值（两者都没有时该 Label 按空值上报）。配置项 `otel.agentarts_project_id`（**IAM 项目 ID**）另外写入 span 属性 `gen_ai.project.id`（指标 Label `agentarts_project_id` 对应的 span 属性），它与 `agentarts.project.id` 是两个独立属性，取值不同。详见接入指导「项目维度属性」。
 
 **版本兼容**：项目维度属性是 **1.0.2 之后的版本**才具备的能力，**1.0.2 及更早的已发布版本不携带 `agentarts.*` 属性**（即使沙箱已设置环境变量）。平台侧按项目维度过滤、聚合时须容忍这些属性缺失；旧版本插件的 span 可按 `service.name` / `gen_ai.resource.id` 归属资源，或按会话标识 `gen_ai.conversation.id` 过滤。插件日志中的 `project span attributes:` 行只记录已读到的属性键名与缺失的变量名，不记录环境变量的值。
 
@@ -162,7 +164,8 @@ npm run e2e        # 端到端冒烟：本地 OTLP gRPC 接收端 + 隔离 HOME 
 冒烟的第二轮按 AgentArts 平台注入运行沙箱的方式设置 5 个项目维度环境变量（`AGENT_VERSION`、`AGENTARTS_*`），
 断言每一个导出的 span（根 span 与各级子 span）都带 `agentarts.*` 属性且取值与环境变量一致、`agentarts.project.id`
 与配置项产生的 `gen_ai.project.id` 互不覆盖、AOM 的 `projectid` 头仍取自配置项、插件日志不记录环境变量的值；
-第一轮不注入这些变量，断言 span 上不出现 `agentarts.*` 属性。这覆盖的是「沙箱环境变量 → 项目维度属性」的
+两轮都断言每个指标数据点同时带 `agentarts_project_id`（IAM 项目 ID，必填）与 `agentarts_agent_project_id`（智能体项目 ID，选填）两个公共 Label（后者沙箱变量优先于配置项）；
+第一轮不注入这些变量，断言 span 上只出现由配置项回填的 `agentarts.project.id`。这覆盖的是「沙箱环境变量 → 项目维度属性」的
 本地产物级验证；真实沙箱中的验证步骤见接入指导「项目维度属性」。
 
 ## 隐私与数据外发（重要）
@@ -178,8 +181,8 @@ npm run e2e        # 端到端冒烟：本地 OTLP gRPC 接收端 + 隔离 HOME 
 | 工具调用 | `gen_ai.tool.call.arguments`、`gen_ai.tool.call.result` | 工具参数与返回结果原文 |
 | 设备标识 | `user.id` | 未配置时取主机名 |
 | 会话标识 | `gen_ai.session.id` | 会话 ID |
-| 项目维度标识 | `agentarts.user.id`、`agentarts.project.id`、`agentarts.workspace.id`、`agentarts.channel.id` | 来自沙箱环境变量 `AGENTARTS_*` 的用户/项目/工作空间/渠道标识（未设置则不上报） |
-| 指标 Label | `user_id`、`conversation_id` | 指标（AOM）同样携带用户标识与会话 ID；高基数，设有基数上限 |
+| 项目维度标识 | `agentarts.user.id`、`agentarts.project.id`、`agentarts.workspace.id`、`agentarts.channel.id` | 来自沙箱环境变量 `AGENTARTS_*` 的用户/项目/工作空间/渠道标识（未设置则不上报；`agentarts.project.id` 在沙箱未注入时取配置项 `otel.agentarts_agent_project_id`） |
+| 指标 Label | `user_id`、`conversation_id`、`agentarts_project_id`、`agentarts_agent_project_id` | 指标（AOM）同样携带用户标识与会话 ID（高基数，设有基数上限），以及 IAM 项目 ID 与智能体项目 ID |
 
 此外还会上报 span 结构、耗时、token 用量、模型名等运行指标——这些不含内容文本。
 关闭内容采集**不影响**指标：调用量、错误分类、耗时、TTFT、Token 用量与会话 ID、用户标识仍会作为指标上报。

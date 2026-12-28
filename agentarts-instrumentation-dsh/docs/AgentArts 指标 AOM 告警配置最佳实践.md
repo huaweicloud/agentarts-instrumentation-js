@@ -12,7 +12,7 @@ AOM 侧的操作与参数以[《创建AOM指标告警规则》](https://support.
 
 | 项目 | 要求 |
 |---|---|
-| 指标来源 | AgentArts 探针按周期上报的 `genai_call_count`、`genai_call_errors_count`、`genai_call_duration_seconds_*`、`genai_time_to_first_token_seconds_*`、`genai_token_usage_count`、`agent_cpu_utilization_ratio`、`agent_memory_utilization_ratio` |
+| 指标来源 | AgentArts 探针按周期上报的 `genai_call_count`、`genai_call_errors_count`、`genai_call_duration_seconds_*`、`genai_time_to_first_token_seconds_*`、`genai_token_usage_count`（CPU / 内存使用率等状态类指标不在其列） |
 | AOM 侧入口 | [AOM 2.0 控制台](https://console.huaweicloud.com/aom2) → 告警中心 > 告警规则（详见 1.1） |
 | 指标配置方式 | **语法模式（PromQL）**。本套告警几乎全是“分子/分母比值”“分位数”“样本数门槛”，交互模式无法表达 |
 | 承载指标的实例 | AOM 中名为 `AgentArts` 的 Prometheus 实例。AgentArts 接入观测后默认自动创建，创建规则时直接选择，**不要手工新建实例** |

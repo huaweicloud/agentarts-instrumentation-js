@@ -19,8 +19,12 @@ import {
   recordOversizeSpan
 } from "../health.js"
 import { PROBE_VERSION } from "../probe-version.generated.js"
-import { sanitizeHeaderValue } from "../config.js"
-import { resolveProjectSpanAttributesSafely, StaticAttributesSpanProcessor } from "../project-attributes.js"
+import { resolveAgentProjectId, sanitizeHeaderValue } from "../config.js"
+import {
+  PROJECT_ATTRIBUTE_ENV_KEYS,
+  resolveProjectSpanAttributesSafely,
+  StaticAttributesSpanProcessor
+} from "../project-attributes.js"
 import { ExportResendBuffer } from "../export-resend.js"
 import type { ResendBufferOptions } from "../export-resend.js"
 import {
@@ -430,10 +434,23 @@ export function initTracePipeline(config: AgentArtsOtelConfig, resource: Resourc
     const projectAttributes = resolveProjectSpanAttributesSafely(process.env, (error) => {
       logError("[agentarts-dsh] project span attributes resolution failed; spans are reported without them:", error)
     })
+    // 智能体项目 ID：沙箱未注入 AGENTARTS_AGENT_PROJECT_ID 时回退到配置项 otel.agentarts_agent_project_id，
+    // 使 span 属性 agentarts.project.id 与指标公共 Label agentarts_agent_project_id 取同一个值；
+    // 沙箱已注入时不覆盖（平台注入的值优先，与指标侧 resolveAgentProjectId 的顺序一致）
+    const agentProjectId = resolveAgentProjectId(config)
+    const configFallback: string[] = []
+    const staticAttributes: Record<string, string> = { ...projectAttributes.attributes }
+    const agentProjectKey = PROJECT_ATTRIBUTE_ENV_KEYS.AGENTARTS_AGENT_PROJECT_ID
+    if (!staticAttributes[agentProjectKey] && agentProjectId.source === "config") {
+      staticAttributes[agentProjectKey] = agentProjectId.value
+      configFallback.push(agentProjectKey)
+    }
     // 日志只记录已读到的属性键名与缺失的变量名，不记录环境变量的值
     //（用户/项目/工作空间/渠道标识不落入本地日志文件；属性值可在平台端 span 详情中核对）。
     log("[agentarts-dsh] project span attributes:", {
-      present: Object.keys(projectAttributes.attributes),
+      present: Object.keys(staticAttributes),
+      // 由配置项回填的属性键（沙箱未注入对应的环境变量）
+      configFallback,
       missingEnv: projectAttributes.missingEnv
     })
     const batchProcessor = new BatchSpanProcessor(traceExporter, {
@@ -448,7 +465,7 @@ export function initTracePipeline(config: AgentArtsOtelConfig, resource: Resourc
     pipelineState.tracerProvider = new BasicTracerProvider({
       resource,
       spanProcessors: [
-        new CountingSpanProcessor(new StaticAttributesSpanProcessor(batchProcessor, projectAttributes.attributes))
+        new CountingSpanProcessor(new StaticAttributesSpanProcessor(batchProcessor, staticAttributes))
       ]
     })
     pipelineState.tracer = pipelineState.tracerProvider.getTracer(SCOPE_NAME, PROBE_VERSION)

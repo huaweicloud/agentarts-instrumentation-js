@@ -357,6 +357,85 @@ test("initOtel 上报链路：环境变量未设置时 span 上不出现 agentar
   assert.deepEqual(agentartsKeys(spans[0]), [])
 })
 
+/** 配置了智能体项目 ID、但没有沙箱环境变量时的 APM 配置 */
+const APM_CONFIG_WITH_AGENT_PROJECT = { ...APM_CONFIG, agentarts_agent_project_id: "agent-project-from-config" }
+
+test("initOtel 上报链路：沙箱未注入 AGENTARTS_AGENT_PROJECT_ID 时，agentarts.project.id 回退到配置项，其余 agentarts.* 仍不出现", async () => {
+  const exporter = new CapturingSpanExporter()
+  await withEnv(CLEAR_SANDBOX_ENV, () => {
+    initOtel(APM_CONFIG_WITH_AGENT_PROJECT, { traceExporter: exporter })
+    const root = beginRootSpan(Date.now(), undefined, "agent-a")
+    assert.ok(root, "应创建 root span")
+    root!.span.end()
+  })
+  await shutdownOtel()
+
+  const spans = exporter.exported
+  assert.equal(spans.length, 1)
+  assert.equal(spans[0].attributes["agentarts.project.id"], "agent-project-from-config", "智能体项目 ID 来自配置项")
+  assert.deepEqual(agentartsKeys(spans[0]), ["agentarts.project.id"], "只有智能体项目 ID 可由配置回填，其余属性仍只来自沙箱变量")
+})
+
+test("initOtel 上报链路：沙箱注入了 AGENTARTS_AGENT_PROJECT_ID 时优先于配置项，日志只记录来源与键名", async () => {
+  const logsDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-project-attr-fallback-"))
+  const exporter = new CapturingSpanExporter()
+  try {
+    initLogger(logsDir, 0)
+    // 沙箱变量与配置项取值不同：span 上应是沙箱变量的值
+    await withEnv(SANDBOX_ENV, () => {
+      initOtel(APM_CONFIG_WITH_AGENT_PROJECT, { traceExporter: exporter })
+      const root = beginRootSpan(Date.now(), undefined, "agent-a")
+      assert.ok(root, "应创建 root span")
+      root!.span.end()
+    })
+    await shutdownOtel()
+    // 日志经 fs.promises.appendFile 异步落盘
+    await new Promise((resolve) => setTimeout(resolve, 200))
+
+    const root = exporter.exported.find((span) => span.name === "invoke_agent agent-a")
+    assert.ok(root, "应导出 root span")
+    assert.equal(root!.attributes["agentarts.project.id"], SANDBOX_ENV.AGENTARTS_AGENT_PROJECT_ID)
+
+    const logText = fs.readFileSync(path.join(logsDir, todayLogName()), "utf8")
+    const line = logText.split("\n").find((text) => text.includes("project span attributes:"))
+    assert.ok(line, "日志中应有 project span attributes 一行")
+    assert.ok(line!.includes('"configFallback":[]'), `沙箱已注入时不应有配置回填：${line}`)
+    assert.ok(logText.includes('"agentProjectIdSource":"sandbox"'), "初始化日志记录智能体项目 ID 的来源为沙箱变量")
+    // 智能体项目 ID 的取值（无论来自沙箱变量还是配置项）不写入日志
+    assert.equal(logText.includes(APM_CONFIG_WITH_AGENT_PROJECT.agentarts_agent_project_id), false, "日志不应包含配置项的取值")
+    for (const value of Object.values(SANDBOX_ENV)) {
+      assert.equal(logText.includes(value), false, `日志不应包含环境变量的值 ${value}`)
+    }
+  } finally {
+    fs.rmSync(logsDir, { recursive: true, force: true })
+  }
+})
+
+test("initOtel 上报链路：由配置项回填 agentarts.project.id 时，日志标记 configFallback 且不记录取值", async () => {
+  const logsDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-project-attr-fallback-"))
+  try {
+    initLogger(logsDir, 0)
+    await withEnv(CLEAR_SANDBOX_ENV, () => {
+      initOtel(APM_CONFIG_WITH_AGENT_PROJECT, { traceExporter: new CapturingSpanExporter() })
+      const root = beginRootSpan(Date.now(), undefined, "agent-a")
+      assert.ok(root, "应创建 root span")
+      root!.span.end()
+    })
+    await shutdownOtel()
+    await new Promise((resolve) => setTimeout(resolve, 200))
+
+    const logText = fs.readFileSync(path.join(logsDir, todayLogName()), "utf8")
+    const line = logText.split("\n").find((text) => text.includes("project span attributes:"))
+    assert.ok(line, "日志中应有 project span attributes 一行")
+    assert.ok(line!.includes('"configFallback":["agentarts.project.id"]'), `应标记由配置回填的属性键：${line}`)
+    assert.ok(line!.includes('"AGENTARTS_AGENT_PROJECT_ID"'), "沙箱变量未注入，仍列入 missingEnv")
+    assert.ok(logText.includes('"agentProjectIdSource":"config"'), "初始化日志记录智能体项目 ID 的来源为配置项")
+    assert.equal(logText.includes(APM_CONFIG_WITH_AGENT_PROJECT.agentarts_agent_project_id), false, "日志不应包含配置项的取值")
+  } finally {
+    fs.rmSync(logsDir, { recursive: true, force: true })
+  }
+})
+
 // ── 初始化日志不落变量值 ──
 
 function todayLogName() {

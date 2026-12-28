@@ -11,7 +11,10 @@
 //      memory.* 子 span 的挂靠层级（execute_tool / react step / 独立根 span）、属性与 MEMORY 指标。
 //   4. 再跑一遍「沙箱环境变量」场景：按 AgentArts 平台注入运行沙箱的方式设置 5 个项目维度
 //      环境变量（AGENT_VERSION、AGENTARTS_*），断言每一个导出的 span 都带 agentarts.* 属性、
-//      取值与环境变量一致、日志不记录变量值；第一轮不注入这些变量，断言 span 上不出现 agentarts.* 属性。
+//      取值与环境变量一致、日志不记录变量值；第一轮不注入这些变量，断言 span 上只出现由配置项
+//      回填的 agentarts.project.id（智能体项目 ID），其余 agentarts.* 属性不出现。
+//      两轮都断言每个指标数据点同时带两个公共 Label：agentarts_project_id（IAM 项目 ID，必填，来自配置项）
+//      与 agentarts_agent_project_id（智能体项目 ID：沙箱变量优先，其次配置项）。
 //      这是「沙箱环境变量 → 项目维度属性」在构建产物级（真实 gRPC 导出）上的验证；
 //      对真实沙箱与平台入库的验证仍需按接入指导手工完成一次。
 //
@@ -136,6 +139,7 @@ function runHarness(port, home, { projectEnv = {}, configJson } = {}) {
     agentarts_agentops_aom_access_code: "e2e-aom-access-code",
     agentarts_agentops_aom_prometheus_id: "prom-e2e",
     agentarts_project_id: "project-e2e",
+    agentarts_agent_project_id: "agent-project-e2e",
     agent_resource_id: "agent-e2e",
     exportIntervalSeconds: "10"
   }
@@ -443,10 +447,25 @@ function main() {
     if (traceAuth.length > 0 && traceAuth.every((value) => value && value[0] === "e2e-apm-token-000000"))
       ok("调用链请求携带 authentication metadata")
     else fail(`调用链请求的 authentication metadata 不符：${JSON.stringify(traceAuth)}`)
-    // 沙箱没有注入项目维度环境变量时：不写空属性，span 上不出现任何 agentarts.*
+    // 沙箱没有注入项目维度环境变量时：不写空属性，agentarts.* 里只有由配置项回填的
+    // agentarts.project.id（智能体项目 ID），其余属性不出现
     const withProjectAttrs = spans.filter((span) => projectAttributeKeys(span).length > 0)
-    if (spans.length > 0 && withProjectAttrs.length === 0) ok("未注入沙箱环境变量时 span 不带 agentarts.* 属性")
-    else fail(`未注入沙箱环境变量，却有 ${withProjectAttrs.length} 个 span 带了 agentarts.* 属性`)
+    const onlyAgentProjectFromConfig =
+      spans.length > 0 &&
+      spans.every(
+        (span) =>
+          projectAttributeKeys(span).join(",") === "agentarts.project.id" &&
+          span.attributes["agentarts.project.id"] === "agent-project-e2e"
+      )
+    if (onlyAgentProjectFromConfig)
+      ok("未注入沙箱环境变量时，span 上只有由配置项回填的 agentarts.project.id，其余 agentarts.* 属性不出现")
+    else
+      fail(
+        `未注入沙箱环境变量时 agentarts.* 属性不符：${withProjectAttrs
+          .slice(0, 3)
+          .map((span) => `${span.name}=${JSON.stringify(span.attributes["agentarts.project.id"])}/${projectAttributeKeys(span).join(",")}`)
+          .join(" | ")}`
+      )
 
     // 指标
     const points = metricRequests.flatMap((request) => decodeMetrics(request.bytes))
@@ -458,19 +477,26 @@ function main() {
       "genai_call_duration_seconds_sum",
       "genai_time_to_first_token_seconds_bucket",
       "genai_time_to_first_token_seconds_sum",
-      "genai_token_usage_count",
-      "agent_cpu_utilization_ratio",
-      "agent_memory_utilization_ratio"
+      "genai_token_usage_count"
     ]
     for (const name of expectedMetrics) {
       if (metricNames.includes(name)) ok(`指标 ${name}`)
       else fail(`缺少指标 ${name}`)
     }
-    // 指标定义第 5 节已移除的状态指标不再上报
-    const removedStateMetrics = ["agent_active_sessions", "agent_instances", "agent_network_io_bytes_interval"]
+    // 已移除的指标不再上报：CPU / 内存使用率为与 openjiuwen 保持一致而去掉；
+    // 探针自监控指标随 2026-12-28 的指标定义下线（只保留 7 个 genai_* 指标）
+    const removedStateMetrics = [
+      "agent_active_sessions",
+      "agent_instances",
+      "agent_network_io_bytes_interval",
+      "agent_cpu_utilization_ratio",
+      "agent_memory_utilization_ratio",
+      "agentarts_probe_export_count",
+      "agentarts_probe_export_failure_count"
+    ]
     const leaked = points.filter((point) => removedStateMetrics.includes(point.name))
-    if (leaked.length === 0) ok(`已从指标定义移除的状态指标不再上报（${removedStateMetrics.join(", ")}）`)
-    else fail(`仍在上报已从指标定义移除的状态指标：${leaked.map((point) => point.name).join(", ")}`)
+    if (leaked.length === 0) ok(`已移除的状态指标与探针自监控指标不再上报（${removedStateMetrics.join(", ")}）`)
+    else fail(`仍在上报已移除的指标：${leaked.map((point) => point.name).join(", ")}`)
     // 本轮对话没有失败调用：genai_call_errors_count 只在有失败时上报，空闲心跳也不为它补 0
     const errorPoints = points.filter((point) => point.name === "genai_call_errors_count")
     if (errorPoints.length === 0) ok("没有失败调用时不产出 genai_call_errors_count（心跳不补 0）")
@@ -519,10 +545,26 @@ function main() {
           ...new Set(paddedGenai.map((point) => point.name))
         ].join(", ")}`
       )
-    const tokens = points.filter((point) => point.name === "genai_token_usage_count" && point.attributes.conversation_id === "e2e-session")
-    const tokenTotal = Object.fromEntries(tokens.map((point) => [point.attributes.usage_type, point.value]))
-    if (tokenTotal.input === 15 && tokenTotal.output === 7) ok("genai_token_usage_count：input 15、output 7")
-    else fail(`genai_token_usage_count 不符：${JSON.stringify(tokenTotal)}`)
+    // Token：只对 LLM 上报本次调用的用量；经确认 AGENT 不上报回合累计 Token（避免与 LLM 重复计算）
+    const tokenPoints = (spanKind) =>
+      points.filter(
+        (point) =>
+          point.name === "genai_token_usage_count" &&
+          point.attributes.conversation_id === "e2e-session" &&
+          point.attributes.span_kind === spanKind
+      )
+    const tokensBy = (spanKind) => Object.fromEntries(tokenPoints(spanKind).map((point) => [point.attributes.usage_type, point.value]))
+    const llmTokens = tokensBy("LLM")
+    if (llmTokens.input === 15 && llmTokens.output === 7) ok("genai_token_usage_count{span_kind=LLM}：input 15、output 7")
+    else fail(`genai_token_usage_count{span_kind=LLM} 不符：${JSON.stringify(llmTokens)}`)
+    if (tokenPoints("AGENT").length === 0) ok("AGENT 不上报 Token（genai_token_usage_count 只有 span_kind=LLM）")
+    else fail(`AGENT 不应产出 Token 数据点，实际有 ${tokenPoints("AGENT").length} 个`)
+    // 按指标定义 AGENT 不产出 TTFT
+    const agentTtft = points.filter(
+      (point) => point.name.startsWith("genai_time_to_first_token") && point.attributes.span_kind === "AGENT"
+    )
+    if (agentTtft.length === 0) ok("AGENT 不产出 TTFT 指标")
+    else fail(`AGENT 不应产出 TTFT 指标，实际有 ${agentTtft.length} 个数据点`)
     const metricMeta = metricRequests[metricRequests.length - 1]?.metadata
     if (
       metricMeta &&
@@ -532,6 +574,8 @@ function main() {
     )
       ok("指标请求携带 authorization / projectid / promid metadata")
     else fail(`指标请求的 metadata 不符：${JSON.stringify(metricMeta)}`)
+    // IAM 项目 ID（必填）与智能体项目 ID（选填，此处由配置项提供）都是公共 Label：每一个数据点都要携带
+    assertProjectIdLabels(points, "project-e2e", "agent-project-e2e", "配置项提供")
 
     // health.json
     const healthPath = path.join(home, ".dsh", "plugins", "agentarts-instrumentation-dsh", "data", "health.json")
@@ -550,6 +594,10 @@ function main() {
     else fail("插件日志中出现了凭据明文")
     if (!logs.includes("e2e-memory-key")) ok("插件日志中没有出现 memory 数据面的鉴权头")
     else fail("插件日志中出现了 memory 数据面的鉴权头")
+    // 智能体项目 ID 的取值不写入日志，只记录来源
+    if (!logs.includes("agent-project-e2e") && logs.includes('"agentProjectIdSource":"config"'))
+      ok("插件日志只记录智能体项目 ID 的来源（config），不记录取值")
+    else fail("插件日志应记录 agentProjectIdSource=config，且不出现智能体项目 ID 的取值")
 
     // ── 沙箱环境变量 → 项目维度属性（第二轮，隔离 HOME，注入 5 个变量） ──────────
     const traceMark = traceRequests.length
@@ -558,9 +606,12 @@ function main() {
     homes.push(sandboxHome)
     // 配置项 agentarts_project_id 写在隔离 HOME 的 config.json 里，而不是同名环境变量；
     // 沙箱注入的 AGENTARTS_AGENT_PROJECT_ID 走环境变量，两者分开提供，下面分别断言各自生效。
+    // 配置项里也写一个不同的智能体项目 ID：断言沙箱变量优先于配置项
     const sandboxChild = await runHarness(receiver.port, sandboxHome, {
       projectEnv: SANDBOX_PROJECT_ENV,
-      configJson: { otel: { agentarts_project_id: "project-e2e" } }
+      configJson: {
+        otel: { agentarts_project_id: "project-e2e", agentarts_agent_project_id: "agent-project-from-config" }
+      }
     })
     if (sandboxChild.code !== 0) {
       fail(`沙箱场景子进程退出码 ${sandboxChild.code}${sandboxChild.signal ? `（信号 ${sandboxChild.signal}）` : ""}`)
@@ -605,6 +656,12 @@ function main() {
     if (sandboxMetricMeta && sandboxMetricMeta.projectid?.[0] === "project-e2e")
       ok("沙箱场景：AOM 请求的 projectid 取自配置项 agentarts_project_id，而不是沙箱环境变量")
     else fail(`沙箱场景的 AOM metadata 不符：${JSON.stringify(sandboxMetricMeta)}`)
+    assertProjectIdLabels(
+      metricRequests.slice(metricMark).flatMap((request) => decodeMetrics(request.bytes)),
+      "project-e2e",
+      SANDBOX_PROJECT_ENV.AGENTARTS_AGENT_PROJECT_ID,
+      "沙箱变量优先于配置项"
+    )
     // 日志只记录已读到的属性键名与缺失的变量名，不记录环境变量的值
     const sandboxLogs = readPluginLogs(sandboxHome)
     const attributeLine = sandboxLogs.split("\n").findLast((line) => line.includes("project span attributes:"))
@@ -619,6 +676,30 @@ function main() {
     const leakedValues = Object.values(SANDBOX_PROJECT_ENV).filter((value) => sandboxLogs.includes(value))
     if (leakedValues.length === 0) ok("插件日志没有出现沙箱环境变量的值")
     else fail(`插件日志中出现了沙箱环境变量的值：${leakedValues.join(", ")}`)
+    if (
+      attributeLine &&
+      attributeLine.includes('"configFallback":[]') &&
+      sandboxLogs.includes('"agentProjectIdSource":"sandbox"')
+    )
+      ok("沙箱场景：智能体项目 ID 的来源为沙箱变量，没有配置回填")
+    else fail(`沙箱场景的智能体项目 ID 来源不符：${attributeLine ?? "(没有 project span attributes 行)"}`)
+  }
+
+  /** 断言每个指标数据点都带两个公共 Label：agentarts_project_id（IAM 项目 ID，必填）与 agentarts_agent_project_id（智能体项目 ID，选填） */
+  function assertProjectIdLabels(points, iamProjectId, agentProjectId, scenario) {
+    const wrong = points.filter(
+      (point) =>
+        point.attributes.agentarts_project_id !== iamProjectId ||
+        point.attributes.agentarts_agent_project_id !== agentProjectId
+    )
+    if (points.length > 0 && wrong.length === 0)
+      ok(`${scenario}：每个指标数据点都带 agentarts_project_id=${iamProjectId} 与 agentarts_agent_project_id=${agentProjectId}`)
+    else
+      fail(
+        `${scenario}：${wrong.length}/${points.length} 个数据点的项目 ID Label 不符，例如 ${JSON.stringify(
+          wrong[0]?.attributes
+        )}`
+      )
   }
 }
 

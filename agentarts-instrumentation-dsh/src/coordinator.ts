@@ -149,10 +149,8 @@ interface TurnState {
   events: TurnEventRecord[]
   traceId: string
   ended: boolean
-    rootSpanHandle?: RootSpanHandle
-    /** turn 内第一个可见 token 的时刻（AGENT TTFT 起点） */
-    firstTokenMs: number | null
-    /** 已结束步骤的失败子调用（按发生顺序），第一个即 AGENT 级 error_type 的来源 */
+  rootSpanHandle?: RootSpanHandle
+  /** 已结束步骤的失败子调用（按发生顺序），第一个即 AGENT 级 error_type 的来源 */
   failures: FailureRecord[]
   /** 最近一次活动（turn / 步骤 / 工具 / LLM 开始）的时刻：多个会话同时活跃时据此判断 memory 调用属于谁 */
   lastActivityMs: number
@@ -731,7 +729,6 @@ export class DshTraceCoordinator {
       traceId,
       ended: false,
       rootSpanHandle,
-      firstTokenMs: null,
       failures: [],
       lastActivityMs: startTime
     }
@@ -878,7 +875,10 @@ export class DshTraceCoordinator {
     }
   }
 
-  /** turn 结束即产出 AGENT 指标事件（含 AGENT TTFT：turn 开始 → 首个可见 token） */
+  /**
+   * turn 结束即产出 AGENT 指标事件：调用量、错误量与耗时。
+   * 按指标定义 AGENT 不产出 TTFT；经确认 Token 也只对 LLM 上报，AGENT 不上报回合累计的 Token。
+   */
   private emitTurnMetric(turn: TurnState, reason: TurnEndReason, endTime: number) {
     const event: CallMetricEvent = {
       spanKind: "AGENT",
@@ -886,9 +886,6 @@ export class DshTraceCoordinator {
       userId: this.userId,
       durationSeconds: Math.max(0, endTime - turn.startTimeMs) / 1e3,
       errorType: this.turnErrorType(turn, reason)
-    }
-    if (turn.firstTokenMs !== null) {
-      event.ttftSeconds = Math.max(0, turn.firstTokenMs - turn.startTimeMs) / 1e3
     }
     this.emitMetric(event)
   }
@@ -1010,9 +1007,6 @@ export class DshTraceCoordinator {
         state.firstTokenMs = Date.now()
         state.lastTokenMs = state.firstTokenMs
         state.tokenCount = 1
-        // AGENT TTFT：turn 开始后首个可见 token（任意一次 LLM 调用产生）
-        const turn = this.sessions.get(String(state.options.sessionId))?.turn
-        if (turn && turn.firstTokenMs === null) turn.firstTokenMs = state.firstTokenMs
       } else {
         state.lastTokenMs = Date.now()
         state.tokenCount++

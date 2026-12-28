@@ -124,16 +124,19 @@ bash 版加 `trap ... EXIT`。
 3. **项目维度标识**：运行沙箱环境变量 `AGENTARTS_USER_ID`、`AGENTARTS_AGENT_PROJECT_ID`、
     `AGENTARTS_WORKSPACE_ID`、`AGENTARTS_CHANNEL_ID` 的值会作为 `agentarts.*` span 属性
     随每一个 span 上送。它们是平台注入的标识而非凭据；变量未设置时不上报对应属性。
-    这些值**不写入插件日志**（日志只有属性键名与缺失的变量名）；读取或写入失败时
+    沙箱未注入 `AGENTARTS_AGENT_PROJECT_ID` 时，`agentarts.project.id` 由配置项 `otel.agentarts_agent_project_id` 回填
+    （它同时是指标公共 Label `agentarts_agent_project_id` 的取值，随每一个指标数据点上送）。
+    这些值**不写入插件日志**（日志只有属性键名、缺失的变量名与取值来源）；读取或写入失败时
     退化为不上报这些属性并告警，不影响调用链上报。
-4. **进程资源指标**：状态类指标只上报 CPU / 内存使用率（口径为 `process` 时统计 DSH 进程自身），并带有进程级实例标识
-    （`instance`，形如 `dsh-<pid>-<启动时间>`，仅由进程号与启动时间组成，不含主机名等设备信息）。
+4. **进程与主机信息**：探针不上报 CPU / 内存等主机资源指标，也不再上报带进程级实例标识的探针自监控指标；
+   上报的指标只包含第 2、3 条列出的 Label。
 5. **凭据为明文文件**：未接入 Windows DPAPI / macOS Keychain 等系统密钥库。
     当前用"文件权限收紧"控制访问面。
 6. **TLS 未做证书 pinning**：使用系统根证书校验（grpc-js 默认），未固定证书。
     属常规做法；若部署环境要求 pinning 需另行实现。
-7. **指标通道的必填项**：`agentarts_project_id` 既是 AOM 的 `projectid` 头，也是指标
-    必填 Label；缺失时指标通道不启用（插件日志提示缺失项），不会带空项目 ID 上报。
+7. **指标通道的必填项**：`agentarts_project_id`（IAM 项目 ID）既是 AOM 的 `projectid` 头，也是指标
+    必填 Label，缺失时指标通道不启用（插件日志提示缺失项）。`agentarts_agent_project_id`（智能体项目 ID，取自沙箱环境变量 `AGENTARTS_AGENT_PROJECT_ID`
+    或配置项）是选填 Label：两者都没有时按空值上报，不影响指标通道启用。
 
 ## 复现本次审查
 

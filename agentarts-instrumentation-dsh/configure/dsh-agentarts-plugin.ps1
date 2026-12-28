@@ -20,7 +20,7 @@
   .\dsh-agentarts-plugin.ps1 -AgentId <id> `
     -Endpoint https://apm-access.<region>.myhuaweicloud.com -Token <token> `
     -AomEndpoint https://aom-access.<region>.myhuaweicloud.com `
-    -AomAccessCode <code> -AomPrometheusId <id> -ProjectId <project-id> `
+    -AomAccessCode <code> -AomPrometheusId <id> -ProjectId <iam-project-id> -AgentProjectId <agent-project-id> `
     -EnableAom -AgentName <name>
 
 .EXAMPLE
@@ -31,7 +31,7 @@
   $env:DSH_AGENTARTS_APM_TOKEN = "<token>"
   $env:DSH_AGENTARTS_AOM_ACCESS_CODE = "<code>"
   .\dsh-agentarts-plugin.ps1 -AgentId <id> -Endpoint <url> -AomEndpoint <url> `
-    -AomPrometheusId <id> -ProjectId <project-id> -EnableAom
+    -AomPrometheusId <id> -ProjectId <iam-project-id> -AgentProjectId <agent-project-id> -EnableAom
 #>
 param(
     # Subcommand (first positional argument; default: configure)
@@ -40,7 +40,7 @@ param(
     # AgentArts 业务参数（写入 config.json）
     [string]$AgentId,
     [string]$AgentName,
-    # 资源类型：agent（默认）/ deepseekharness / multiagents / workflow
+    # 资源类型：api（默认，代表第三方智能体上报）/ agent（旧版默认值）/ deepseekharness / multiagents / workflow
     [string]$ResourceType,
     [string]$UserId,
     [string]$Endpoint,
@@ -48,9 +48,11 @@ param(
     [string]$AomEndpoint,
     [string]$AomAccessCode,
     [string]$AomPrometheusId,
-    # 智能体项目 ID：AOM 的 projectid 头，也是指标必填公共 Label agentarts_project_id
+    # IAM 项目 ID：AOM 的 projectid 头，也是指标必填公共 Label agentarts_project_id
     [string]$ProjectId,
-    # 开启指标（AOM）上报；需同时提供 AOM 参数与项目 ID
+    # 智能体项目 ID：选填，指标公共 Label agentarts_agent_project_id（沙箱注入的 AGENTARTS_AGENT_PROJECT_ID 优先于此处）
+    [string]$AgentProjectId,
+    # 开启指标（AOM）上报；需同时提供 AOM 参数、IAM 项目 ID（-ProjectId）与智能体资源 ID（-AgentId）
     [switch]$EnableAom,
 
     # 子 agent trace 是否串联到父 trace：true / false（不传则保持现状）
@@ -115,11 +117,11 @@ if (!existed) {
     agent_name: '', 'user.id': '',
     features: { debug: false, captureMessageContent: true, linkSubagentTrace: true, logRetentionDays: 14, memory: { enabled: true } },
     otel: { agentarts_agentops_otel_agent_apm_enable: true, agentarts_agentops_otel_agent_aom_enable: false,
-      agent_resource_id: '', agentarts_project_id: '',
+      agent_resource_id: '', agentarts_project_id: '', agentarts_agent_project_id: '',
       agentarts_agentops_apm_token: '', agentarts_agentops_apm_exporter_endpoint: '',
       agentarts_agentops_aom_access_code: '', agentarts_agentops_aom_exporter_endpoint: '', agentarts_agentops_aom_prometheus_id: '' },
     metrics: { exportIntervalSeconds: 60, maxConversationCardinality: 10000, maxUserCardinality: 100,
-      legacyMetrics: false, stateMetrics: true, stateScope: 'system' }
+      legacyMetrics: false }
   }
   const merged = JSON.parse(JSON.stringify(defaults))
   deepMerge(merged, JSON.parse(JSON.stringify(updates)))
@@ -130,8 +132,10 @@ console.log('written: ' + configPath + ' (' + (existed ? 'merged' : 'generated')
 // 合并后复查：AOM 已开启但必填项缺失时告警（插件启动时指标通道不会启用）
 const mergedOtel = config.otel
 if (mergedOtel && mergedOtel.agentarts_agentops_otel_agent_aom_enable === true) {
+  // 智能体项目 ID（agentarts_agent_project_id）是选填 Label，不计入必填项
   const missing = ['agentarts_agentops_aom_exporter_endpoint', 'agentarts_agentops_aom_access_code',
-    'agentarts_agentops_aom_prometheus_id', 'agentarts_project_id', 'agent_resource_id'].filter((k) => !mergedOtel[k])
+    'agentarts_agentops_aom_prometheus_id', 'agentarts_project_id', 'agent_resource_id']
+    .filter((k) => !mergedOtel[k])
   if (missing.length) console.log('WARN: AOM (metrics) is enabled but missing: ' + missing.join(', ') +
     '; the metrics channel stays disabled until they are set')
 }
@@ -223,6 +227,7 @@ function Write-PluginConfig {
     foreach ($pair in @(
         @{ p = "AgentId"; k = "agent_resource_id" }, @{ p = "ResourceType"; k = "resource_type" },
         @{ p = "ProjectId"; k = "agentarts_project_id" },
+        @{ p = "AgentProjectId"; k = "agentarts_agent_project_id" },
         @{ p = "Token"; k = "agentarts_agentops_apm_token" },
         @{ p = "AomAccessCode"; k = "agentarts_agentops_aom_access_code" },
         @{ p = "AomPrometheusId"; k = "agentarts_agentops_aom_prometheus_id" }
@@ -295,6 +300,7 @@ function Invoke-Configure {
         }
     }
     if ($EnableAom -and -not $configExists) {
+        # 智能体项目 ID（-AgentProjectId）是选填项，不在此要求
         $missing = @(@("AomEndpoint", "AomAccessCode", "AomPrometheusId", "ProjectId") | Where-Object { -not (Get-Variable $_ -ValueOnly) })
         if ($missing.Count -gt 0) {
             Write-Err "-EnableAom requires: $($missing -join ', ')"
@@ -333,10 +339,12 @@ function Invoke-Status {
         if ($otel.agentarts_agentops_otel_agent_aom_enable -eq $true) {
             Write-Host ("AOM (metrics): on  endpoint={0}" -f $(if ($otel.agentarts_agentops_aom_exporter_endpoint) { $otel.agentarts_agentops_aom_exporter_endpoint } else { "(not set)" }))
             Write-Host ("access code  : {0}" -f $(if ($otel.agentarts_agentops_aom_access_code) { "(set, " + $otel.agentarts_agentops_aom_access_code.Length + " chars)" } else { "(not set)" }))
-            Write-Host ("project id   : {0}" -f $(if ($otel.agentarts_project_id) { "(set, " + $otel.agentarts_project_id.Length + " chars)" } else { "(not set)" }))
+            Write-Host ("iam project id   : {0}" -f $(if ($otel.agentarts_project_id) { "(set, " + $otel.agentarts_project_id.Length + " chars)" } else { "(not set)" }))
+            # 智能体项目 ID：配置项未设置时显示沙箱环境变量是否已注入（探针优先取沙箱变量）
+            Write-Host ("agent project id : {0}" -f $(if ($otel.agentarts_agent_project_id) { "(set, " + $otel.agentarts_agent_project_id.Length + " chars)" } elseif ($env:AGENTARTS_AGENT_PROJECT_ID) { "(from env AGENTARTS_AGENT_PROJECT_ID)" } else { "(not set)" }))
             $metrics = $cfg.metrics
             if ($metrics) {
-                Write-Host ("metrics      : interval={0}s scope={1} legacy={2} state={3}" -f $(if ($metrics.exportIntervalSeconds) { $metrics.exportIntervalSeconds } else { 60 }), $(if ($metrics.stateScope) { $metrics.stateScope } else { "system" }), $(if ($metrics.legacyMetrics -eq $true) { "on" } else { "off" }), $(if ($metrics.stateMetrics -eq $false) { "off" } else { "on" }))
+                Write-Host ("metrics      : interval={0}s legacy={1}" -f $(if ($metrics.exportIntervalSeconds) { $metrics.exportIntervalSeconds } else { 60 }), $(if ($metrics.legacyMetrics -eq $true) { "on" } else { "off" }))
             }
         }
     } else {
@@ -367,7 +375,7 @@ Usage:
   .\dsh-agentarts-plugin.ps1 -AgentId <id> `
       -Endpoint https://apm-access.<region>.myhuaweicloud.com -Token <token> `
       -AomEndpoint https://aom-access.<region>.myhuaweicloud.com `
-      -AomAccessCode <code> -AomPrometheusId <id> [options]
+      -AomAccessCode <code> -AomPrometheusId <id> -ProjectId <iam-project-id> -AgentProjectId <agent-project-id> [options]
       # no subcommand = configure
 
   .\dsh-agentarts-plugin.ps1 configure [same parameters]
@@ -384,15 +392,21 @@ Optional:
   -AomEndpoint <addr>    AOM OTLP gRPC endpoint (required for AOM)
   -AomAccessCode <code>  AOM access code (required for AOM)
   -AomPrometheusId <id>  AOM Prometheus instance ID (required for AOM)
-  -ProjectId <id>        AgentArts project ID (required for AOM; also the
-                         agentarts_project_id label on metrics and the
-                         gen_ai.project.id span attribute)
+  -ProjectId <id>        IAM project ID (required for AOM; also the
+                          agentarts_project_id label on metrics and the
+                          gen_ai.project.id span attribute)
+  -AgentProjectId <id>   AgentArts agent project ID (optional; also the
+                          agentarts_agent_project_id label on metrics and the
+                          agentarts.project.id span attribute). The sandbox-injected
+                          AGENTARTS_AGENT_PROJECT_ID, when present, takes
+                          precedence over this value; when neither is set the
+                          label is reported with an empty value.
   -EnableAom             Turn on metrics (AOM) reporting. Requires the AOM
-                         parameters, -ProjectId and -AgentId when config.json is new; when
+                          parameters, -ProjectId and -AgentId when config.json is new; when
                          merging into an existing config.json, a warning is printed
                          if any of them is still missing afterwards.
   -AgentName <name>      Agent name (gen_ai.agent.name)
-  -ResourceType <type>   Resource type: agent (default) | deepseekharness |
+  -ResourceType <type>   Resource type: api (default) | agent | deepseekharness |
                          multiagents | workflow
   -UserId <id>           User identifier (user.id; hostname when empty)
   -LinkSubagentTrace <true|false>       Link subagent traces to the parent trace

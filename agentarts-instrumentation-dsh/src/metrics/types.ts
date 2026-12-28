@@ -24,7 +24,7 @@ export type ErrorType = (typeof ERROR_TYPES)[number]
 export const USAGE_TYPES = ["input", "output"] as const
 export type UsageType = (typeof USAGE_TYPES)[number]
 
-/** 指标名原样落库，不做任何后缀处理 */
+/** 指标名原样落库，不做任何后缀处理（指标定义 2.1 的 7 个智能体观测指标；探针自身不再上报任何指标） */
 export const METRIC_NAMES = {
   callCount: "genai_call_count",
   callErrors: "genai_call_errors_count",
@@ -32,13 +32,7 @@ export const METRIC_NAMES = {
   durationBucket: "genai_call_duration_seconds_bucket",
   ttftSum: "genai_time_to_first_token_seconds_sum",
   ttftBucket: "genai_time_to_first_token_seconds_bucket",
-  tokenUsage: "genai_token_usage_count",
-  // 状态类指标：指标定义第 5 节只保留 CPU 与内存使用率
-  cpuUtilization: "agent_cpu_utilization_ratio",
-  memoryUtilization: "agent_memory_utilization_ratio",
-  // 探针自监控：只上报导出次数与导出失败次数两类计数
-  probeExportCount: "agentarts_probe_export_count",
-  probeExportFailure: "agentarts_probe_export_failure_count"
+  tokenUsage: "genai_token_usage_count"
 } as const
 
 /** 指标描述（随 MetricDescriptor 上报） */
@@ -47,15 +41,10 @@ export const METRIC_DESCRIPTIONS = {
   [METRIC_NAMES.callErrors]: "Number of failed GenAI calls in the current export interval",
   [METRIC_NAMES.durationSum]: "Total duration of GenAI calls in the current export interval",
   [METRIC_NAMES.durationBucket]: "Duration histogram buckets of GenAI calls in the current export interval",
-  [METRIC_NAMES.ttftSum]: "Total time to first token of streaming calls in the current export interval",
+  [METRIC_NAMES.ttftSum]: "Total time to first token of streaming LLM calls in the current export interval",
   [METRIC_NAMES.ttftBucket]:
-    "Time to first token histogram buckets of streaming calls in the current export interval",
-  [METRIC_NAMES.tokenUsage]: "LLM token usage in the current export interval",
-  [METRIC_NAMES.cpuUtilization]: "CPU utilization of the agent process, 0 to 1",
-  [METRIC_NAMES.memoryUtilization]: "Memory utilization of the agent process, 0 to 1",
-  [METRIC_NAMES.probeExportCount]: "Number of probe export calls completed in the current export interval",
-  [METRIC_NAMES.probeExportFailure]:
-    "Number of probe export calls that failed after retries in the current export interval"
+    "Time to first token histogram buckets of streaming LLM calls in the current export interval",
+  [METRIC_NAMES.tokenUsage]: "LLM token usage in the current export interval"
 } as const
 
 /**
@@ -82,26 +71,31 @@ export const LABELS = {
   resourceType: "resource_type",
   userId: "user_id",
   conversationId: "conversation_id",
+  // IAM 项目 ID（AOM 的 projectid 头）
   projectId: "agentarts_project_id",
+  // 智能体项目 ID（span 属性 agentarts.project.id）
+  agentProjectId: "agentarts_agent_project_id",
   probeVersion: "probe_version",
   spanKind: "span_kind",
   modelName: "model_name",
   usageType: "usage_type",
   errorType: "error_type",
-  le: "le",
-  instance: "instance",
-  channel: "channel"
+  le: "le"
 } as const
 
 /**
- * 公共 Label（6 个），对所有调用指标与状态指标默认添加。
- * resource_id / resource_type / agentarts_project_id / probe_version 在进程内恒定，
- * user_id / conversation_id 随调用变化，由事件携带。
+ * 公共 Label（7 个），对所有调用指标默认添加。
+ * 其中 probe_version 是探针的扩展 Label，指标定义 1.1 的公共 Label 为其余 6 个。
+ * resource_id / resource_type / agentarts_project_id / agentarts_agent_project_id / probe_version
+ * 在进程内恒定，user_id / conversation_id 随调用变化，由事件携带。
  */
 export interface CommonLabels {
   resource_id: string
   resource_type: string
+  /** IAM 项目 ID */
   agentarts_project_id: string
+  /** 智能体项目 ID（指标定义中的选填公共 Label；未配置时按空值上报） */
+  agentarts_agent_project_id: string
   probe_version: string
 }
 
@@ -118,11 +112,11 @@ export interface CallMetricEvent {
   userId: string
   /** 调用耗时（秒） */
   durationSeconds: number
-  /** 首 token 延迟（秒）；仅流式且实际观测到首 token 的调用携带 */
+  /** 首 token 延迟（秒）；仅 LLM 调用在流式且实际观测到首 token 时携带 */
   ttftSeconds?: number
   /** 失败分类；有值表示这是一次失败调用 */
   errorType?: ErrorType
-  /** 仅 LLM 调用携带 */
+  /** Token 用量：仅 LLM 调用携带本次调用的用量（input 含缓存读写 token，与 span 的 gen_ai.usage.* 同口径）；其余类型不携带 */
   inputTokens?: number
   outputTokens?: number
 }
@@ -149,7 +143,19 @@ export function addBucketCount(counts: number[], boundaries: readonly number[], 
   for (let i = index; i < counts.length; i++) counts[i] += 1
 }
 
-/** 该类型是否有 TTFT 指标：只有 AGENT 与 LLM 统计首 token 延迟 */
+/**
+ * 该类型是否有 TTFT 指标：按指标定义表 3，只有 LLM 统计首 token 延迟
+ *（AGENT 只产出调用量、错误量、耗时与 Token；其中 Token 经确认不由探针上报，见 hasTokenUsage）。
+ */
 export function hasTtft(spanKind: SpanKind): boolean {
-  return spanKind === "AGENT" || spanKind === "LLM"
+  return spanKind === "LLM"
+}
+
+/**
+ * 该类型是否有 Token 指标：只有 LLM 上报本次调用的 Token 用量。
+ * 指标定义表 3、表 4 把 AGENT 也列为产出 Token 的类型（回合累计值）；经确认探针不对 AGENT 上报，
+ * 避免 LLM 与 AGENT 的 Token 相加时重复计算。
+ */
+export function hasTokenUsage(spanKind: SpanKind): boolean {
+  return spanKind === "LLM"
 }

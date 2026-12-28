@@ -12,7 +12,7 @@
 import * as fs from "node:fs"
 import type { Counter, Gauge, Histogram, Tracer } from "@opentelemetry/api"
 import type { BasicTracerProvider, SpanExporter, SpanProcessor } from "@opentelemetry/sdk-trace-base"
-import type { MeterProvider } from "@opentelemetry/sdk-metrics"
+import type { MeterProvider, PushMetricExporter } from "@opentelemetry/sdk-metrics"
 import type { ExportResult } from "@opentelemetry/core"
 import { ExportResultCode } from "@opentelemetry/core"
 import type { CallMetricsAggregator } from "../metrics/aggregator.js"
@@ -39,7 +39,10 @@ import type { ChannelName, ProbeHealth } from "../health.js"
 export interface AgentArtsOtelConfig {
   agentarts_agentops_otel_agent_apm_enable?: boolean
   agentarts_agentops_otel_agent_aom_enable?: boolean
+  /** IAM 项目 ID：AOM 的 projectid 头、指标公共 Label agentarts_project_id */
   agentarts_project_id?: string
+  /** 智能体项目 ID：指标公共 Label agentarts_agent_project_id（沙箱环境变量 AGENTARTS_AGENT_PROJECT_ID 优先） */
+  agentarts_agent_project_id?: string
   agent_resource_id?: string
   resource_type?: string
   agentarts_agentops_apm_token?: string
@@ -59,6 +62,8 @@ export interface InitOtelOptions {
   healthFilePath?: string
   /** trace 导出器，缺省为 OTLP gRPC 导出器；测试可传入内存导出器以断言导出的 span */
   traceExporter?: SpanExporter
+  /** metric 导出器，缺省为 OTLP gRPC 导出器；测试可传入内存导出器以断言导出的数据点 */
+  metricExporter?: PushMetricExporter
 }
 
 export const SCOPE_NAME = "agentarts-instrumentation-dsh"

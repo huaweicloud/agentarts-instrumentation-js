@@ -1,6 +1,9 @@
 // 项目维度 span 属性：DSH SDK 从运行沙箱的环境变量读取 5 个值（Agent 版本、项目、
 // 工作空间、用户、接入渠道），写入上报的每一个 span——包括子 span 与非 HTTP span，
 // 供 AgentArts 平台按项目维度过滤、聚合 trace。
+// 其中 agentarts.project.id（智能体项目 ID）在沙箱未注入环境变量时由调用链通道用配置项
+// otel.agentarts_agent_project_id 回填（见 otel/trace.ts），与指标公共 Label
+// agentarts_agent_project_id 的取值保持一致。
 import type { Context } from "@opentelemetry/api"
 import type { ReadableSpan, Span, SpanProcessor } from "@opentelemetry/sdk-trace-base"
 import { logError } from "./logger.js"

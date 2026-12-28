@@ -44,6 +44,7 @@ function setup(maxExportDataPoints: number) {
     resource_id: "r1",
     resource_type: "agent",
     agentarts_project_id: "p1",
+    agentarts_agent_project_id: "ap1",
     probe_version: "1.0.2"
   }
   const producer = new GenaiMetricProducer({
@@ -219,12 +220,18 @@ test("无法重建的保留快照只丢弃自身：其余单元照常补发，�
   const poison = { startTime: [0, 0], endTime: [1, 0], series: [null], baseLabelSets: [] } as unknown as Parameters<
     GenaiMetricProducer["settle"]
   >[0]
-  const stateErrors: unknown[] = []
+  const ancillaryErrors: unknown[] = []
   const guarded = new GenaiMetricProducer({
-    commonLabels: { resource_id: "r1", resource_type: "agent", agentarts_project_id: "p1", probe_version: "1.0.2" },
+    commonLabels: {
+      resource_id: "r1",
+      resource_type: "agent",
+      agentarts_project_id: "p1",
+      agentarts_agent_project_id: "ap1",
+      probe_version: "1.0.2"
+    },
     userId: "u1",
     aggregator: new CallMetricsAggregator({}, millisToHrTime(0)),
-    onStateError: (error) => stateErrors.push(error)
+    onAncillaryError: (error) => ancillaryErrors.push(error)
   })
   guarded.settle(poison, false)
   guarded.settleUnsent(null, [payload(1)])
@@ -245,7 +252,7 @@ test("无法重建的保留快照只丢弃自身：其余单元照常补发，�
   assert.equal(guarded.droppedWindowCount, 1, "坏单元被丢弃并计数")
   assert.equal(guarded.lastDiscardReason, "a retained window could not be rebuilt for re-export")
   assert.equal(guarded.pendingWindowCount, 0, "坏单元不会留在队列里卡住后续周期")
-  assert.equal(stateErrors.length, 1)
+  assert.equal(ancillaryErrors.length, 1)
   assert.equal(sent.length, 0)
 })
 

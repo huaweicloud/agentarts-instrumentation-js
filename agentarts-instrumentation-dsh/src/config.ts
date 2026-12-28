@@ -35,13 +35,11 @@ const DEFAULT_CONFIG = {
   otel: undefined,
   // 指标（AOM）配置：周期增量 Gauge 的上报周期、基数上限与开关
   metrics: {
-    exportIntervalSeconds: 60, // 上报周期（秒），规范建议 30 或 60
+    exportIntervalSeconds: 60, // 上报周期（秒），规范建议统一为 60
     maxConversationCardinality: 10_000, // conversation_id 基数上限，超限归并为 other（0 表示不限制）
     maxUserCardinality: 100, // user_id 基数上限，同上
     maxSeriesPerWindow: 2000, // 单个上报周期内的序列总数上限，超限的新序列折叠到 other（0 表示不限制）
-    legacyMetrics: false, // 过渡期双发旧的累计型指标（gen_ai.* / gen_ai_*）
-    stateMetrics: true, // 上报状态类指标（CPU、内存使用率）
-    stateScope: "system" // CPU / 内存口径：system（整机，默认）| process（DSH 进程）
+    legacyMetrics: false // 过渡期双发旧的累计型指标（gen_ai.* / gen_ai_*）
   }
 }
 
@@ -74,13 +72,17 @@ export const KNOWN_METRICS_KEYS = [
   "maxConversationCardinality",
   "maxUserCardinality",
   "maxSeriesPerWindow",
-  "legacyMetrics",
-  "stateMetrics",
-  "stateScope"
+  "legacyMetrics"
 ] as const
 
+/**
+ * 已废弃的 metrics 键：探针不再上报 CPU / 内存使用率（与 openjiuwen 保持一致），
+ * 这两个键只为兼容旧配置而保留识别，出现时给出可删除的提示
+ */
+export const DEPRECATED_METRICS_KEYS = ["stateMetrics", "stateScope"] as const
+
 /** metrics 段的布尔键 */
-export const METRICS_BOOLEAN_KEYS = ["legacyMetrics", "stateMetrics"] as const
+export const METRICS_BOOLEAN_KEYS = ["legacyMetrics"] as const
 /** metrics 段的整数键及其取值范围 */
 export const METRICS_INTEGER_RANGES: Readonly<Record<string, { min: number; max: number }>> = {
   exportIntervalSeconds: { min: 10, max: 3600 },
@@ -88,14 +90,16 @@ export const METRICS_INTEGER_RANGES: Readonly<Record<string, { min: number; max:
   maxUserCardinality: { min: 0, max: 100_000 },
   maxSeriesPerWindow: { min: 0, max: 200_000 }
 }
-/** CPU / 内存口径的合法取值 */
-export const METRICS_STATE_SCOPES = ["process", "system"] as const
 
 export const KNOWN_OTEL_KEYS = [
   "agentarts_agentops_otel_agent_apm_enable",
   "agentarts_agentops_otel_agent_aom_enable",
   "agent_domain_id",
+  // IAM 项目 ID：AOM 的 gRPC projectid 头、指标公共 Label agentarts_project_id、span 属性 gen_ai.project.id
   "agentarts_project_id",
+  // 智能体项目 ID：指标公共 Label agentarts_agent_project_id、span 属性 agentarts.project.id
+  //（沙箱环境变量 AGENTARTS_AGENT_PROJECT_ID 优先，见 resolveAgentProjectId）
+  "agentarts_agent_project_id",
   "agent_resource_id",
   "resource_type",
   // 已废弃：资源版本改由运行中的 DSH 版本提供，此键仅为兼容旧配置而保留识别
@@ -128,11 +132,53 @@ export function sanitizeHeaderValue(value: unknown): string {
   return String(value ?? "").replace(/[\u0000-\u001f\u007f]/g, "")
 }
 
-// 资源类型默认 agent（平台通用取值），可在配置中通过 otel.resource_type 覆盖；
+/**
+ * 平台注入运行沙箱的智能体项目 ID 环境变量。
+ * 它与配置键 agentarts_agent_project_id 只差大小写：Windows 的环境块不区分大小写，
+ * 因此一律经 readEnvExact 按大小写精确匹配读取，不会与同名环境变量覆盖混淆。
+ */
+export const AGENT_PROJECT_ID_SANDBOX_ENV = "AGENTARTS_AGENT_PROJECT_ID"
+
+/** 智能体项目 ID 的取值来源 */
+export type AgentProjectIdSource = "sandbox" | "config"
+
+export interface AgentProjectIdResolution {
+  /** 去除首尾空白后的取值；两个来源都没有时为空串 */
+  value: string
+  /** 取值来源；没有取值时为 null */
+  source: AgentProjectIdSource | null
+}
+
+/**
+ * 解析智能体项目 ID：指标公共 Label agentarts_agent_project_id 与 span 属性 agentarts.project.id 的取值。
+ *
+ * 按以下顺序取第一个非空值：
+ *   1. 平台注入运行沙箱的环境变量 AGENTARTS_AGENT_PROJECT_ID；
+ *   2. 配置项 otel.agentarts_agent_project_id（配置加载时已被同名环境变量覆盖后的值）。
+ *
+ * 沙箱里运行的智能体以平台注入的值为准：它标识这次运行所属的智能体项目，也是 span 属性
+ * agentarts.project.id 的来源，两者取同一个值才能让指标与调用链按智能体项目互相关联；
+ * 沙箱之外（本地安装）没有该变量，由配置项提供。非字符串的配置值按缺失处理。
+ */
+export function resolveAgentProjectId(
+  otel: { agentarts_agent_project_id?: unknown } | undefined,
+  env: Readonly<Record<string, string | undefined>> = process.env
+): AgentProjectIdResolution {
+  const sandbox = readEnvExact(AGENT_PROJECT_ID_SANDBOX_ENV, env)
+  const sandboxValue = typeof sandbox === "string" ? sandbox.trim() : ""
+  if (sandboxValue) return { value: sandboxValue, source: "sandbox" }
+  const configured = otel?.agentarts_agent_project_id
+  const configValue = typeof configured === "string" ? configured.trim() : ""
+  if (configValue) return { value: configValue, source: "config" }
+  return { value: "", source: null }
+}
+
+// 资源类型默认 api（指标定义 1.1：上报资源类型，缺省为 api，代表第三方智能体上报），
+// 可在配置中通过 otel.resource_type 覆盖；agent 是 1.1.0 之前的默认值，仍可作为已知取值使用；
 // 需要标识新产品时填 deepseekharness —— 便于新旧版本共存。
-export const DEFAULT_RESOURCE_TYPE = "agent"
+export const DEFAULT_RESOURCE_TYPE = "api"
 /** 平台已知的资源类型取值（其余取值会给出告警，但不阻止运行） */
-export const KNOWN_RESOURCE_TYPES = ["agent", "deepseekharness", "multiagents", "workflow"] as const
+export const KNOWN_RESOURCE_TYPES = ["api", "agent", "deepseekharness", "multiagents", "workflow"] as const
 
 /**
  * 探测运行中的 DSH 版本，用于 resource_version。
@@ -426,12 +472,6 @@ export function applyDirectEnvOverrides(
         continue
       }
       metrics[key] = parsed
-    } else if (key === "stateScope") {
-      if (!(METRICS_STATE_SCOPES as readonly string[]).includes(raw.trim())) {
-        console.warn(`[agentarts-dsh] env stateScope expects process|system, got "${raw}"; ignored`)
-        continue
-      }
-      metrics[key] = raw.trim()
     } else {
       metrics[key] = raw
     }
@@ -453,8 +493,7 @@ const BOOLEAN_CONFIG_PATHS: ReadonlyArray<readonly [string, string]> = [
   ["features", "debug"],
   ["features", "captureMessageContent"],
   ["features", "linkSubagentTrace"],
-  ["metrics", "legacyMetrics"],
-  ["metrics", "stateMetrics"]
+  ["metrics", "legacyMetrics"]
 ]
 
 /**
@@ -569,6 +608,8 @@ export function resolveReportingState(config: Record<string, any> | undefined): 
   // - agentarts_project_id 既是 AOM 的 gRPC projectid 头，也是指标的必填公共 Label
   //   （agentarts_project_id），缺失时数据无法归属项目；
   // - agent_resource_id 是指标的必填公共 Label resource_id，缺失时数据无法按智能体资源聚合。
+  // 智能体项目 ID（agentarts_agent_project_id）是选填公共 Label，取自沙箱环境变量
+  // AGENTARTS_AGENT_PROJECT_ID 或配置项，缺失时按空值上报，不影响指标通道启用。
   const aomEnabled =
     aomWanted &&
     typeof otel.agentarts_agentops_aom_exporter_endpoint === "string" &&
@@ -596,8 +637,6 @@ export interface MetricsSettings {
   maxUserCardinality: number
   maxSeriesPerWindow: number
   legacyMetrics: boolean
-  stateMetrics: boolean
-  stateScope: (typeof METRICS_STATE_SCOPES)[number]
 }
 
 /**
@@ -618,15 +657,12 @@ export function resolveMetricsSettings(config: Record<string, any> | undefined):
     const value = raw[key]
     return typeof value === "boolean" ? value : (defaults[key as keyof typeof defaults] as boolean)
   }
-  const scope = raw.stateScope
   return {
     exportIntervalSeconds: integer("exportIntervalSeconds"),
     maxConversationCardinality: integer("maxConversationCardinality"),
     maxUserCardinality: integer("maxUserCardinality"),
     maxSeriesPerWindow: integer("maxSeriesPerWindow"),
-    legacyMetrics: bool("legacyMetrics"),
-    stateMetrics: bool("stateMetrics"),
-    stateScope: (METRICS_STATE_SCOPES as readonly string[]).includes(scope) ? scope : defaults.stateScope
+    legacyMetrics: bool("legacyMetrics")
   }
 }
 
@@ -823,7 +859,10 @@ export function validateConfig(config: Record<string, any>): ConfigIssue[] {
     if (typeof config.metrics !== "object" || config.metrics === null || Array.isArray(config.metrics)) {
       issues.push({ field: "metrics", message: `expected object, got ${typeof config.metrics}` })
     } else {
-      issues.push(...unknownKeyIssues("metrics", config.metrics, KNOWN_METRICS_KEYS))
+      // 已废弃的键仍按已知键识别（不报 unknown），下面单独给出可删除的提示
+      issues.push(
+        ...unknownKeyIssues("metrics", config.metrics, [...KNOWN_METRICS_KEYS, ...DEPRECATED_METRICS_KEYS])
+      )
       for (const key of METRICS_BOOLEAN_KEYS) {
         const value = config.metrics[key]
         if (value !== undefined && typeof value !== "boolean") {
@@ -840,12 +879,14 @@ export function validateConfig(config: Record<string, any>): ConfigIssue[] {
           })
         }
       }
-      const scope = config.metrics.stateScope
-      if (scope !== undefined && !(METRICS_STATE_SCOPES as readonly unknown[]).includes(scope)) {
-        issues.push({
-          field: "metrics.stateScope",
-          message: `expected ${METRICS_STATE_SCOPES.join(" | ")}, got ${JSON.stringify(scope)}; using the default`
-        })
+      // 已废弃的键：探针不再上报 CPU / 内存使用率，配置里写了也不会生效，提示用户删除
+      for (const key of DEPRECATED_METRICS_KEYS) {
+        if (config.metrics[key] !== undefined) {
+          issues.push({
+            field: `metrics.${key}`,
+            message: "ignored: the probe no longer reports CPU / memory utilization; you can remove this key"
+          })
+        }
       }
     }
   }
@@ -916,6 +957,7 @@ export function validateConfig(config: Record<string, any>): ConfigIssue[] {
     if (!otel.agentarts_agentops_aom_exporter_endpoint) missing.push("agentarts_agentops_aom_exporter_endpoint")
     if (!otel.agentarts_agentops_aom_prometheus_id) missing.push("agentarts_agentops_aom_prometheus_id")
     if (!otel.agentarts_project_id) missing.push("agentarts_project_id")
+    // 智能体项目 ID（agentarts_agent_project_id）是选填公共 Label：未配置时不告警，按空值上报
     // resource_id 是指标的必填公共 Label：开启 AOM 时必填，未配置时指标通道不会启用
     if (!otel.agent_resource_id) missing.push("agent_resource_id")
     if (missing.length > 0) {
