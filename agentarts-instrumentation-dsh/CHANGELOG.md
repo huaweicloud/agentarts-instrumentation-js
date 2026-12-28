@@ -70,8 +70,8 @@
   周期结束后才导出；采集定时器的抖动不再影响周期的时间范围，相邻周期不会重复计数或漏计。
   启动后的第一个周期从启动时刻算到下一个整分，关闭时的最终导出把最后一个未满的周期导出到关闭时刻。
 - **升级注意（1.1.0 候选版用户）**：为与 openjiuwen 保持一致，探针不再上报 CPU 与内存使用率
-  （`agent_cpu_utilization_ratio`、`agent_memory_utilization_ratio`），依赖这两项指标的看板与告警需要移除
-  （告警最佳实践中的 E1 / E2 资源水位告警对本探针不再适用）。`metrics.stateMetrics` 与 `metrics.stateScope` 随之废弃：
+  （`agent_cpu_utilization_ratio`、`agent_memory_utilization_ratio`），依赖这两项指标的看板与告警需要移除；
+  指标定义与告警配置最佳实践已同步去掉这两项。`metrics.stateMetrics` 与 `metrics.stateScope` 随之废弃：
   已有配置里保留这两个键不会报错，启动时只提示可以删除；同名环境变量不再读取；配置脚本不再写入它们。
   探针自监控指标的 `instance` 标签不变。
 - `metrics.maxConversationCardinality` 默认值由 `100` 提高到 `10000`：`conversation_id` 的基数上限过小，长时间运行的 DSH 进程里
@@ -276,6 +276,6 @@
 | 构建、单元测试、端到端冒烟 | ✅ | `npm run build`、`npm test`（337 个用例）、`npm run e2e`（60 项断言，含沙箱环境变量与记忆数据面调用场景） |
 | 真实 DSH 宿主：加载、热重载、关闭、双通道导出 | ✅ | 已在本机 DSH 上用真实的 APM / AOM 接入点验证（拆分 `otel-reporter.ts` 之前的代码）；拆分后的构建已通过单元测试与端到端冒烟，发布前需在真实宿主上回归一次 |
 | **AgentArts 运行沙箱：项目维度属性** | ⏳ 待验证 | 平台注入沙箱的 5 个环境变量是否出现在 DSH 进程环境里、上报的 span 是否带 `agentarts.*` 属性。目前只用模拟的环境变量做过产物级验证（`npm run e2e` 的沙箱场景）与真实宿主验证。验证步骤见接入指导「项目维度属性 → 在沙箱中验证」 |
-| **记忆观测：真实记忆插件 + 平台联调** | ⏳ 待验证 | 目前只用本地仿记忆数据面（`npm run e2e` 的三次 memory 调用）与单元测试验证；尚未与真实的 `dsh-agentarts-memory` 插件、AgentArts memory 数据面和 APM / AOM 平台联调。验证步骤见接入指导「记忆观测联调验证」 |
+| **记忆观测：真实记忆插件 + 平台联调** | ✅（2026-12-26 ~ 2026-12-28） | 使用真实的 `dsh-agentarts-memory` 插件（`recall.mode: auto`）、AgentArts memory 数据面与 APM / AOM 平台，在 DSH 0.3.0-rc.5 上完成联调（12 月 26 日首轮使用 rc.3 发布前的分支构建，12 月 28 日使用 1.1.0-rc.3）。工具触发的检索（`memory.search_memories`）与保存（`memory.create_memory_session` / `memory.add_messages`）挂在对应的 `execute_tool` 之下；recall 的 `memory.*` 直接挂在根 span `invoke_agent` 之下、排在第一个 `react step` 之前（记忆插件的 recall 在 `agent/pre-step` 钩子内执行并等待结果，该钩子先于 DSH 的 `step/start`）；API Key 无效时（数据面返回 403）memory span 带 `gen_ai.memory.error.type=HTTP_403` 且只标记自身，所在工具 / 步骤 / 根 span 不受影响；`features.memory.enabled=false` 热生效后记忆插件照常工作，不再产生 `memory.*` span 与 `MEMORY` 指标。探针上报的指标全部到达 AOM 的 `AgentArts` 实例，按会话的 `genai_call_count{span_kind="MEMORY"}` 与调用链中的 memory span 条数一致，空闲心跳为 0，失败调用计入 `genai_call_errors_count{span_kind="MEMORY", error_type="memory_error"}`。尚未在真实环境验证：同一会话内重复保存时 `memory.create_memory_session` 的状态码及其后的会话读回（`memory.http`）、capture 推送（会话销毁后的独立根 span）。验证步骤见接入指导「记忆观测联调验证」 |
 
 沙箱验证通过后确定版本号并发布，再把本节的验证状态改为已完成。

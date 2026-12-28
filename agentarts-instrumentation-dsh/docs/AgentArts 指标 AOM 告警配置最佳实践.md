@@ -12,7 +12,7 @@ AOM 侧的操作与参数以[《创建AOM指标告警规则》](https://support.
 
 | 项目 | 要求 |
 |---|---|
-| 指标来源 | AgentArts 探针按周期上报的 `genai_call_count`、`genai_call_errors_count`、`genai_call_duration_seconds_*`、`genai_time_to_first_token_seconds_*`、`genai_token_usage_count`（CPU / 内存使用率等状态类指标不在其列，见 4.6 的说明） |
+| 指标来源 | AgentArts 探针按周期上报的 `genai_call_count`、`genai_call_errors_count`、`genai_call_duration_seconds_*`、`genai_time_to_first_token_seconds_*`、`genai_token_usage_count`（CPU / 内存使用率等状态类指标不在其列） |
 | AOM 侧入口 | [AOM 2.0 控制台](https://console.huaweicloud.com/aom2) → 告警中心 > 告警规则（详见 1.1） |
 | 指标配置方式 | **语法模式（PromQL）**。本套告警几乎全是“分子/分母比值”“分位数”“样本数门槛”，交互模式无法表达 |
 | 承载指标的实例 | AOM 中名为 `AgentArts` 的 Prometheus 实例。AgentArts 接入观测后默认自动创建，创建规则时直接选择，**不要手工新建实例** |
@@ -140,24 +140,9 @@ AOM 支持 15/30 秒的固定间隔检查，但**告警时效的下限由指标�
 
 | 编号 | 告警项 | 指标 | 窗口 | 级别 | 持续时间 | 说明 |
 |---|---|---|---|---|---|---|
-| A1 | 数据导出持续失败 | `agentarts_probe_export_failure_count` | 5 分钟 | 紧急 | 2 分钟 | 重试耗尽即数据丢失 |
-| A2 | 全链路零调用（可选） | `genai_call_count` | 30 分钟 | 次要 | 30 分钟 | 仅 7×24 生产智能体启用；空闲型智能体不要配 |
+| A1 | 全链路零调用（可选） | `genai_call_count` | 30 分钟 | 次要 | 30 分钟 | 仅 7×24 生产智能体启用；空闲型智能体不要配 |
 
-**A1 数据导出持续失败**
-
-```promql
-sum by (resource_id, channel) (
-  sum_over_time(
-    agentarts_probe_export_failure_count{
-      resource_id="<agent-resource-id>"
-    }[5m]
-  )
-) > 0
-```
-
-失败计数保留 `channel`，通知里能直接看出是调用链还是指标通道；窗口内出现重试耗尽的失败即视为数据丢失，需以探针本地缓冲为准核对补发。
-
-**A2 全链路零调用（可选）**
+**A1 全链路零调用（可选）**
 
 ```promql
 sum by (resource_id) (
@@ -500,33 +485,7 @@ sum by (resource_id) (
 
 `500000000` 按实际预算替换。要得到自然日累计，用 AOM 仪表盘的“整点时间”窗口，或按天导出后计算；不要把这个规则命名成“自然日”。
 
-### 4.6 P4 资源水位（可选）
-
-> DSH 探针（`agentarts-instrumentation-dsh`）为与 openjiuwen 保持一致，不再上报 `agent_cpu_utilization_ratio` 与
-> `agent_memory_utilization_ratio`。下面两条规则对 DSH 探针不适用，只适用于仍上报这两项指标的探针。
-
-| 编号 | 告警项 | 起步阈值 | 级别 | 持续时间 |
-|---|---|---|---|---|
-| E1 | CPU 使用率过高 | 10 分钟最大值 > 0.85 | 提示 | 10 分钟 |
-| E2 | 内存使用率过高 | 10 分钟最大值 > 0.90 | 提示 | 10 分钟 |
-
-**E1 CPU**
-
-```promql
-max by (resource_id) (
-  max_over_time(
-    agent_cpu_utilization_ratio{
-      resource_id="<agent-resource-id>"
-    }[10m]
-  )
-) > 0.85
-```
-
-E2 把指标换成 `agent_memory_utilization_ratio`，阈值 `0.90`。
-
-前提：智能体不是以容器方式运行。若每个会话就是一个容器沙箱，CPU/内存直接用容器或 cgroup 指标，探针这套比率指标可以整体停用，避免两套口径。
-
-### 4.7 一个建议不做的告警
+### 4.6 一个建议不做的告警
 
 **不要按会话或用户配置告警**（`by (conversation_id)` / `by (user_id)`）。每新增一个会话就新增一条时间序列，规则会变成“每次会话一个告警实例”，既噪声大又可能触碰 3000 条规则与序列基数上限。会话级异常用看板下钻排查，不进入告警通道。
 

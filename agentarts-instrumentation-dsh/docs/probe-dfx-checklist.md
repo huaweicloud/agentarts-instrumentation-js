@@ -280,6 +280,12 @@ npm run e2e     # 本地 OTLP 接收端 + 隔离子进程的端到端冒烟
 协调器按活动上下文挂靠，`features.memory.enabled` 开关（默认开启、热生效、卸载还原），`MEMORY` 心跳登记；配置脚本新增
 `-MemoryEnabled` / `--memory-enabled`。单测覆盖映射表逐行、非 memory 请求零影响透传、属性逐项、限长与开关、错误分类、
 挂靠优先级（含 capture 独立根）、dispose 后 fetch 还原；`npm run e2e` 增加三次 memory 调用（工具执行中 / 步骤内 / 会话销毁后）的断言。
-与真实记忆插件、AgentArts 平台的联调尚未完成，步骤见接入指导「记忆观测联调验证」。
+与真实记忆插件、AgentArts 平台的联调已完成（2026-12-26 ~ 2026-12-28：`dsh-agentarts-memory` + AgentArts memory 数据面 +
+APM / AOM，DSH 0.3.0-rc.5，探针 1.1.0-rc.3）：工具触发的检索 / 保存、recall（挂在根 span `invoke_agent` 之下）、
+数据面调用失败（HTTP 403，只标记 memory span 自身）、`features.memory.enabled` 关闭（记忆插件照常工作，不再产生
+`memory.*` span 与 `MEMORY` 指标），在探针日志、APM 调用链与 AOM 指标三处结果一致；AOM 侧按会话的
+`genai_call_count{span_kind="MEMORY"}` 与 memory span 条数相同，空闲心跳为 0，失败调用计入
+`genai_call_errors_count{span_kind="MEMORY", error_type="memory_error"}`。尚未在真实环境验证：同一会话内重复保存、
+capture 推送。步骤见接入指导「记忆观测联调验证」。
 
 本次提交：`tsc` 与 esbuild 构建通过，`dist/plugin.mjs` 已重新构建；全量 337 个单元测试通过，`npm run e2e` 通过。
