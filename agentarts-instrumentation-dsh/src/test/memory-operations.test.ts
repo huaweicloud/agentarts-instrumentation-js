@@ -104,7 +104,10 @@ test("错误分类：超时 / 取消 / 网络错误 / HTTP 状态码", () => {
   assert.equal(memoryErrorCode(undefined, 503), "HTTP_503")
   assert.equal(memoryErrorCode(undefined, 302), "HTTP_302", "非 2xx 的重定向同样按状态码记录")
   assert.equal(memoryErrorCode(undefined, undefined), undefined, "没有状态码也没有错误：不算失败")
-  assert.equal(memoryErrorCode(timeout, 200), undefined, "有 2xx 状态码时以状态码为准")
+  assert.equal(memoryErrorCode(timeout, 200), "TIMEOUT", "响应头已到 2xx、但正文阶段调用方超时：按实际错误归类，不按 2xx 判成功")
+  assert.equal(memoryErrorCode(aborted, 200), "ABORTED", "正文阶段调用方主动取消：归 ABORTED（不计入错误）")
+  assert.equal(memoryErrorCode(refused, 200), "NETWORK_ERROR", "响应头已到但响应流中断：归网络错误")
+  assert.equal(memoryErrorCode(timeout, 503), "HTTP_503", "非 2xx 时仍以状态码为准")
   assert.equal(memoryErrorCode(undefined, NaN), "HTTP_ERROR")
 
   // 请求被取消时以 AbortSignal 为准（调用方可以自定义 abort 的 reason）

@@ -163,11 +163,13 @@ export type MemoryErrorCode = "TIMEOUT" | "ABORTED" | "NETWORK_ERROR" | `HTTP_${
 /**
  * 把 fetch 的失败归入分类码。
  *
+ * - 响应头已到（2xx）但正文阶段失败（调用方取消了请求、响应流中断）：fetch 补丁会同时给出状态码与
+ *   error，业务侧同样没有拿到完整正文，按失败归类（见下两条），不按 2xx 判成功
+ * - HTTP 非 2xx 状态 → HTTP_<status>
  * - 请求被 AbortSignal 取消时以信号为准：AbortSignal.timeout()（reason 为 TimeoutError）→ TIMEOUT；
  *   其余取消（含调用方自定义 reason）→ ABORTED（不计入错误，与 LLM 一致）
  * - 没有信号时按错误形态判断：TimeoutError → TIMEOUT；AbortError → ABORTED
  * - 其余拒绝（连接失败、DNS 解析失败、TLS 错误、响应流中断等）→ NETWORK_ERROR
- * - HTTP 非 2xx 状态 → HTTP_<status>
  */
 export function memoryErrorCode(
   error: unknown,
@@ -175,8 +177,11 @@ export function memoryErrorCode(
   signal?: { aborted?: boolean; reason?: unknown } | null
 ): MemoryErrorCode | undefined {
   if (statusCode !== undefined) {
-    if (statusCode >= 200 && statusCode < 300) return undefined
-    return Number.isInteger(statusCode) ? `HTTP_${statusCode}` : "HTTP_ERROR"
+    const bodyPhaseFailure = error !== undefined && error !== null && statusCode >= 200 && statusCode < 300
+    if (!bodyPhaseFailure) {
+      if (statusCode >= 200 && statusCode < 300) return undefined
+      return Number.isInteger(statusCode) ? `HTTP_${statusCode}` : "HTTP_ERROR"
+    }
   }
   if (signal?.aborted === true) {
     return (signal.reason as { name?: unknown } | null | undefined)?.name === "TimeoutError" ? "TIMEOUT" : "ABORTED"

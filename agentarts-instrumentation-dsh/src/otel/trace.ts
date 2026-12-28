@@ -22,6 +22,7 @@ import { PROBE_VERSION } from "../probe-version.generated.js"
 import { resolveAgentProjectId, sanitizeHeaderValue } from "../config.js"
 import {
   PROJECT_ATTRIBUTE_ENV_KEYS,
+  PROCESS_SCOPED_ENV_NAMES,
   resolveProjectSpanAttributesSafely,
   StaticAttributesSpanProcessor
 } from "../project-attributes.js"
@@ -428,20 +429,24 @@ export function initTracePipeline(config: AgentArtsOtelConfig, resource: Resourc
       EXPORT_RETRY_BACKOFF_MS
     )
     const maxExportBatchSize = resolveExportBatchSize()
-    // 项目维度属性：沙箱环境变量 → 每一个上报 span（root、子 span、非 HTTP span 全覆盖）。
-    // 环境变量在初始化时读取一次；变更后需重启 DSH（或重载插件）才生效。
+    // 项目维度属性分两类写入每一个上报 span（root、子 span、非 HTTP span 全覆盖）：
+    // - 进程级常量（AGENT_VERSION）：在这里读取一次，由静态处理器注入；变更后需重启 DSH（或重载插件）才生效。
+    // - 请求级（项目 / 工作空间 / 用户 / 渠道）：托管运行时可复用同一个 DSH 进程逐轮切换，
+    //   由协调器在每轮开始时重新读取并写到该轮的 span 上（见 coordinator.ts 的 startTurn），
+    //   不放在静态处理器里——否则之后的轮次仍会带上初始化时（首个用户）的标识。
     // 解析带异常兜底：失败时退化为不注入项目维度属性，不影响 trace 上报本身。
-    const projectAttributes = resolveProjectSpanAttributesSafely(process.env, (error) => {
+    const processAttributes = resolveProjectSpanAttributesSafely(process.env, (error) => {
       logError("[agentarts-dsh] project span attributes resolution failed; spans are reported without them:", error)
-    })
+    }, PROCESS_SCOPED_ENV_NAMES)
     // 智能体项目 ID：沙箱未注入 AGENTARTS_AGENT_PROJECT_ID 时回退到配置项 otel.agentarts_agent_project_id，
     // 使 span 属性 agentarts.project.id 与指标公共 Label agentarts_agent_project_id 取同一个值；
-    // 沙箱已注入时不覆盖（平台注入的值优先，与指标侧 resolveAgentProjectId 的顺序一致）
+    // 沙箱已注入时不覆盖（平台注入的值优先，与指标侧 resolveAgentProjectId 的顺序一致）。
+    // 请求级的 AGENTARTS_AGENT_PROJECT_ID 若在某轮出现，由协调器以该轮的取值覆盖配置回填值
     const agentProjectId = resolveAgentProjectId(config)
     const configFallback: string[] = []
-    const staticAttributes: Record<string, string> = { ...projectAttributes.attributes }
+    const staticAttributes: Record<string, string> = { ...processAttributes.attributes }
     const agentProjectKey = PROJECT_ATTRIBUTE_ENV_KEYS.AGENTARTS_AGENT_PROJECT_ID
-    if (!staticAttributes[agentProjectKey] && agentProjectId.source === "config") {
+    if (agentProjectId.source === "config") {
       staticAttributes[agentProjectKey] = agentProjectId.value
       configFallback.push(agentProjectKey)
     }
@@ -451,7 +456,9 @@ export function initTracePipeline(config: AgentArtsOtelConfig, resource: Resourc
       present: Object.keys(staticAttributes),
       // 由配置项回填的属性键（沙箱未注入对应的环境变量）
       configFallback,
-      missingEnv: projectAttributes.missingEnv
+      missingEnv: processAttributes.missingEnv,
+      // 请求级属性不在初始化时读取（逐轮变化，见 coordinator.ts 的 startTurn）
+      requestScopedEnv: Object.keys(PROJECT_ATTRIBUTE_ENV_KEYS).filter((name) => !(PROCESS_SCOPED_ENV_NAMES as readonly string[]).includes(name))
     })
     const batchProcessor = new BatchSpanProcessor(traceExporter, {
       maxExportBatchSize,

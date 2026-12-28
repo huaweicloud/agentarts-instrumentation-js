@@ -172,7 +172,7 @@ DSH 宿主进程
 | 加载时机 | 作为 cordis 插件由宿主按需加载；配置不全时保持惰性，不订阅任何事件 |
 | 事件入口 | `session/event`（turn / step / tool 生命周期）与 `llm/stream`（LLM 流式调用）；只处理带 `sessionId` 且无 `purpose` 的 LLM 调用 |
 | 子 agent | 子会话经 `header.parentSession` 识别，`linkSubagentTrace` 开启时以父 turn 的 root span 为 parent；父 turn 结束后才启动的子 agent 形成独立 trace，但仍带 `dsh.session.parent_id` |
-| 记忆数据面调用 | 宿主没有 memory 事件、记忆插件也不发事件：探针包装 `globalThis.fetch`，按 URL 路径 `/v1/core/spaces/` 识别记忆插件发往 AgentArts memory 数据面的 REST 调用，生成 `memory.*` 子 span（`gen_ai.span.kind=MEMORY`）与 `MEMORY` 指标。挂靠按发起时的活动上下文：正在执行的工具 → 当前步骤 → 当前 turn 的根 span → 独立根 span（会话销毁后 capture 推送的调用，靠 `gen_ai.conversation.id` 关联会话）；URL 里带 memory 会话 ID 且登记过归属的调用按登记精确归属，其余调用的会话归属是推断（规则与局限见接入指导「限制说明」）。span 在 turn 结束时随其他事件一起构建，与 LLM / 工具 span 的方式一致；独立调用的公共属性只按白名单沿用会话的标识字段，不带入该会话的对话内容 |
+| 记忆数据面调用 | 宿主没有 memory 事件、记忆插件也不发事件：探针包装 `globalThis.fetch`，按 URL 路径 `/v1/core/spaces/` 识别记忆插件发往 AgentArts memory 数据面的 REST 调用，生成 `memory.*` 子 span（`gen_ai.span.kind=MEMORY`）与 `MEMORY` 指标。挂靠按发起时的活动上下文：正在执行的工具 → 当前步骤 → 当前 turn 的根 span → 独立根 span（会话销毁后 capture 推送的调用，靠 `gen_ai.conversation.id` 关联会话）；调用的会话归属按活动上下文推断，推断只用于当次调用、不登记为长期归属；无法确认属于当前活动会话的调用不挂到其他活动会话（规则与局限见接入指导「限制说明」）。span 在 turn 结束时随其他事件一起构建，与 LLM / 工具 span 的方式一致；独立调用的公共属性只按白名单沿用会话的标识字段，不带入该会话的对话内容 |
 | 上下文传播 | 自定义 `MetricProducer` 直接构造数据点，不经过 SDK 仪表存储，避开单仪表 2000 个 Label 集合的上限与历史序列重发 |
 | 热重载 | `features.*` 与 `agent_name` 即时生效；`otel` / `metrics` / `enabled` / `outputDir` / `user.id` 变更提示重启 |
 | 进程模型 | 每个 DSH 进程各自上报；同一进程只允许一个探针实例上报 |
