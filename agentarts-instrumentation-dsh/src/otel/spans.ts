@@ -64,7 +64,8 @@ export function beginRootSpan(
   startTime: number,
   parentContext: RootSpanContext | undefined,
   agentName: string | undefined,
-  isSubagent = false
+  isSubagent = false,
+  requestAttributes: Readonly<Record<string, string>> = {}
 ) {
   const tracer = pipelineState.tracer
   if (!tracer) return undefined
@@ -86,6 +87,9 @@ export function beginRootSpan(
     span.setAttribute("gen_ai.operation.name", "invoke_agent")
     span.setAttribute("gen_ai.span.kind", "AGENT")
     if (parentContext) span.setAttribute("dsh.subagent", true)
+    // 请求级项目维度属性（本轮开始时从环境变量读取的快照）：根 span 一创建就带上，
+    // 不依赖 turn 结束时再补（进程级常量由静态处理器注入）
+    applyRequestAttributes(span, requestAttributes)
     const sc = span.spanContext()
     logDebug("[agentarts-dsh] OTel root span begun:", {
       name: spanName,
@@ -765,7 +769,25 @@ export function buildCommonSpanAttrs(event: TurnEventRecord) {
   // 委派深度：0 是有效值，需用 undefined 判断而非真值判断
 
   if (event["dsh.session.origin"]) attrs["dsh.session.origin"] = event["dsh.session.origin"]
+  // 请求级项目维度属性（agentarts.user.id / channel.id / workspace.id / project.id）：协调器在每轮开始时
+  // 从环境变量读取并写在事件上；本轮缺失的变量不写，不沿用其他轮的取值（进程级常量由静态处理器注入）
+  for (const [key, value] of Object.entries(event)) {
+    if (key.startsWith("agentarts.") && typeof value === "string" && value !== "") attrs[key] = value
+  }
   return attrs
+}
+
+/** 把请求级项目维度属性写到 span 上；写入失败只丢这些属性，不影响 span 本身 */
+function applyRequestAttributes(span: Span, attributes: Readonly<Record<string, string>>) {
+  for (const [key, value] of Object.entries(attributes)) {
+    if (typeof value === "string" && value !== "") {
+      try {
+        span.setAttribute(key, value)
+      } catch {
+        // 属性写入失败不影响 span 创建
+      }
+    }
+  }
 }
 
 /** skill 工具的技能名：从工具参数 JSON 的 skill / name 字段解析；其他工具或解析失败返回 undefined */

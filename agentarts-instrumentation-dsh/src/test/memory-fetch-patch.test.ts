@@ -111,7 +111,7 @@ test("内容采集关闭：不读请求体 / 响应体，只记状态码与长�
   assert.deepEqual(calls, { clone: 0, text: 0 }, "采集关闭时不 clone、不读响应体")
 })
 
-test("HTTP 非 2xx：按状态码归类失败，响应体读取失败时只记状态码与长度", async () => {
+test("HTTP 非 2xx：按状态码归类失败；响应流中断（副本读取失败）同样按失败记录", async () => {
   const { response } = fakeResponse(503, "service unavailable", { "content-length": "19" })
   const { records } = setup(async () => response)
   await (globalThis.fetch as any)(SEARCH_URL, { method: "POST", body: "{}" })
@@ -131,6 +131,8 @@ test("HTTP 非 2xx：按状态码归类失败，响应体读取失败时只记�
   await (globalThis.fetch as any)(SEARCH_URL, { method: "POST" })
   await untilRecords(second.records, 1)
   assert.equal(second.records[0].statusCode, 200)
+  // 副本与调用方手里的响应体同源：副本读不完整，调用方同样拿不到完整正文
+  assert.equal(second.records[0].errorCode, "NETWORK_ERROR", "响应流中断不按 2xx 判成功")
   assert.equal(second.records[0].output, undefined)
   assert.equal(second.records[0].responseSizeBytes, undefined, "没有 Content-Length 且读取失败时长度未知")
 })

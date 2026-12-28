@@ -9,7 +9,11 @@
 //   观测分支；观测逻辑整体 try/catch，任何异常都不会影响业务请求；
 // - 内容采集（features.captureMessageContent）关闭时不读请求体与响应体，只记录状态码与长度；
 //   开启时请求体按形态读取（字符串 / 字节 / URLSearchParams / 表单直接读，Request 对象、Blob 与流从
-//   副本读），响应体必须先 clone 再读，读取有超时，失败只记状态码与长度。
+//   副本读），响应体必须先 clone 再读。
+// - 副本一律用显式 reader 读取：超时、调用方取消信号触发或累计读取量超限时，通过这个持有锁的 reader
+//   取消副本并释放锁，连接随之释放（直接对已锁定的流调用 cancel 会被拒绝，读操作会一直占着连接）；
+// - 失败判定：fetch 拒绝时保留原始错误；响应头已到但正文阶段被调用方取消（如 AbortSignal.timeout）
+//   或响应流中断时，同样按实际错误记录，不按 2xx 判成功；
 // - 每个探针实例只安装一层补丁，开关经 setEnabled 热切换（关闭时补丁是纯透传），不反复装卸。
 import { identifyMemoryRequest, memoryErrorCode } from "./operations.js"
 import type { MemoryErrorCode, MemoryRequestInfo } from "./operations.js"
@@ -18,7 +22,7 @@ import type { MemoryErrorCode, MemoryRequestInfo } from "./operations.js"
 export interface MemoryCallRecord extends MemoryRequestInfo {
   /** 发出请求的时刻 */
   startMs: number
-  /** 收到响应头或请求失败的时刻（与内容采集无关，latency_ms 由此计算） */
+  /** 收到响应头或请求失败的时刻（与内容采集无关，latency_ms 由此计算；正文阶段才发现失败时为发现时刻） */
   endMs: number
   /** HTTP 状态码；请求本身失败（网络错误 / 超时 / 取消）时没有 */
   statusCode?: number
@@ -38,7 +42,7 @@ export interface MemoryCallRecord extends MemoryRequestInfo {
 export interface MemoryFetchObserver<T> {
   /** memory 请求发出前同步调用：返回本次调用的挂靠票据（探针当前活动上下文），结束时原样回传 */
   onStart?: (info: MemoryRequestInfo) => T
-  /** 请求结束后调用，每次请求恰好一次（内容采集开启时会等响应体读完或超时） */
+  /** 请求结束后调用，每次请求恰好一次（内容采集开启时会等响应体读完、超时或被取消） */
   onEnd: (ticket: T, record: MemoryCallRecord) => void
   /** 是否采集请求 / 响应体内容（features.captureMessageContent；热重载时即时生效） */
   captureContent?: () => boolean
@@ -58,8 +62,14 @@ export interface MemoryFetchPatchHandle {
   restore(): boolean
 }
 
-/** 响应体副本的读取超时：调用方消费响应体很慢或不消费时，观测记录至多延迟这么久 */
+/** 响应体 / 请求体副本的读取超时：调用方消费响应体很慢或不消费时，观测记录至多延迟这么久 */
 export const MEMORY_BODY_READ_TIMEOUT_MS = 5_000
+/**
+ * 副本的累计读取上限：超过后放弃采集正文（只记长度）并取消副本。
+ * 记忆数据面的请求 / 响应是 JSON 文本（单次 capture 最多 40 条消息、每条 4000 字符），远低于此上限；
+ * 上限只用于防止异常大的响应被无界地缓存进内存。
+ */
+export const MEMORY_BODY_READ_MAX_BYTES = 2 * 1024 * 1024
 
 /** 错误信息的长度上限（与 span 的 status message 一致） */
 const ERROR_MESSAGE_MAX_CHARS = 500
@@ -68,6 +78,13 @@ const ERROR_MESSAGE_MAX_CHARS = 500
 const PATCH_KEY = "__agentartsDshMemoryFetchPatch__"
 
 type AnyFetch = (this: unknown, input?: any, init?: any) => any
+/** fetch 的取消信号（只列出补丁用到的成员） */
+type CancelSignal = {
+  aborted?: boolean
+  reason?: unknown
+  addEventListener?: (type: "abort", listener: () => void, options?: { once?: boolean }) => void
+  removeEventListener?: (type: "abort", listener: () => void) => void
+}
 interface MemoryFetchPatch {
   /** 被包装的原始 fetch */
   original: AnyFetch
@@ -92,15 +109,27 @@ function requestUrl(input: any): unknown {
 }
 
 /** 请求的取消信号：优先取 init.signal，其次取 Request 对象自带的 signal */
-function requestSignal(input: any, init: any | undefined): { aborted?: boolean; reason?: unknown } | undefined {
+function requestSignal(input: any, init: any | undefined): CancelSignal | undefined {
   const signal = init?.signal ?? (input && typeof input === "object" ? input.signal : undefined)
   return signal && typeof signal === "object" ? signal : undefined
 }
 
-/** 请求体副本：异步读取；超时后取消，释放它缓冲的内容 */
+/** 副本读取的结果 */
+interface CopyReadResult {
+  /** 读到的完整正文；没有读完（见 reason）时没有 */
+  text?: string
+  /** 没有读到完整正文的原因 */
+  reason?: CopyReadFailure | "timeout" | "overflow"
+  /** 调用方取消时为信号的 reason；读取失败（流中断）时为读取错误 */
+  error?: unknown
+}
+
+/** 属于业务失败的副本读取结果：调用方取消了请求（超时 / 主动取消）或流在读取中断开 */
+type CopyReadFailure = "aborted" | "error"
+
+/** 请求体副本：异步读取；超时 / 取消 / 超限时取消副本，释放它缓冲的内容与连接 */
 interface InputCopy {
-  read: () => Promise<string>
-  cancel: () => void
+  read: (signal: CancelSignal | undefined) => Promise<CopyReadResult>
 }
 
 /** 请求体的采集结果 */
@@ -115,17 +144,6 @@ interface CapturedInput {
   unreadable?: string
 }
 
-/** 取消一份副本；取消失败不影响任何一方 */
-function cancelCopy(stream: any): () => void {
-  return () => {
-    try {
-      void stream?.cancel?.()?.catch?.(() => {})
-    } catch {
-      // 取消失败不影响任何一方
-    }
-  }
-}
-
 /** 表单请求体：字段与文本值；文件只记名字与大小，不读内容 */
 function formText(form: FormData): string {
   const entries: Record<string, string> = {}
@@ -136,23 +154,92 @@ function formText(form: FormData): string {
   return JSON.stringify(entries)
 }
 
-/** 把流读成文本：字节块按 UTF-8 解码（跨块的多字节字符不中断），字符串块原样拼接 */
-async function streamToText(stream: any): Promise<string> {
-  const reader = stream.getReader()
-  const decoder = new TextDecoder()
-  let text = ""
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    text += typeof value === "string" ? value : decoder.decode(value, { stream: true })
-  }
-  return text + decoder.decode()
-}
-
 /** 请求体的形态（诊断日志用） */
 function describeBody(body: unknown): string {
   const name = (body as { constructor?: { name?: unknown } } | null | undefined)?.constructor?.name
   return typeof name === "string" && name !== "" ? name : typeof body
+}
+
+/**
+ * 用显式 reader 读取一份流式副本（请求体 tee 出来的一份、Request 的 clone、响应的 clone）。
+ *
+ * - 读完：返回正文；
+ * - 超过 MEMORY_BODY_READ_TIMEOUT_MS、调用方的取消信号触发、或累计读取量超过 MEMORY_BODY_READ_MAX_BYTES：
+ *   放弃正文并取消这份副本；
+ * - 读取失败（流中断）：返回读取错误——调用方手里的那一份同源，业务侧同样读不到完整正文。
+ *
+ * 无论哪种结束方式，都在 finally 里通过这个 reader 取消副本并释放锁：流被 reader 锁住时，
+ * 直接对流传 cancel 会被拒绝，读操作会一直挂着，连接也释放不了。
+ */
+async function readStreamCopy(stream: any, signal: CancelSignal | undefined): Promise<CopyReadResult> {
+  if (stream === null || stream === undefined) return { text: "" }
+  let reader: any
+  try {
+    reader = stream.getReader()
+  } catch (error) {
+    return { reason: "error", error }
+  }
+  const decoder = new TextDecoder()
+  const chunks: string[] = []
+  let bytes = 0
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let onAbort: (() => void) | undefined
+  /** 先到者胜：读循环、超时、取消信号三者取最先结束的 */
+  let settle: (result: CopyReadResult) => void = () => {}
+  const stopped = new Promise<CopyReadResult>((resolve) => {
+    settle = resolve
+  })
+  const readLoop = (async (): Promise<CopyReadResult> => {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) return { text: chunks.join("") + decoder.decode() }
+      const chunk = typeof value === "string" ? value : decoder.decode(value, { stream: true })
+      bytes += typeof value === "string" ? Buffer.byteLength(value) : Number(value?.byteLength ?? 0)
+      if (bytes > MEMORY_BODY_READ_MAX_BYTES) return { reason: "overflow" }
+      chunks.push(chunk)
+    }
+  })().catch((error: unknown): CopyReadResult => ({ reason: "error", error }))
+  timer = setTimeout(() => settle({ reason: "timeout" }), MEMORY_BODY_READ_TIMEOUT_MS)
+  // 定时器不能拖住 DSH 进程退出
+  timer.unref?.()
+  if (signal && typeof signal.addEventListener === "function") {
+    if (signal.aborted === true) settle({ reason: "aborted", error: signal.reason })
+    else {
+      onAbort = () => settle({ reason: "aborted", error: signal.reason })
+      signal.addEventListener("abort", onAbort, { once: true })
+    }
+  }
+  const result = await Promise.race([readLoop, stopped])
+  if (timer !== undefined) clearTimeout(timer)
+  if (onAbort !== undefined) {
+    try {
+      signal.removeEventListener("abort", onAbort)
+    } catch {
+      // 信号对象形态异常时忽略
+    }
+  }
+  // 释放连接：通过持有锁的 reader 取消副本（已读完时流已关闭，取消是空操作），再释放锁
+  try {
+    await reader.cancel()
+  } catch {
+    // 流已出错或已关闭时取消会拒绝，不影响任何一方
+  }
+  try {
+    reader.releaseLock()
+  } catch {
+    // 释放失败不影响任何一方
+  }
+  return result
+}
+
+/** Blob 副本：不可变，直接读，只受累计读取上限约束（不涉及连接） */
+async function readBlobCopy(blob: Blob): Promise<CopyReadResult> {
+  if (blob.size > MEMORY_BODY_READ_MAX_BYTES) return { reason: "overflow" }
+  try {
+    return { text: await blob.text() }
+  } catch (error) {
+    return { reason: "error", error }
+  }
 }
 
 /**
@@ -180,7 +267,7 @@ function captureRequestInput(input: any, init: any | undefined): CapturedInput {
       return { init, unreadable: "Request cannot be cloned" }
     }
     if (copy.body === null) return { init }
-    return { init, copy: { read: () => copy.text(), cancel: cancelCopy(copy.body) } }
+    return { init, copy: { read: (signal) => readStreamCopy(copy.body, signal) } }
   }
   if (typeof body === "string") return { init, text: body }
   // Buffer 是 Uint8Array 的子类；其他视图（DataView 等）按字节范围读取
@@ -190,12 +277,12 @@ function captureRequestInput(input: any, init: any | undefined): CapturedInput {
   if (body instanceof URLSearchParams) return { init, text: body.toString() }
   if (typeof FormData !== "undefined" && body instanceof FormData) return { init, text: formText(body) }
   if (typeof Blob !== "undefined" && body instanceof Blob) {
-    return { init, copy: { read: () => body.text(), cancel: () => {} } }
+    return { init, copy: { read: () => readBlobCopy(body) } }
   }
   if (typeof body.getReader === "function" && typeof body.tee === "function") {
     const [forRequest, forProbe] = body.tee()
     // tee 之后原始流已被锁定：发给原始 fetch 的必须是分出来的那一份
-    return { init: { ...init, body: forRequest }, copy: { read: () => streamToText(forProbe), cancel: cancelCopy(forProbe) } }
+    return { init: { ...init, body: forRequest }, copy: { read: (signal) => readStreamCopy(forProbe, signal) } }
   }
   return { init, unreadable: `unsupported body type: ${describeBody(body)}` }
 }
@@ -225,43 +312,30 @@ function describeError(error: unknown): string {
     .slice(0, ERROR_MESSAGE_MAX_CHARS)
 }
 
-/**
- * 读取一份副本（请求体或响应体）：读取失败或超时都返回 undefined。
- * 超时后取消这份副本：调用方手里的那一份不受影响，被放弃的副本也不必把整段内容缓存在内存里。
- */
-function readCopy(read: () => Promise<string>, cancel: () => void): Promise<string | undefined> {
-  return new Promise((resolve) => {
-    const timer = setTimeout(() => {
-      cancel()
-      resolve(undefined)
-    }, MEMORY_BODY_READ_TIMEOUT_MS)
-    // 定时器不能拖住 DSH 进程退出
-    timer.unref?.()
-    read().then(
-      (text) => {
-        clearTimeout(timer)
-        resolve(typeof text === "string" ? text : undefined)
-      },
-      () => {
-        clearTimeout(timer)
-        resolve(undefined)
-      }
-    )
-  })
+/** 响应流中断、又拿不到具体错误时的占位错误（与 fetch 拒绝时的错误形态一致） */
+function streamInterruptedError(): Error {
+  return new TypeError("response body stream interrupted while reading")
 }
 
 /**
  * 读取响应体的副本：先 clone 再读，调用方手里的响应对象不受影响。
- * 读取失败或超时返回 undefined（此时只记录状态码与长度）；clone 本身失败时不读。
+ * 读取失败 / 超时 / 取消 / 超限时没有正文（只记录状态码与长度）；clone 本身失败时不读。
  */
-function readResponseBody(response: any): Promise<string | undefined> {
+function readResponseBody(response: any, signal: CancelSignal | undefined): Promise<CopyReadResult> {
   let clone: any
   try {
     clone = response.clone()
-  } catch {
-    return Promise.resolve(undefined)
+  } catch (error) {
+    return Promise.resolve({ reason: "error", error })
   }
-  return readCopy(() => clone.text(), cancelCopy(clone.body))
+  // 真实 fetch 的 clone 一定带 body 流（可能为 null）；退化实现（测试桩）只提供 text()
+  if (clone !== null && typeof clone === "object" && !("body" in clone) && typeof clone.text === "function") {
+    return clone.text().then(
+      (text: string) => ({ text }),
+      (error: unknown) => ({ reason: "error", error })
+    )
+  }
+  return readStreamCopy(clone?.body, signal)
 }
 
 /** 把原始 fetch 的自有属性（如 undici 的 preconnect）复制到补丁函数上；不可复制的属性跳过 */
@@ -273,6 +347,11 @@ function copyOwnProperties(source: AnyFetch, target: AnyFetch) {
       // length / name / prototype 等不可重定义的属性保持补丁函数自身的取值
     }
   }
+}
+
+/** 是否为业务失败：调用方取消了请求（超时 / 主动取消）或副本在读取中断开 */
+function isCallFailure(result: CopyReadResult | undefined): result is CopyReadResult & { reason: CopyReadFailure } {
+  return result !== undefined && (result.reason === "aborted" || result.reason === "error")
 }
 
 /** 一次 memory 请求的观测：返回与原始调用同生同灭的 Promise */
@@ -293,6 +372,8 @@ function observeMemoryCall<T>(
   let inputCopy: InputCopy | undefined
   /** 请求结束前就能确定的记录字段 */
   const partial: Pick<MemoryCallRecord, "input" | "responseSizeBytes"> = {}
+  /** 请求的取消信号：正文读取期间调用方取消（超时 / 主动取消）时据此判定业务失败 */
+  const signal = requestSignal(input, init)
   try {
     ticket = observer.onStart?.(info)
     capture = observer.captureContent?.() === true
@@ -328,7 +409,7 @@ function observeMemoryCall<T>(
         input: outcome.input ?? partial.input,
         responseSizeBytes: outcome.responseSizeBytes ?? partial.responseSizeBytes,
         statusCode: outcome.statusCode,
-        errorCode: memoryErrorCode(outcome.error, outcome.statusCode, requestSignal(input, init)),
+        errorCode: memoryErrorCode(outcome.error, outcome.statusCode, signal),
         errorMessage: outcome.error === undefined ? undefined : describeError(outcome.error),
         output: outcome.output
       }
@@ -337,26 +418,47 @@ function observeMemoryCall<T>(
       // 观测失败不影响业务请求
     }
   }
-  /** 请求结束（收到响应头或失败）：补齐记录并交付观测 */
+  /**
+   * 请求结束（收到响应头或失败）：补齐记录并交付观测。
+   * 两条分支都保留原始 error：fetch 拒绝（连接中断、超时等）时正文副本还在异步读取，失败原因不能丢。
+   */
   const settle = (statusCode: number | undefined, error: unknown, response: any): void => {
     try {
       endMs = Date.now()
       if (response !== undefined) partial.responseSizeBytes = contentLength(response)
-      const outputCopy = response === undefined || !capture ? undefined : readResponseBody(response)
+      const outputCopy = response === undefined || !capture ? undefined : readResponseBody(response, signal)
       if (inputCopy === undefined && outputCopy === undefined) {
         finalize({ statusCode, error, responseSizeBytes: partial.responseSizeBytes })
         return
       }
-      // 内容采集开启：异步读请求体 / 响应体的副本，读完（或超时）再交付观测记录；不阻塞调用方拿到响应
-      void Promise.all([inputCopy ? readCopy(inputCopy.read, inputCopy.cancel) : Promise.resolve(undefined), outputCopy ?? Promise.resolve(undefined)]).then(
-        ([input, output]) =>
+      // 内容采集开启：异步读请求体 / 响应体的副本，读完（或超时 / 取消）再交付观测记录；不阻塞调用方拿到响应
+      void Promise.all([inputCopy ? inputCopy.read(signal) : Promise.resolve(undefined), outputCopy ?? Promise.resolve(undefined)]).then(
+        ([inputResult, outputResult]) => {
+          // 响应头已到、但正文阶段调用方取消了请求（如 AbortSignal.timeout）或响应流中断：
+          // 业务侧同样没有拿到完整正文，按实际错误记录，不按 2xx 判成功
+          const failure = isCallFailure(outputResult) ? outputResult : undefined
+          if (failure !== undefined && error === undefined) {
+            endMs = Date.now()
+            finalize({
+              statusCode,
+              error: failure.error ?? streamInterruptedError(),
+              input: inputResult?.text ?? partial.input,
+              responseSizeBytes: partial.responseSizeBytes
+            })
+            return
+          }
+          if (outputResult !== undefined && outputResult.text === undefined) {
+            observer.debug?.(`memory ${info.spanName}: response body was not captured (${outputResult.reason ?? "unknown"})`)
+          }
           finalize({
             statusCode,
-            input,
-            output,
-            responseSizeBytes: output === undefined ? undefined : Buffer.byteLength(output)
-          }),
-        () => finalize({ statusCode, responseSizeBytes: partial.responseSizeBytes })
+            error,
+            input: inputResult?.text ?? partial.input,
+            output: outputResult?.text,
+            responseSizeBytes: outputResult?.text === undefined ? partial.responseSizeBytes : Buffer.byteLength(outputResult.text)
+          })
+        },
+        () => finalize({ statusCode, error, responseSizeBytes: partial.responseSizeBytes })
       )
     } catch {
       finalize({ statusCode, error, responseSizeBytes: partial.responseSizeBytes })
@@ -375,7 +477,7 @@ function observeMemoryCall<T>(
   if (returned === null || typeof returned !== "object" || typeof returned.then !== "function") {
     settle(typeof returned?.status === "number" ? returned.status : undefined, undefined, returned)
     return returned
- }
+  }
   // 返回的 Promise 与原始调用同生同灭：同样的响应对象 / 同样的拒绝原因，只多了一个观测分支
   return promise.then(
     (response) => {

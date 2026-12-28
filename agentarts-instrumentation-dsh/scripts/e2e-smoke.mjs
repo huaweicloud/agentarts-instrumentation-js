@@ -665,13 +665,17 @@ function main() {
     // 日志只记录已读到的属性键名与缺失的变量名，不记录环境变量的值
     const sandboxLogs = readPluginLogs(sandboxHome)
     const attributeLine = sandboxLogs.split("\n").findLast((line) => line.includes("project span attributes:"))
-    const expectedPresent = Object.values(SANDBOX_ENV_TO_ATTRIBUTE)
+    // 初始化时只读取进程级常量（AGENT_VERSION）；项目 / 工作空间 / 用户 / 渠道是请求级变量，
+    // 由协调器在每轮开始时读取，初始化日志只列出变量名（requestScopedEnv）
+    const requestScopedEnv = Object.keys(SANDBOX_ENV_TO_ATTRIBUTE).filter((name) => name !== "AGENT_VERSION")
     if (
       attributeLine &&
-      expectedPresent.every((key) => attributeLine.includes(`"${key}"`)) &&
+      attributeLine.includes(`"present":["${SANDBOX_ENV_TO_ATTRIBUTE.AGENT_VERSION}"]`) &&
+      requestScopedEnv.every((name) => attributeLine.includes(`"${name}"`)) &&
+      attributeLine.includes('"requestScopedEnv":[') &&
       attributeLine.includes('"missingEnv":[]')
     )
-      ok("插件日志的 project span attributes 行：5 个属性均已读到、没有缺失的变量")
+      ok("插件日志的 project span attributes 行：进程级常量已读到、4 个请求级变量逐轮读取（只列变量名）、没有缺失的变量")
     else fail(`插件日志的 project span attributes 行不符：${attributeLine ?? "(没有这一行)"}`)
     const leakedValues = Object.values(SANDBOX_PROJECT_ENV).filter((value) => sandboxLogs.includes(value))
     if (leakedValues.length === 0) ok("插件日志没有出现沙箱环境变量的值")

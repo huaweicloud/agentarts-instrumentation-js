@@ -4,6 +4,13 @@
 // 其中 agentarts.project.id（智能体项目 ID）在沙箱未注入环境变量时由调用链通道用配置项
 // otel.agentarts_agent_project_id 回填（见 otel/trace.ts），与指标公共 Label
 // agentarts_agent_project_id 的取值保持一致。
+//
+// 5 个变量分两类：
+// - 进程级常量（AGENT_VERSION）：DSH 启动后不变，由 otel/trace.ts 的静态处理器写入每一个 span；
+// - 请求级（项目 / 工作空间 / 用户 / 渠道）：托管运行时（agentarts-adapter-js 的 turn-control 插件）可以复用
+//   同一个 DSH 进程逐轮切换它们——每轮开始时改写 process.env、结束后还原。探针在每轮开始时重新读取并
+//   快照到该轮（见 coordinator.ts 的 startTurn），随该轮的根 span、子 span 与该会话之后的独立 memory span
+//   一起上报；本轮缺失的变量不沿用其他轮的取值。静态处理器不再写入这 4 个属性。
 import type { Context } from "@opentelemetry/api"
 import type { ReadableSpan, Span, SpanProcessor } from "@opentelemetry/sdk-trace-base"
 import { logError } from "./logger.js"
@@ -21,6 +28,20 @@ export const PROJECT_ATTRIBUTE_ENV_KEYS = {
   AGENTARTS_CHANNEL_ID: "agentarts.channel.id"
 } as const
 
+/** 进程级常量对应的环境变量名：DSH 启动后不再变化 */
+export const PROCESS_SCOPED_ENV_NAMES = ["AGENT_VERSION"] as const
+
+/**
+ * 请求级环境变量名：托管运行时逐轮切换（与 agentarts-adapter-js 的 turn-control 插件 MONITORING_ENV_KEYS 一致），
+ * 每轮开始时重新读取。
+ */
+export const REQUEST_SCOPED_ENV_NAMES = [
+  "AGENTARTS_AGENT_PROJECT_ID",
+  "AGENTARTS_WORKSPACE_ID",
+  "AGENTARTS_USER_ID",
+  "AGENTARTS_CHANNEL_ID"
+] as const
+
 export interface ProjectSpanAttributes {
   /** 可写入 span 的属性：键为 span attribute key，值为去除首尾空白后的环境变量值 */
   attributes: Readonly<Record<string, string>>
@@ -35,11 +56,15 @@ export interface ProjectSpanAttributes {
  * 而是记入 missingEnv。
  */
 export function resolveProjectSpanAttributes(
-  env: Readonly<Record<string, string | undefined>> = process.env
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  /** 只解析这些变量（缺省为全部 5 个）；未设置或仅含空白的变量记入 missingEnv */
+  envNames: readonly string[] = Object.keys(PROJECT_ATTRIBUTE_ENV_KEYS)
 ): ProjectSpanAttributes {
   const attributes: Record<string, string> = {}
   const missingEnv: string[] = []
-  for (const [envName, attributeKey] of Object.entries(PROJECT_ATTRIBUTE_ENV_KEYS)) {
+  for (const envName of envNames) {
+    const attributeKey = (PROJECT_ATTRIBUTE_ENV_KEYS as Record<string, string>)[envName]
+    if (attributeKey === undefined) continue
     // 变量名按大小写精确匹配，与配置项同名环境变量的读取规则一致（Windows 上 process.env 不区分
     // 大小写，直接按属性名读取会命中仅大小写不同的变量）。沙箱变量 AGENTARTS_AGENT_PROJECT_ID 与
     // 配置项 agentarts_project_id 名字不同，即使不区分大小写也不会互相混淆。
@@ -51,6 +76,26 @@ export function resolveProjectSpanAttributes(
     else missingEnv.push(envName)
   }
   return { attributes, missingEnv }
+}
+
+/** 解析请求级（逐轮变化）的项目维度属性：每轮开始时调用，缺省读取 process.env */
+export function resolveRequestScopedSpanAttributes(
+  env: Readonly<Record<string, string | undefined>> = process.env
+): ProjectSpanAttributes {
+  return resolveProjectSpanAttributes(env, REQUEST_SCOPED_ENV_NAMES)
+}
+
+/** 解析请求级属性并带异常兜底：失败时退化为不注入，原因交给 onError */
+export function resolveRequestScopedSpanAttributesSafely(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  onError?: (error: unknown) => void
+): ProjectSpanAttributes {
+  try {
+    return resolveRequestScopedSpanAttributes(env)
+  } catch (error) {
+    onError?.(error)
+    return { attributes: {}, missingEnv: [...REQUEST_SCOPED_ENV_NAMES] }
+  }
 }
 
 /** 解析失败时的兜底结果：不注入任何项目维度属性，全部变量记为缺失 */
@@ -66,13 +111,14 @@ export function emptyProjectSpanAttributes(): ProjectSpanAttributes {
  */
 export function resolveProjectSpanAttributesSafely(
   env: Readonly<Record<string, string | undefined>> = process.env,
-  onError?: (error: unknown) => void
+  onError?: (error: unknown) => void,
+  envNames?: readonly string[]
 ): ProjectSpanAttributes {
   try {
-    return resolveProjectSpanAttributes(env)
+    return envNames === undefined ? resolveProjectSpanAttributes(env) : resolveProjectSpanAttributes(env, envNames)
   } catch (error) {
     onError?.(error)
-    return emptyProjectSpanAttributes()
+    return envNames === undefined ? emptyProjectSpanAttributes() : { attributes: {}, missingEnv: [...envNames] }
   }
 }
 
@@ -83,6 +129,10 @@ export function resolveProjectSpanAttributesSafely(
  *（提前创建的 root span、react step、chat、execute_tool，以及今后新增的类型）都由同一个
  * tracer 产生，在处理器里统一写入才能保证"每一个 span 都带"，不会因新增 span 类型而遗漏。
  * 注入失败只丢项目维度属性本身，不打断 span 创建，也不影响下游处理器。
+ *
+ * 只用于进程级常量（AGENT_VERSION 与配置项回填的智能体项目 ID）。请求级属性（用户 / 渠道等）
+ * 逐轮变化，由协调器在每轮开始时快照并写到该轮的 span 上，不能放在这里：静态处理器只在初始化时
+ * 读一次环境，复用进程逐轮切换用户时之后的轮次仍会带上首个用户的标识。
  */
 export class StaticAttributesSpanProcessor implements SpanProcessor {
   private readonly hasAttributes: boolean

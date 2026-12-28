@@ -31,9 +31,11 @@
   在调用链上生成 `gen_ai.span.kind=MEMORY` 的 `memory.*` 子 span，并把每次调用计入 `span_kind=MEMORY` 的 `genai_*` 指标。
   子 span 按发起位置挂靠：正在执行的工具（`execute_tool`）→ 当前步骤（`react step`）→ 当前 turn 的根 span →
   独立根 span（会话销毁后 capture 推送的调用，靠 `gen_ai.conversation.id` 关联会话）。
-  会话归属：URL 里带 memory 会话 ID 且登记过归属的调用按登记精确归属，其余按探针当前的活动上下文推断
-  （优先正在执行工具的会话，其次最近有活动的会话；没有活动 turn 时取 60 秒内最近结束 turn 或最近销毁的会话），
-  推断不出时不带会话 ID。记忆调用的公共属性只按白名单沿用会话的标识与资源字段，不带入该会话的对话内容。
+  会话归属：按探针当前的活动上下文推断（优先正在执行工具的会话，其次最近有活动的会话；没有活动 turn 时取
+  60 秒内最近结束 turn 或最近销毁的会话），推断只用于当次调用、不登记为长期归属；无法确认属于当前活动会话的调用
+  （带 memory 会话 ID、不是在工具执行中发出、另有会话刚销毁或刚结束 turn）按无法归属的独立调用处理，
+  不挂到其他活动会话。推断不出会话时不带会话 ID。记忆调用的公共属性只按白名单沿用会话的标识与资源字段，
+  不带入该会话的对话内容。
   属性：`traceloop.span.type`、`gen_ai.call.type=SDK`、`gen_ai.operation.name`、`gen_ai.memory.operation` / `.type` /
   `.space.id` / `.session.id` / `.endpoint` / `.operation.latency_ms`、`http.status_code`、`gen_ai.memory.response.size_bytes`，
   失败时带 `gen_ai.memory.error.type`（超时 / 网络错误 / `HTTP_<status>`）；请求 / 响应体只在 `captureMessageContent` 开启时采集，
@@ -48,7 +50,9 @@
   的心跳只上报 `genai_call_count`（值为 0），其余指标不补 0。(#4)
 - **项目维度 span 属性**：从运行沙箱的环境变量读取 `AGENT_VERSION`、`AGENTARTS_AGENT_PROJECT_ID`、`AGENTARTS_WORKSPACE_ID`、
   `AGENTARTS_USER_ID`、`AGENTARTS_CHANNEL_ID`，写入每一个上报 span 的 `agentarts.*` 属性（根 span 与各级子 span 全部携带）；
-  未设置的变量不写空属性。(#5)
+  未设置的变量不写空属性。`AGENT_VERSION` 在插件初始化时读取一次；其余 4 个是请求级变量，每轮对话开始时重新读取并
+  只用于该轮的 span（含该会话之后的独立 `memory.*` span），本轮缺失的变量不沿用其他轮——托管运行时复用同一个 DSH 进程
+  逐轮切换用户 / 渠道时，各轮带上自己的取值。(#5)
 - **探针自监控**：`health.json`（每次导出后更新）记录两条通道的入队 / 导出 / 失败 / 重试 / 丢弃 / 队列深度与最近一次成功、失败的原因；
   导出次数与导出失败次数不作为指标上报（探针自监控指标已下线，见「变更」）。(#4)
 - **配置**：新增 `metrics` 段（上报周期、基数上限、`legacyMetrics`、`maxSeriesPerWindow`），
@@ -110,6 +114,16 @@
 
 ### 修复
 
+- 记忆观测不再把按活动上下文推断的会话归属登记为长期归属：会话 A 销毁后的 capture 推送若延迟到会话 B 开始之后才
+  追加消息，此前会被推断给 B 并登记，之后带同一 memory 会话 ID 的调用持续错挂到 B。现在推断只用于当次调用；
+  无法确认属于当前活动会话的调用（带 memory 会话 ID、不是在工具执行中发出、另有会话刚销毁或刚结束 turn）
+  按无法归属的独立调用处理，不挂到其他活动会话。
+- 记忆调用的失败判定补齐正文阶段：fetch 拒绝而请求体副本还在异步读取时，失败原因不再丢失（此前记录为成功）；
+  响应头已到 2xx 但正文阶段调用方超时（`AbortSignal.timeout`）、主动取消或响应流中断时，按实际错误归类
+  （`TIMEOUT` / `ABORTED` / `NETWORK_ERROR`），不再按 2xx 判成功。
+- 记忆调用的响应体 / 请求体副本改用显式 reader 读取：读取超时、调用方取消信号触发或累计读取量超过 2 MiB 时，
+  通过持有锁的 reader 取消副本并释放锁，连接随之释放。此前超时后对已锁定的流调用取消会被拒绝，读操作一直占着连接，
+  调用方取消响应体也要等到服务端结束响应才返回。
 - 记忆观测的请求体采集不再局限于字符串 / 字节 body：记忆插件（或它依赖的 SDK）以 `Request` 对象、流、Blob、
   `URLSearchParams` 或表单发出请求时，`memory.*` span 此前只有 `gen_ai.memory.output.messages`、没有
   `gen_ai.memory.input.messages`。现在 `Request` 对象经 clone、流经 tee 后从副本读取（业务请求收到相同的字节；

@@ -12,13 +12,18 @@ import type { ReadableSpan, Span, SpanProcessor } from "@opentelemetry/sdk-trace
 import type { ExportResult } from "@opentelemetry/core"
 import {
   PROJECT_ATTRIBUTE_ENV_KEYS,
+  PROCESS_SCOPED_ENV_NAMES,
   emptyProjectSpanAttributes,
   resolveProjectSpanAttributes,
   resolveProjectSpanAttributesSafely,
+  resolveRequestScopedSpanAttributes,
+  resolveRequestScopedSpanAttributesSafely,
+  REQUEST_SCOPED_ENV_NAMES,
   StaticAttributesSpanProcessor
 } from "../project-attributes.js"
-import { beginRootSpan, initOtel, reportEvents, shutdownOtel } from "../otel-reporter.js"
+import { beginRootSpan, initOtel, reportEvents, reportMemoryEvent, shutdownOtel } from "../otel-reporter.js"
 import { initLogger } from "../logger.js"
+import { DshTraceCoordinator } from "../coordinator.js"
 import type { TurnEventRecord } from "../coordinator.js"
 
 /** 平台注入运行沙箱的 5 个环境变量（测试样例值） */
@@ -320,16 +325,60 @@ test("StaticAttributesSpanProcessor：注入抛异常时不打断 span 创建，
 
 // ── 真实上报链路（initOtel → span 创建 → 导出） ──
 
-test("initOtel 上报链路：提前创建的 root span 与事件聚合产生的各级 span 全部带项目维度属性", async () => {
+test("resolveRequestScopedSpanAttributes：只解析逐轮变化的 4 个变量，不读 AGENT_VERSION；缺失的变量不写属性", () => {
+  const { attributes, missingEnv } = resolveRequestScopedSpanAttributes({
+    ...SANDBOX_ENV,
+    AGENTARTS_CHANNEL_ID: undefined
+  })
+  assert.deepEqual(attributes, {
+    "agentarts.project.id": "project-1",
+    "agentarts.workspace.id": "workspace-1",
+    "agentarts.user.id": "user-1"
+  })
+  assert.deepEqual(missingEnv, ["AGENTARTS_CHANNEL_ID"])
+  assert.deepEqual(resolveProjectSpanAttributes(SANDBOX_ENV, PROCESS_SCOPED_ENV_NAMES).attributes, { "agentarts.agent.version": "1.4.0" })
+})
+
+test("resolveRequestScopedSpanAttributesSafely：解析抛异常时退化为不注入，并通过 onError 上报", () => {
+  const reported: unknown[] = []
+  // 读取任一变量即抛错的环境
+  const throwingEnv = new Proxy<Record<string, string>>(
+    { ...SANDBOX_ENV },
+    {
+      get() {
+        throw new Error("env exploded")
+      }
+    }
+  )
+  const result = resolveRequestScopedSpanAttributesSafely(throwingEnv, (error) => reported.push(error))
+  assert.deepEqual(result.attributes, {})
+  assert.deepEqual(reported.length, 1)
+})
+
+/** 协调器在每轮开始时做的事：从环境变量读取请求级属性（这里直接调用解析函数模拟） */
+function requestAttributesFromEnv() {
+  return resolveRequestScopedSpanAttributes().attributes
+}
+function stamped(events: TurnEventRecord[], requestAttributes: Readonly<Record<string, string>>) {
+  return events.map((event) => ({ ...event, ...requestAttributes }))
+}
+
+test("initOtel 上报链路：静态处理器只注入进程级常量，请求级属性由每轮的快照带到根 span 与各级子 span", async () => {
   const exporter = new CapturingSpanExporter()
   await withEnv(SANDBOX_ENV, () => {
     initOtel(APM_CONFIG, { traceExporter: exporter })
-    // 路径一：turn 开始时提前创建的 root span（beginRootSpan，不经过 buildCommonSpanAttrs）
-    const preRoot = beginRootSpan(Date.now() - 5_000, undefined, "agent-a")
+    const requestAttributes = requestAttributesFromEnv()
+    assert.deepEqual(
+      Object.keys(requestAttributes).sort(),
+      ["agentarts.channel.id", "agentarts.project.id", "agentarts.user.id", "agentarts.workspace.id"],
+      "请求级属性在轮次开始时从环境变量读取"
+    )
+    // 路径一：turn 开始时提前创建的 root span（beginRootSpan，带上本轮的请求级属性）
+    const preRoot = beginRootSpan(Date.now() - 5_000, undefined, "agent-a", false, requestAttributes)
     assert.ok(preRoot, "应创建 root span")
     preRoot!.span.end(Date.now() - 4_000)
-    // 路径二：turn 结束后由事件聚合生成 invoke_agent → react step → chat / execute_tool
-    reportEvents(TURN_EVENTS, undefined)
+    // 路径二：turn 结束后由（盖了请求级属性的）事件聚合生成 invoke_agent → react step → chat / execute_tool
+    reportEvents(stamped(TURN_EVENTS, requestAttributes), undefined)
   })
   await shutdownOtel()
 
@@ -339,6 +388,94 @@ test("initOtel 上报链路：提前创建的 root span 与事件聚合产生的
     ["chat gpt-x", "execute_tool bash", "invoke_agent agent-a", "invoke_agent dsh_agent", "react step"]
   )
   for (const span of spans) assertProjectAttributes(span)
+})
+
+test("initOtel 上报链路：只靠静态处理器时 span 上只有进程级常量，不带初始化时环境里的用户 / 渠道", async () => {
+  const exporter = new CapturingSpanExporter()
+  await withEnv(SANDBOX_ENV, () => {
+    initOtel(APM_CONFIG, { traceExporter: exporter })
+    // 不带本轮快照的 span（如无法归属到任何轮次的调用）：只有静态处理器注入的进程级常量
+    const root = beginRootSpan(Date.now(), undefined, "agent-a")
+    assert.ok(root, "应创建 root span")
+    root!.span.end()
+    reportEvents(TURN_EVENTS, undefined)
+  })
+  await shutdownOtel()
+
+  assert.ok(exporter.exported.length > 1)
+  for (const span of exporter.exported) {
+    assert.equal(span.attributes["agentarts.agent.version"], "1.4.0", `"${span.name}" 带进程级常量`)
+    assert.equal(span.attributes["agentarts.user.id"], undefined, `"${span.name}" 不沿用初始化时的用户`)
+    assert.equal(span.attributes["agentarts.channel.id"], undefined, `"${span.name}" 不沿用初始化时的渠道`)
+  }
+})
+
+test("协调器逐轮读取请求级属性：同进程切换用户 / 渠道后，后续轮次的根 span 与子 span 带新值，缺失字段不沿用", async () => {
+  const exporter = new CapturingSpanExporter()
+  const silentLogger = { info: () => {}, warn: () => {}, debug: () => {} }
+  const session = { id: "s1", header: {} }
+  const standalone: TurnEventRecord[] = []
+  const memoryInfo = {
+    method: "POST",
+    spanName: "memory.add_messages",
+    operation: "add_messages",
+    memoryType: "short_term" as const,
+    endpoint: "https://memory.example.com/v1/core/spaces/space-1/sessions/x/messages",
+    spaceId: "space-1"
+  }
+  await withEnv(CLEAR_SANDBOX_ENV, async () => {
+    // 进程级常量在初始化时读取一次
+    process.env.AGENT_VERSION = "1.4.0"
+    initOtel({ ...APM_CONFIG, agentarts_agent_project_id: "project-from-config" }, { traceExporter: exporter })
+    const coordinator = new DshTraceCoordinator(
+      { agent_name: "a", features: { debug: false, captureMessageContent: false, linkSubagentTrace: true }, otel: {} },
+      "u1",
+      silentLogger
+    )
+    coordinator.onTurnStart = (startTime, parentContext, subagentName, isSubagent, requestAttributes) =>
+      beginRootSpan(startTime, parentContext, subagentName, isSubagent, requestAttributes)
+    coordinator.onTurnComplete = (events, handle) => reportEvents(events, handle)
+    coordinator.onMemoryStandalone = (event) => {
+      standalone.push(event)
+      reportMemoryEvent(event)
+    }
+    coordinator.adoptSession(session)
+    // 第一轮：用户 A、渠道 A、沙箱注入的项目 ID（优先于配置项）
+    process.env.AGENTARTS_USER_ID = "user-A"
+    process.env.AGENTARTS_CHANNEL_ID = "channel-A"
+    process.env.AGENTARTS_AGENT_PROJECT_ID = "project-A"
+    coordinator.onSessionEvent(session, { type: "turn/start", time: Date.now(), data: { turn: 1 } })
+    // 托管运行时在第二轮开始前切换环境：用户 B、渠道未提供（删除）、项目 ID 未提供
+    process.env.AGENTARTS_USER_ID = "user-B"
+    delete process.env.AGENTARTS_CHANNEL_ID
+    delete process.env.AGENTARTS_AGENT_PROJECT_ID
+    coordinator.onSessionEvent(session, { type: "turn/start", time: Date.now() + 5, data: { turn: 2 } })
+    coordinator.onSessionEvent(session, { type: "turn/end", time: Date.now() + 10, data: { turn: 2, reason: { kind: "stop" } } })
+    coordinator.disposeSession(session)
+    // 会话销毁后的独立 memory 调用：带该会话最近一轮（第二轮）的快照
+    const ticket = coordinator.beginMemoryCall(memoryInfo)
+    coordinator.endMemoryCall(ticket, { ...memoryInfo, startMs: Date.now(), endMs: Date.now() + 1, statusCode: 200 })
+  })
+  await shutdownOtel()
+
+  const byName = (name: string) => exporter.exported.filter((span) => span.name === name)
+  // 顶层会话的根 span 名取 initOtel 配置的智能体名（未配置时为 dsh_agent）
+  const roots = byName("invoke_agent dsh_agent")
+  assert.equal(roots.length, 2, "两轮各一个根 span")
+  assert.equal(roots[0].attributes["agentarts.user.id"], "user-A", "第一轮根 span 带用户 A")
+  assert.equal(roots[0].attributes["agentarts.channel.id"], "channel-A")
+  assert.equal(roots[0].attributes["agentarts.project.id"], "project-A", "沙箱注入的项目 ID 优先于配置项")
+  assert.equal(roots[1].attributes["agentarts.user.id"], "user-B", "第二轮根 span 带用户 B，不再是首个用户")
+  assert.equal(roots[1].attributes["agentarts.channel.id"], undefined, "第二轮没有渠道：不沿用第一轮的渠道")
+  assert.equal(roots[1].attributes["agentarts.project.id"], "project-from-config", "第二轮沙箱未注入项目 ID：回退到配置项")
+  for (const span of exporter.exported) {
+    assert.equal(span.attributes["agentarts.agent.version"], "1.4.0", `"${span.name}" 带进程级常量`)
+  }
+  const memory = byName("memory.add_messages")
+  assert.equal(memory.length, 1, "会话销毁后的 memory 调用是独立根 span")
+  assert.equal(memory[0].attributes["agentarts.user.id"], "user-B", "独立 memory span 带该会话最近一轮的用户")
+  assert.equal(memory[0].attributes["agentarts.channel.id"], undefined, "最近一轮没有渠道，不沿用更早轮次的值")
+  assert.equal(standalone[0]["agentarts.user.id"], "user-B", "独立事件携带会话最近一轮的请求级属性")
 })
 
 test("initOtel 上报链路：环境变量未设置时 span 上不出现 agentarts.* 属性", async () => {
@@ -384,7 +521,8 @@ test("initOtel 上报链路：沙箱注入了 AGENTARTS_AGENT_PROJECT_ID 时优�
     // 沙箱变量与配置项取值不同：span 上应是沙箱变量的值
     await withEnv(SANDBOX_ENV, () => {
       initOtel(APM_CONFIG_WITH_AGENT_PROJECT, { traceExporter: exporter })
-      const root = beginRootSpan(Date.now(), undefined, "agent-a")
+      // 协调器在每轮开始时读取请求级属性并传给根 span
+      const root = beginRootSpan(Date.now(), undefined, "agent-a", false, requestAttributesFromEnv())
       assert.ok(root, "应创建 root span")
       root!.span.end()
     })
@@ -428,7 +566,8 @@ test("initOtel 上报链路：由配置项回填 agentarts.project.id 时，日�
     const line = logText.split("\n").find((text) => text.includes("project span attributes:"))
     assert.ok(line, "日志中应有 project span attributes 一行")
     assert.ok(line!.includes('"configFallback":["agentarts.project.id"]'), `应标记由配置回填的属性键：${line}`)
-    assert.ok(line!.includes('"AGENTARTS_AGENT_PROJECT_ID"'), "沙箱变量未注入，仍列入 missingEnv")
+    assert.ok(line!.includes('"requestScopedEnv":["AGENTARTS_AGENT_PROJECT_ID"'), `请求级变量不在初始化时读取，只列出变量名：${line}`)
+    assert.equal(line!.includes('"missingEnv":["AGENTARTS_AGENT_PROJECT_ID"'), false, "请求级变量不列入初始化时的 missingEnv")
     assert.ok(logText.includes('"agentProjectIdSource":"config"'), "初始化日志记录智能体项目 ID 的来源为配置项")
     assert.equal(logText.includes(APM_CONFIG_WITH_AGENT_PROJECT.agentarts_agent_project_id), false, "日志不应包含配置项的取值")
   } finally {
@@ -460,7 +599,7 @@ test("initOtel 初始化日志只记录属性键名与缺失变量名，不写�
     initLogger(logsDir, 0)
     await withEnv(markerEnv, () => {
       initOtel(APM_CONFIG, { traceExporter: exporter })
-      const root = beginRootSpan(Date.now(), undefined, "agent-a")
+      const root = beginRootSpan(Date.now(), undefined, "agent-a", false, requestAttributesFromEnv())
       assert.ok(root, "应创建 root span")
       root!.span.end()
     })
@@ -471,8 +610,20 @@ test("initOtel 初始化日志只记录属性键名与缺失变量名，不写�
     const logText = fs.readFileSync(path.join(logsDir, todayLogName()), "utf8")
     const line = logText.split("\n").find((text) => text.includes("project span attributes:"))
     assert.ok(line, "日志中应有 project span attributes 一行")
-    for (const key of Object.values(PROJECT_ATTRIBUTE_ENV_KEYS)) {
-      assert.ok(line!.includes(key), `日志应包含已读到的属性键名 ${key}`)
+    // 进程级常量在初始化时读取：列出属性键名；请求级变量逐轮读取，初始化时只列出变量名
+    assert.ok(line!.includes(`"present":["${PROJECT_ATTRIBUTE_ENV_KEYS.AGENT_VERSION}"]`), `日志应包含进程级属性的键名：${line}`)
+    assert.deepEqual(
+      PROCESS_SCOPED_ENV_NAMES,
+      ["AGENT_VERSION"],
+      "只有 Agent 版本是进程级常量"
+    )
+    assert.deepEqual(
+      [...REQUEST_SCOPED_ENV_NAMES].sort(),
+      ["AGENTARTS_AGENT_PROJECT_ID", "AGENTARTS_CHANNEL_ID", "AGENTARTS_USER_ID", "AGENTARTS_WORKSPACE_ID"].sort(),
+      "请求级变量与 adapter turn-control 逐轮切换的 4 个变量一致"
+    )
+    for (const name of REQUEST_SCOPED_ENV_NAMES) {
+      assert.ok(line!.includes(`"${name}"`), `日志应列出请求级变量名 ${name}`)
     }
     assert.ok(line!.includes('"missingEnv":[]'), `日志应列出缺失的变量名：${line}`)
     for (const value of Object.values(markerEnv)) {

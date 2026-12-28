@@ -203,8 +203,8 @@ export default class DshMetricsPlugin {
       metrics: config.metrics
     })
     const coordinator = new DshTraceCoordinator(config, userId, dsh.logger)
-    coordinator.onTurnStart = (startTime, parentContext, subagentName, isSubagent) => {
-      return beginRootSpan(startTime, parentContext, subagentName, isSubagent)
+    coordinator.onTurnStart = (startTime, parentContext, subagentName, isSubagent, requestAttributes) => {
+      return beginRootSpan(startTime, parentContext, subagentName, isSubagent, requestAttributes)
     }
     coordinator.onTurnComplete = (events, handle) => {
       if (events.length === 0) return undefined

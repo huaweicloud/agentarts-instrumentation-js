@@ -227,39 +227,93 @@ test("memory 调用本身不算会话活动：挂靠推断不会因为一次调�
   assert.equal(String(coordinator.beginMemoryCall(record()).turn?.session.id), "s1")
 })
 
-test("带 memory 会话 ID 的调用登记归属：之后的调用按登记精确归属，不再靠活动上下文推断", () => {
+const addMessages = { spanName: "memory.add_messages", operation: "add_messages", memoryType: "short_term" as const, memorySessionId: "sess-7" }
+
+test("按活动上下文推断的归属只用于当次调用，不登记为长期归属", () => {
   const { coordinator, standalone, metrics } = makeCoordinator()
   const other = { id: "s2", header: {} }
-  const withSession = { spanName: "memory.add_messages", operation: "add_messages", memoryType: "short_term" as const, memorySessionId: "sess-7" }
   coordinator.adoptSession(session)
   coordinator.adoptSession(other)
   coordinator.onSessionEvent(session, { type: "turn/start", time: 1, data: { turn: 1 } })
-  memoryCall(coordinator, withSession)
+  // 活动上下文推断：挂到 s1 的 turn（只为这一次调用）
+  const inferred = coordinator.beginMemoryCall(record(addMessages))
+  assert.equal(inferred.sessionId, "s1")
   coordinator.onSessionEvent(session, { type: "turn/end", time: 10, data: { turn: 1, reason: { kind: "stop" } } })
   coordinator.disposeSession(session)
-  // 另一个会话随后销毁：按「最近销毁的会话」会猜错，按登记的归属则不会
-  coordinator.onSessionEvent(other, { type: "turn/start", time: 11, data: { turn: 1 } })
-  coordinator.onSessionEvent(other, { type: "turn/end", time: 12, data: { turn: 1, reason: { kind: "stop" } } })
-  coordinator.disposeSession(other)
-  memoryCall(coordinator, withSession)
+  // 没有活动 turn：按「最近销毁的会话」关联到 s1（独立调用）
+  memoryCall(coordinator, addMessages)
   assert.equal(standalone.length, 1)
-  assert.equal(standalone[0]["gen_ai.session.id"], "s1", "capture 推送按登记归属到 s1")
+  assert.equal(standalone[0]["gen_ai.session.id"], "s1", "没有别的候选时按最近销毁的会话关联")
   assert.equal(memoryMetricsOf(metrics).at(-1)!.conversationId, "s1")
+})
 
-  // 已登记的 memory 会话属于 s1：即使 s2 正有工具在执行，也不挂到 s2 的 span 树上
+test("会话 A 销毁后的推送延迟到 B 开始后才追加消息：无法确认时不挂到 B，按无法归属的独立调用处理", () => {
+  const { coordinator, turns, standalone, metrics } = makeCoordinator()
+  const other = { id: "s2", header: {} }
+  const now = Date.now()
+  coordinator.adoptSession(session)
   coordinator.adoptSession(other)
-  coordinator.onSessionEvent(other, { type: "turn/start", time: 20, data: { turn: 2 } })
-  coordinator.onSessionEvent(other, { type: "step/start", time: 21, data: { turn: 2, step: 1 } })
+  coordinator.onSessionEvent(session, { type: "turn/start", time: now - 2_000, data: { turn: 1 } })
+  coordinator.onSessionEvent(session, { type: "turn/end", time: now - 1_000, data: { turn: 1, reason: { kind: "stop" } } })
+  coordinator.disposeSession(session)
+  // 记忆插件在 session/disposed 之后推送 capture：先建会话，此时没有活动 turn，按最近销毁的会话关联到 A
+  memoryCall(coordinator, { spanName: "memory.create_memory_session", operation: "create_memory_session", memoryType: "short_term" })
+  assert.equal(standalone.at(-1)!["gen_ai.session.id"], "s1", "建会话本身归 A")
+  // 建会话的响应还没回来，B 就开始了一轮；此时仅 B 活跃
+  coordinator.onSessionEvent(other, { type: "turn/start", time: now, data: { turn: 1 } })
+  coordinator.onSessionEvent(other, { type: "step/start", time: now + 1, data: { turn: 1, step: 1 } })
+  // 追加消息带着 A 的 memory 会话 ID 与 A 的原文到达：不能挂到 B 的 span 树上
+  const push = record({ ...addMessages, memorySessionId: "memory-session-A", startMs: now + 10, endMs: now + 15 })
+  const ticket = coordinator.beginMemoryCall(push)
+  assert.equal(ticket.turn, undefined, "不挂到 B 的 turn")
+  assert.equal(ticket.sessionId, undefined, "也无法确认属于 A（只是可能）：不按最近销毁的会话推断")
+  coordinator.endMemoryCall(ticket, push)
+  const event = standalone.at(-1)!
+  assert.equal(event["event.name"], "memory.call")
+  assert.equal(event["gen_ai.session.id"], "", "独立根 span，不带会话 ID")
+  assert.equal(event["gen_ai.conversation.id"], undefined)
+  assert.equal(event["gen_ai.memory.session.id"], "memory-session-A", "memory 会话 ID 本身照常记录")
+  assert.equal(event["gen_ai.step.id"], undefined, "不挂到 B 的步骤")
+  assert.equal(memoryMetricsOf(metrics).at(-1)!.conversationId, "")
+  coordinator.onSessionEvent(other, { type: "turn/end", time: now + 20, data: { turn: 1, reason: { kind: "stop" } } })
+  assert.equal(turns.length, 2, "A 与 B 各结束了一轮")
+  assert.equal(turns[1].some((e) => e["event.name"] === "memory.call"), false, "A 的推送不出现在 B 的 turn 里")
+  // 这一次推断没有被缓存：之后 B 自己发起的调用仍按当时上下文逐次推断
+  coordinator.onSessionEvent(other, { type: "turn/start", time: now + 30, data: { turn: 2 } })
+  const later = coordinator.beginMemoryCall(record({ ...addMessages, memorySessionId: "memory-session-B" }))
+  assert.equal(later.unattributed, true, "B 的轮次仍在 A 的销毁窗口内：仍无法确认，继续按无法归属处理")
+})
+
+test("无法确认的判定只针对带 memory 会话 ID、工具之外发出的调用：检索与工具执行中的调用照常挂靠", () => {
+  const { coordinator } = makeCoordinator()
+  const other = { id: "s2", header: {} }
+  const now = Date.now()
+  coordinator.adoptSession(session)
+  coordinator.adoptSession(other)
+  coordinator.onSessionEvent(session, { type: "turn/start", time: now - 2_000, data: { turn: 1 } })
+  coordinator.onSessionEvent(session, { type: "turn/end", time: now - 1_000, data: { turn: 1, reason: { kind: "stop" } } })
+  coordinator.disposeSession(session)
+  coordinator.onSessionEvent(other, { type: "turn/start", time: now, data: { turn: 1 } })
+  coordinator.onSessionEvent(other, { type: "step/start", time: now + 1, data: { turn: 1, step: 1 } })
+  // 不带 memory 会话 ID 的调用（如 recall 的语义检索）：不受影响
+  assert.equal(String(coordinator.beginMemoryCall(record()).turn?.session.id), "s2")
+  // 工具执行过程中发出的调用（如记忆工具）：挂到正在执行的工具
   coordinator.onSessionEvent(other, {
     type: "tool/call",
-    time: 22,
-    data: { turn: 2, step: 1, name: "huawei_memory_search", callId: "c1", arguments: "{}" }
+    time: now + 2,
+    data: { turn: 1, step: 1, name: "huawei_memory_search", callId: "c2", arguments: "{}" }
   })
-  const ticket = coordinator.beginMemoryCall(record(withSession))
-  assert.equal(ticket.turn, undefined, "s1 没有活动 turn：按独立调用处理，不挂到 s2")
-  coordinator.endMemoryCall(ticket, record(withSession))
-  assert.equal(standalone.length, 2)
-  assert.equal(standalone[1]["gen_ai.session.id"], "s1")
+  const inTool = coordinator.beginMemoryCall(record({ ...addMessages, memorySessionId: "sess-new" }))
+  assert.equal(String(inTool.turn?.session.id), "s2")
+  assert.equal(inTool.toolCallId, "c2")
+  assert.equal(inTool.unattributed, undefined)
+  // 没有别的会话刚销毁 / 结束时，带 memory 会话 ID 的调用仍按活动上下文挂靠
+  const fresh = makeCoordinator().coordinator
+  fresh.adoptSession(other)
+  fresh.onSessionEvent(other, { type: "turn/start", time: now, data: { turn: 1 } })
+  const plain = fresh.beginMemoryCall(record(addMessages))
+  assert.equal(String(plain.turn?.session.id), "s2")
+  assert.equal(plain.unattributed, undefined)
 })
 
 test("会话销毁后的 capture 推送：独立事件只带标识类字段，不带上一轮对话的内容与用量", () => {

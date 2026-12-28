@@ -42926,6 +42926,91 @@ function extractToolResultText(message) {
   return mapContent(content).map((p) => p.content || "").filter(Boolean).join("");
 }
 
+// src/project-attributes.ts
+var PROJECT_ATTRIBUTE_ENV_KEYS = {
+  AGENT_VERSION: "agentarts.agent.version",
+  AGENTARTS_AGENT_PROJECT_ID: "agentarts.project.id",
+  AGENTARTS_WORKSPACE_ID: "agentarts.workspace.id",
+  AGENTARTS_USER_ID: "agentarts.user.id",
+  AGENTARTS_CHANNEL_ID: "agentarts.channel.id"
+};
+var PROCESS_SCOPED_ENV_NAMES = ["AGENT_VERSION"];
+var REQUEST_SCOPED_ENV_NAMES = [
+  "AGENTARTS_AGENT_PROJECT_ID",
+  "AGENTARTS_WORKSPACE_ID",
+  "AGENTARTS_USER_ID",
+  "AGENTARTS_CHANNEL_ID"
+];
+function resolveProjectSpanAttributes(env = process.env, envNames = Object.keys(PROJECT_ATTRIBUTE_ENV_KEYS)) {
+  const attributes = {};
+  const missingEnv = [];
+  for (const envName of envNames) {
+    const attributeKey = PROJECT_ATTRIBUTE_ENV_KEYS[envName];
+    if (attributeKey === void 0) continue;
+    const raw = readEnvExact(envName, env);
+    const value = typeof raw === "string" ? raw.trim() : "";
+    if (value) attributes[attributeKey] = value;
+    else missingEnv.push(envName);
+  }
+  return { attributes, missingEnv };
+}
+function resolveRequestScopedSpanAttributes(env = process.env) {
+  return resolveProjectSpanAttributes(env, REQUEST_SCOPED_ENV_NAMES);
+}
+function resolveRequestScopedSpanAttributesSafely(env = process.env, onError) {
+  try {
+    return resolveRequestScopedSpanAttributes(env);
+  } catch (error) {
+    onError?.(error);
+    return { attributes: {}, missingEnv: [...REQUEST_SCOPED_ENV_NAMES] };
+  }
+}
+function emptyProjectSpanAttributes() {
+  return { attributes: {}, missingEnv: Object.keys(PROJECT_ATTRIBUTE_ENV_KEYS) };
+}
+function resolveProjectSpanAttributesSafely(env = process.env, onError, envNames) {
+  try {
+    return envNames === void 0 ? resolveProjectSpanAttributes(env) : resolveProjectSpanAttributes(env, envNames);
+  } catch (error) {
+    onError?.(error);
+    return envNames === void 0 ? emptyProjectSpanAttributes() : { attributes: {}, missingEnv: [...envNames] };
+  }
+}
+var StaticAttributesSpanProcessor = class {
+  constructor(delegate, attributes) {
+    this.delegate = delegate;
+    this.attributes = attributes;
+    this.hasAttributes = Object.keys(attributes).length > 0;
+  }
+  delegate;
+  attributes;
+  hasAttributes;
+  /** 注入失败只告警一次，避免逐 span 刷屏 */
+  injectionFailureReported = false;
+  onStart(span, parentContext) {
+    if (this.hasAttributes) {
+      try {
+        span.setAttributes(this.attributes);
+      } catch (error) {
+        if (!this.injectionFailureReported) {
+          this.injectionFailureReported = true;
+          logError("[agentarts-dsh] project span attributes injection failed; spans are reported without them:", error);
+        }
+      }
+    }
+    this.delegate.onStart(span, parentContext);
+  }
+  onEnd(span) {
+    this.delegate.onEnd(span);
+  }
+  forceFlush() {
+    return this.delegate.forceFlush();
+  }
+  shutdown() {
+    return this.delegate.shutdown();
+  }
+};
+
 // src/metrics/error-type.ts
 var NON_ERROR_CODES = /* @__PURE__ */ new Set([
   "ABORTED",
@@ -43020,7 +43105,6 @@ function classifyErrorType(spanKind, code) {
 // src/coordinator.ts
 var MEMORY_SESSION_MEMORY_MS = 6e4;
 var MEMORY_REMEMBERED_SESSIONS = 8;
-var MEMORY_SESSION_OWNERS = 256;
 var MEMORY_TOOL_PRIORITY_WINDOW_MS = 1e3;
 var MEMORY_BASE_FIELDS = [
   "trace_id",
@@ -43044,6 +43128,9 @@ function memoryBaseFields(base) {
   for (const key of MEMORY_BASE_FIELDS) {
     const value = base[key];
     if (value !== void 0 && value !== null && value !== "") out[key] = value;
+  }
+  for (const key of Object.keys(base)) {
+    if (key.startsWith("agentarts.") && typeof base[key] === "string" && base[key] !== "") out[key] = base[key];
   }
   return out;
 }
@@ -43144,10 +43231,9 @@ var DshTraceCoordinator = class {
   // 子 agent 独立名称：key = childSessionId，value = subagent/catalog 事件注册的 name
   //（父 session 的 catalog 事件写入；子 startTurn 查名用于 root span 名）
   subagentNames = /* @__PURE__ */ new Map();
-  // 最近销毁的会话（按销毁先后）：会话销毁后到达的 memory 调用（capture 推送）据此推断归属的会话
+  // 最近销毁的会话（按销毁先后）：会话销毁后到达的 memory 调用（capture 推送）据此推断归属的会话，
+  // 也用于判断一次调用是否可能来自别的会话（见 isAmbiguousMemoryCall）
   rememberedSessions = [];
-  // memory 会话 ID → DSH 会话 ID：带 memory 会话 ID 的调用据此精确归属（按活动上下文推断成功时登记）
-  memorySessionOwners = /* @__PURE__ */ new Map();
   adoptSession(session) {
     const id = String(session.id);
     const previous = this.sessions.get(id);
@@ -43263,7 +43349,6 @@ var DshTraceCoordinator = class {
     this.sessions.clear();
     this.rootSpanRegistry.clear();
     this.rememberedSessions = [];
-    this.memorySessionOwners.clear();
   }
   // -------------------------------------------------------------------------
   // memory 数据面调用（由 fetch 补丁驱动）
@@ -43272,36 +43357,25 @@ var DshTraceCoordinator = class {
    * memory 数据面请求发出：截取探针当前活动上下文，返回挂靠票据。
    *
    * 会话归属（哪个 DSH 会话发出的调用）与挂靠位置（工具 → 步骤 → 根 span）分开判断：
-   * - URL 里带 memory 会话 ID、且此前登记过它属于哪个 DSH 会话的调用：以登记为准。该会话有活动
-   *   turn 时挂到它的 span 树，否则按独立调用处理（如会话销毁后的 capture 推送）。
-   * - 其余调用按活动上下文推断：正在执行的工具调用（execute_tool）→ 当前步骤（react step）→
-   *   当前 turn 的根 span；多个会话同时活跃时的取舍见 resolveMemoryTurn。推断成功后，带 memory
-   *   会话 ID 的调用顺便登记归属，之后的调用就能精确归属。
+   * - 按活动上下文推断：正在执行的工具调用（execute_tool）→ 当前步骤（react step）→ 当前 turn 的根 span；
+   *   多个会话同时活跃时的取舍见 resolveMemoryTurn。推断结果只用于这一次调用，不登记为长期归属：
+   *   记忆插件在会话销毁后异步推送（先建会话、等响应回来再追加消息），响应可能延迟到别的会话开始之后，
+   *   此时按「当前谁活跃」推断会出错，登记下来会让之后的调用持续错挂。
+   * - 无法确认属于当前活动 turn 的调用（带 memory 会话 ID、不是在工具执行中发出、另有会话刚销毁 / 结束，
+   *   见 isAmbiguousMemoryCall）：不挂到任何会话，按无法归属的独立调用处理。
    * - 没有活动 turn：独立根 span，会话归属在请求结束时再推断（见 endMemoryCall）。
    */
   beginMemoryCall(info) {
-    const memorySessionId = info.memorySessionId;
-    const owner = memorySessionId === void 0 ? void 0 : this.memorySessionOwners.get(memorySessionId);
-    let turn = this.resolveMemoryTurn();
-    if (owner === void 0) {
-      if (turn !== void 0 && memorySessionId !== void 0) {
-        this.rememberMemorySession(memorySessionId, String(turn.session.id));
-      }
-      if (turn === void 0) return {};
-    } else {
-      const ownerTurn = this.sessions.get(owner)?.turn;
-      turn = ownerTurn !== void 0 && !ownerTurn.ended ? ownerTurn : void 0;
-      if (turn === void 0) return { sessionId: owner };
-    }
-    if (turn !== void 0) {
-      const step = turn.step;
-      return {
-        turn,
-        stepId: step === void 0 ? void 0 : `${String(turn.session.id)}:${turn.turn}:${step.step}`,
-        toolCallId: this.runningTool(turn)?.callId,
-        sessionId: String(turn.session.id)
-      };
-    }
+    const turn = this.resolveMemoryTurn();
+    if (turn === void 0) return {};
+    if (this.isAmbiguousMemoryCall(turn, info.memorySessionId, Date.now())) return { unattributed: true };
+    const step = turn.step;
+    return {
+      turn,
+      stepId: step === void 0 ? void 0 : `${String(turn.session.id)}:${turn.turn}:${step.step}`,
+      toolCallId: this.runningTool(turn)?.callId,
+      sessionId: String(turn.session.id)
+    };
   }
   /**
    * memory 数据面请求结束：生成 memory.call 事件并即时产出 MEMORY 指标。
@@ -43322,6 +43396,9 @@ var DshTraceCoordinator = class {
     } else if (ticket?.sessionId !== void 0) {
       conversationId = ticket.sessionId;
       base = this.baseEventOfSession(ticket.sessionId) ?? this.createBaseEvent(void 0, void 0, "memory.call");
+    } else if (ticket?.unattributed === true) {
+      conversationId = "";
+      base = this.createBaseEvent(void 0, void 0, "memory.call");
     } else {
       const remembered = this.resolveRememberedSession(Date.now());
       conversationId = remembered?.sessionId ?? "";
@@ -43345,7 +43422,7 @@ var DshTraceCoordinator = class {
       errorType: record.errorCode === void 0 ? void 0 : classifyErrorType("MEMORY", record.errorCode)
     });
     this.debug(
-      `memory ${record.operation} ${record.errorCode === void 0 ? "ok" : `failed (${record.errorCode})`}${live ? ` in turn ${String(turn.session.id)}:${turn.turn}` : ` (standalone, session ${conversationId || "unknown"})`}` + // 请求体 / 响应体是否采集到（只记长度）：排查 span 上缺 input / output 时先看这里
+      `memory ${record.operation} ${record.errorCode === void 0 ? "ok" : `failed (${record.errorCode})`}${live ? ` in turn ${String(turn.session.id)}:${turn.turn}` : ` (standalone, session ${conversationId || "unknown"})`}${ticket?.unattributed === true ? " [unattributed]" : ""}` + // 请求体 / 响应体是否采集到（只记长度）：排查 span 上缺 input / output 时先看这里
       (this.config.features.captureMessageContent ? ` (request body: ${contentSize(record.input)}, response body: ${contentSize(record.output)})` : "")
     );
   }
@@ -43420,7 +43497,7 @@ var DshTraceCoordinator = class {
     return this.rememberedSessions.find((entry) => entry.sessionId === sessionId)?.base;
   }
   /**
-   * 没有活动 turn 且没有登记归属时，memory 调用最可能属于的会话：MEMORY_SESSION_MEMORY_MS 内最近结束过 turn 的存活会话，
+   * 没有活动 turn 时，memory 调用最可能属于的会话：MEMORY_SESSION_MEMORY_MS 内最近结束过 turn 的存活会话，
    * 或最近销毁的会话（capture 在会话销毁后推送），取两者中时间更近的一个。推断不出时返回 undefined。
    * 会话销毁的监听器可能晚于记忆插件的推送执行，所以在请求结束时而不是发出时推断。
    */
@@ -43438,21 +43515,36 @@ var DshTraceCoordinator = class {
     }
     return best === void 0 ? void 0 : { sessionId: best.sessionId, base: best.base, disposedAt: best.at };
   }
+  /**
+   * 带 memory 会话 ID 的调用是否可能来自别的会话。
+   *
+   * 记忆工具执行过程中发出的调用一定来自正在执行它的会话。其余情况（如会话销毁后的 capture 推送、recall）
+   * 只能按「当前谁活跃」推断；如果此时另有会话在 MEMORY_SESSION_MEMORY_MS 内刚销毁或刚结束 turn，
+   * 调用同样可能是那个会话销毁后的推送：记忆插件先建会话、等建会话的响应回来后才追加消息，
+   * 建会话的响应可能延迟到别的会话开始之后才回来，此时按「当前谁活跃」推断就会挂错。
+   * 无法确认时不挂到当前活动 turn。
+   */
+  isAmbiguousMemoryCall(turn, memorySessionId, nowMs) {
+    if (memorySessionId === void 0) return false;
+    if (this.runningTool(turn) !== void 0) return false;
+    return this.hasRecentOtherSession(String(turn.session.id), nowMs);
+  }
+  /** 除 sessionId 之外，是否有会话在 MEMORY_SESSION_MEMORY_MS 内刚结束 turn 或刚销毁 */
+  hasRecentOtherSession(sessionId, nowMs) {
+    for (const state2 of this.sessions.values()) {
+      if (String(state2.session.id) === sessionId || state2.turn !== void 0 || state2.lastTurnEndMs === void 0) continue;
+      if (nowMs - state2.lastTurnEndMs <= MEMORY_SESSION_MEMORY_MS) return true;
+    }
+    return this.rememberedSessions.some(
+      (entry) => entry.sessionId !== sessionId && nowMs - entry.disposedAt <= MEMORY_SESSION_MEMORY_MS
+    );
+  }
   /** 会话销毁时登记：只保留标识与资源类字段的快照，不保留上一轮对话的内容 */
   rememberSession(state2, disposedAt) {
     const sessionId = String(state2.session.id);
     const base = state2.lastTurnEvent === void 0 ? this.createBaseEvent(state2.session, void 0, "other") : memoryBaseFields(state2.lastTurnEvent);
     this.rememberedSessions.push({ sessionId, disposedAt, base });
     if (this.rememberedSessions.length > MEMORY_REMEMBERED_SESSIONS) this.rememberedSessions.shift();
-  }
-  /** 登记 memory 会话 ID 属于哪个 DSH 会话；超出上限时淘汰最早登记的 */
-  rememberMemorySession(memorySessionId, sessionId) {
-    if (this.memorySessionOwners.has(memorySessionId)) this.memorySessionOwners.delete(memorySessionId);
-    this.memorySessionOwners.set(memorySessionId, sessionId);
-    if (this.memorySessionOwners.size > MEMORY_SESSION_OWNERS) {
-      const oldest = this.memorySessionOwners.keys().next().value;
-      if (oldest !== void 0) this.memorySessionOwners.delete(oldest);
-    }
   }
   // -------------------------------------------------------------------------
   // private: session 管理
@@ -43476,11 +43568,18 @@ var DshTraceCoordinator = class {
     const parentCtx = state2.parentSessionId && this.config.features.linkSubagentTrace ? this.rootSpanRegistry.get(state2.parentSessionId) : void 0;
     const subagentName = this.subagentNames.get(sessionId);
     const isSubagent = state2.parentSessionId !== void 0;
-    const rootSpanHandle = this.onTurnStart?.(startTime, parentCtx, subagentName, isSubagent);
+    const requestAttributes = resolveRequestScopedSpanAttributesSafely(process.env, (error) => {
+      this.warn("request-attributes", `request-scoped project attributes resolution failed; this turn is reported without them: ${errorMessage(error)}`);
+    }).attributes;
+    if (this.config.features.debug && Object.keys(requestAttributes).length > 0) {
+      this.debug(`request-scoped project attributes for turn ${sessionId}:${turn}: ${Object.keys(requestAttributes).join(", ")}`);
+    }
+    const rootSpanHandle = this.onTurnStart?.(startTime, parentCtx, subagentName, isSubagent, requestAttributes);
     state2.turn = {
       session: state2.session,
       turn,
       startTimeMs: startTime,
+      requestAttributes,
       step: void 0,
       contextMessages: [],
       inputs: [],
@@ -43496,7 +43595,7 @@ var DshTraceCoordinator = class {
     if (rootSpanHandle) {
       this.rootSpanRegistry.set(sessionId, rootSpanHandle.context);
     }
-    const turnEvent = this.createBaseEvent(state2.session, turn, "other");
+    const turnEvent = this.createBaseEvent(state2.session, turn, "other", requestAttributes);
     turnEvent.time_unix_nano = msToNanos(startTime);
     turnEvent["gen_ai.agent.type"] = "dsh";
     Object.assign(turnEvent, scalarAttributes(state2.session, turn, this.config.agent_name));
@@ -43675,6 +43774,7 @@ var DshTraceCoordinator = class {
     turn.lastActivityMs = Math.max(turn.lastActivityMs, startTimeMs);
     const inputMessages = this.config.features.captureMessageContent ? mapInputMessages(turn.contextMessages) : [];
     const requestEvent = this.createBaseEvent(session.session, turn.turn, "llm.request");
+    Object.assign(requestEvent, turn.requestAttributes);
     requestEvent.time_unix_nano = msToNanos(startTimeMs);
     Object.assign(requestEvent, scalarAttributes(session.session, turn.turn, this.config.agent_name));
     requestEvent["gen_ai.step.id"] = `${String(options.sessionId)}:${turn.turn}:${step.step}`;
@@ -43785,6 +43885,7 @@ var DshTraceCoordinator = class {
     const step = turn?.step;
     if (turn === void 0 || step === void 0 || !step.llms.has(state2)) return;
     const responseEvent = this.createBaseEvent(session.session, turn.turn, "llm.response");
+    Object.assign(responseEvent, turn.requestAttributes);
     responseEvent.time_unix_nano = msToNanos(endTime);
     Object.assign(responseEvent, scalarAttributes(session.session, turn.turn, this.config.agent_name));
     responseEvent["gen_ai.step.id"] = `${String(state2.options.sessionId)}:${turn.turn}:${step.step}`;
@@ -43867,6 +43968,7 @@ var DshTraceCoordinator = class {
     const step = turn?.step;
     if (turn === void 0 || turn.turn !== data.turn || step === void 0 || step.step !== data.step) return;
     const callEvent = this.createBaseEvent(state2.session, data.turn, "tool.call");
+    Object.assign(callEvent, turn.requestAttributes);
     callEvent.time_unix_nano = msToNanos(startTime);
     Object.assign(callEvent, scalarAttributes(state2.session, data.turn, this.config.agent_name));
     callEvent["gen_ai.step.id"] = `${String(state2.session.id)}:${data.turn}:${data.step}`;
@@ -43906,6 +44008,7 @@ var DshTraceCoordinator = class {
     const isError = data.error !== void 0;
     const resultText = extractToolResultText(message);
     const resultEvent = this.createBaseEvent(state2.session, data.turn, "tool.result");
+    Object.assign(resultEvent, state2.turn?.requestAttributes);
     resultEvent.time_unix_nano = msToNanos(endTime);
     Object.assign(resultEvent, scalarAttributes(state2.session, data.turn, this.config.agent_name));
     resultEvent["gen_ai.step.id"] = `${String(state2.session.id)}:${data.turn}:${data.step}`;
@@ -43939,6 +44042,7 @@ var DshTraceCoordinator = class {
     const session = turn.session;
     const message = error instanceof Error ? error.message : String(error);
     const resultEvent = this.createBaseEvent(session, turn.turn, "tool.result");
+    Object.assign(resultEvent, turn.requestAttributes);
     resultEvent.time_unix_nano = msToNanos(endTime);
     Object.assign(resultEvent, scalarAttributes(session, turn.turn, this.config.agent_name));
     resultEvent["gen_ai.step.id"] = `${String(session.id)}:${turn.turn}:${step.step}`;
@@ -43984,8 +44088,11 @@ var DshTraceCoordinator = class {
   // -------------------------------------------------------------------------
   // private: EventRecord 创建
   // -------------------------------------------------------------------------
-  /** 事件记录的公共字段；session / turn 省略时（无法归属到会话的 memory 调用）会话类字段留空 */
-  createBaseEvent(session, turn, eventName) {
+  /**
+   * 事件记录的公共字段；session / turn 省略时（无法归属到会话的 memory 调用）会话类字段留空。
+   * requestAttributes 为所属 turn 开始时读取的请求级项目维度属性（agentarts.*），随事件带到 span 上。
+   */
+  createBaseEvent(session, turn, eventName, requestAttributes = {}) {
     const otel = this.config.otel;
     const sessionId = session === void 0 ? "" : String(session.id);
     return {
@@ -44004,13 +44111,18 @@ var DshTraceCoordinator = class {
       "gen_ai.project.id": otel?.agentarts_project_id ?? "",
       "resource_version": detectDshVersion(),
       "gen_ai.call.status": true,
-      "event.name": eventName
+      "event.name": eventName,
+      ...requestAttributes
     };
   }
   // -------------------------------------------------------------------------
   // private: 日志
   // -------------------------------------------------------------------------
-  /** turn 开始回调：由 plugin.ts 注入 otel-reporter 的 beginRootSpan（提前创建 root span，返回句柄；subagentName 为子 agent 独立名称） */
+  /**
+   * turn 开始回调：由 plugin.ts 注入 otel-reporter 的 beginRootSpan（提前创建 root span，返回句柄；
+   * subagentName 为子 agent 独立名称；requestAttributes 为本轮开始时读取的请求级项目维度属性，
+   * 写到提前创建的根 span 上）
+   */
   onTurnStart = null;
   /** turn 完成回调：由 plugin.ts 注入 otel-reporter 的 reportEvents（带提前创建的 handle，返回 root context） */
   onTurnComplete = null;
@@ -44349,71 +44461,6 @@ var import_sdk_trace_base = __toESM(require_index_shim(), 1);
 var import_core7 = __toESM(require_src(), 1);
 var import_grpc_js = __toESM(require_src7(), 1);
 var import_exporter_trace_otlp_grpc = __toESM(require_src12(), 1);
-
-// src/project-attributes.ts
-var PROJECT_ATTRIBUTE_ENV_KEYS = {
-  AGENT_VERSION: "agentarts.agent.version",
-  AGENTARTS_AGENT_PROJECT_ID: "agentarts.project.id",
-  AGENTARTS_WORKSPACE_ID: "agentarts.workspace.id",
-  AGENTARTS_USER_ID: "agentarts.user.id",
-  AGENTARTS_CHANNEL_ID: "agentarts.channel.id"
-};
-function resolveProjectSpanAttributes(env = process.env) {
-  const attributes = {};
-  const missingEnv = [];
-  for (const [envName, attributeKey] of Object.entries(PROJECT_ATTRIBUTE_ENV_KEYS)) {
-    const raw = readEnvExact(envName, env);
-    const value = typeof raw === "string" ? raw.trim() : "";
-    if (value) attributes[attributeKey] = value;
-    else missingEnv.push(envName);
-  }
-  return { attributes, missingEnv };
-}
-function emptyProjectSpanAttributes() {
-  return { attributes: {}, missingEnv: Object.keys(PROJECT_ATTRIBUTE_ENV_KEYS) };
-}
-function resolveProjectSpanAttributesSafely(env = process.env, onError) {
-  try {
-    return resolveProjectSpanAttributes(env);
-  } catch (error) {
-    onError?.(error);
-    return emptyProjectSpanAttributes();
-  }
-}
-var StaticAttributesSpanProcessor = class {
-  constructor(delegate, attributes) {
-    this.delegate = delegate;
-    this.attributes = attributes;
-    this.hasAttributes = Object.keys(attributes).length > 0;
-  }
-  delegate;
-  attributes;
-  hasAttributes;
-  /** 注入失败只告警一次，避免逐 span 刷屏 */
-  injectionFailureReported = false;
-  onStart(span, parentContext) {
-    if (this.hasAttributes) {
-      try {
-        span.setAttributes(this.attributes);
-      } catch (error) {
-        if (!this.injectionFailureReported) {
-          this.injectionFailureReported = true;
-          logError("[agentarts-dsh] project span attributes injection failed; spans are reported without them:", error);
-        }
-      }
-    }
-    this.delegate.onStart(span, parentContext);
-  }
-  onEnd(span) {
-    this.delegate.onEnd(span);
-  }
-  forceFlush() {
-    return this.delegate.forceFlush();
-  }
-  shutdown() {
-    return this.delegate.shutdown();
-  }
-};
 
 // src/export-resend.ts
 var import_core6 = __toESM(require_src(), 1);
@@ -44898,14 +44945,14 @@ function initTracePipeline(config, resource, options) {
       EXPORT_RETRY_BACKOFF_MS
     );
     const maxExportBatchSize = resolveExportBatchSize();
-    const projectAttributes = resolveProjectSpanAttributesSafely(process.env, (error) => {
+    const processAttributes = resolveProjectSpanAttributesSafely(process.env, (error) => {
       logError("[agentarts-dsh] project span attributes resolution failed; spans are reported without them:", error);
-    });
+    }, PROCESS_SCOPED_ENV_NAMES);
     const agentProjectId = resolveAgentProjectId(config);
     const configFallback = [];
-    const staticAttributes = { ...projectAttributes.attributes };
+    const staticAttributes = { ...processAttributes.attributes };
     const agentProjectKey = PROJECT_ATTRIBUTE_ENV_KEYS.AGENTARTS_AGENT_PROJECT_ID;
-    if (!staticAttributes[agentProjectKey] && agentProjectId.source === "config") {
+    if (agentProjectId.source === "config") {
       staticAttributes[agentProjectKey] = agentProjectId.value;
       configFallback.push(agentProjectKey);
     }
@@ -44913,7 +44960,9 @@ function initTracePipeline(config, resource, options) {
       present: Object.keys(staticAttributes),
       // 由配置项回填的属性键（沙箱未注入对应的环境变量）
       configFallback,
-      missingEnv: projectAttributes.missingEnv
+      missingEnv: processAttributes.missingEnv,
+      // 请求级属性不在初始化时读取（逐轮变化，见 coordinator.ts 的 startTurn）
+      requestScopedEnv: Object.keys(PROJECT_ATTRIBUTE_ENV_KEYS).filter((name) => !PROCESS_SCOPED_ENV_NAMES.includes(name))
     });
     const batchProcessor = new import_sdk_trace_base.BatchSpanProcessor(traceExporter, {
       maxExportBatchSize,
@@ -46516,7 +46565,7 @@ function resolveRootSpanName(explicitAgentName, isSubagent) {
   if (isSubagent) return "invoke_agent subagent";
   return rootSpanName();
 }
-function beginRootSpan(startTime, parentContext, agentName, isSubagent = false) {
+function beginRootSpan(startTime, parentContext, agentName, isSubagent = false, requestAttributes = {}) {
   const tracer = pipelineState.tracer;
   if (!tracer) return void 0;
   try {
@@ -46536,6 +46585,7 @@ function beginRootSpan(startTime, parentContext, agentName, isSubagent = false) 
     span.setAttribute("gen_ai.operation.name", "invoke_agent");
     span.setAttribute("gen_ai.span.kind", "AGENT");
     if (parentContext) span.setAttribute("dsh.subagent", true);
+    applyRequestAttributes(span, requestAttributes);
     const sc = span.spanContext();
     logDebug("[agentarts-dsh] OTel root span begun:", {
       name: spanName,
@@ -47122,7 +47172,20 @@ function buildCommonSpanAttrs(event) {
   if (event["resource_version"]) attrs["resource_version"] = event["resource_version"];
   if (event["dsh.session.parent_id"]) attrs["dsh.session.parent_id"] = event["dsh.session.parent_id"];
   if (event["dsh.session.origin"]) attrs["dsh.session.origin"] = event["dsh.session.origin"];
+  for (const [key, value] of Object.entries(event)) {
+    if (key.startsWith("agentarts.") && typeof value === "string" && value !== "") attrs[key] = value;
+  }
   return attrs;
+}
+function applyRequestAttributes(span, attributes) {
+  for (const [key, value] of Object.entries(attributes)) {
+    if (typeof value === "string" && value !== "") {
+      try {
+        span.setAttribute(key, value);
+      } catch {
+      }
+    }
+  }
 }
 function parseSkillNameFromTool(callEvent, resultEvent) {
   const toolName = callEvent?.["gen_ai.tool.name"] || resultEvent?.["gen_ai.tool.name"];
@@ -47401,8 +47464,11 @@ function identifyMemoryRequest(method, url) {
 }
 function memoryErrorCode(error, statusCode, signal) {
   if (statusCode !== void 0) {
-    if (statusCode >= 200 && statusCode < 300) return void 0;
-    return Number.isInteger(statusCode) ? `HTTP_${statusCode}` : "HTTP_ERROR";
+    const bodyPhaseFailure = error !== void 0 && error !== null && statusCode >= 200 && statusCode < 300;
+    if (!bodyPhaseFailure) {
+      if (statusCode >= 200 && statusCode < 300) return void 0;
+      return Number.isInteger(statusCode) ? `HTTP_${statusCode}` : "HTTP_ERROR";
+    }
   }
   if (signal?.aborted === true) {
     return signal.reason?.name === "TimeoutError" ? "TIMEOUT" : "ABORTED";
@@ -47417,6 +47483,7 @@ function memoryErrorCode(error, statusCode, signal) {
 
 // src/memory/fetch-patch.ts
 var MEMORY_BODY_READ_TIMEOUT_MS = 5e3;
+var MEMORY_BODY_READ_MAX_BYTES = 2 * 1024 * 1024;
 var ERROR_MESSAGE_MAX_CHARS2 = 500;
 var PATCH_KEY = "__agentartsDshMemoryFetchPatch__";
 function requestMethod(input, init) {
@@ -47434,15 +47501,6 @@ function requestSignal(input, init) {
   const signal = init?.signal ?? (input && typeof input === "object" ? input.signal : void 0);
   return signal && typeof signal === "object" ? signal : void 0;
 }
-function cancelCopy(stream) {
-  return () => {
-    try {
-      void stream?.cancel?.()?.catch?.(() => {
-      });
-    } catch {
-    }
-  };
-}
 function formText(form) {
   const entries = {};
   for (const [name, value] of form.entries()) {
@@ -47450,20 +47508,72 @@ function formText(form) {
   }
   return JSON.stringify(entries);
 }
-async function streamToText(stream) {
-  const reader = stream.getReader();
-  const decoder = new TextDecoder();
-  let text = "";
-  for (; ; ) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    text += typeof value === "string" ? value : decoder.decode(value, { stream: true });
-  }
-  return text + decoder.decode();
-}
 function describeBody(body) {
   const name = body?.constructor?.name;
   return typeof name === "string" && name !== "" ? name : typeof body;
+}
+async function readStreamCopy(stream, signal) {
+  if (stream === null || stream === void 0) return { text: "" };
+  let reader;
+  try {
+    reader = stream.getReader();
+  } catch (error) {
+    return { reason: "error", error };
+  }
+  const decoder = new TextDecoder();
+  const chunks = [];
+  let bytes = 0;
+  let timer;
+  let onAbort;
+  let settle = () => {
+  };
+  const stopped = new Promise((resolve2) => {
+    settle = resolve2;
+  });
+  const readLoop = (async () => {
+    for (; ; ) {
+      const { done, value } = await reader.read();
+      if (done) return { text: chunks.join("") + decoder.decode() };
+      const chunk = typeof value === "string" ? value : decoder.decode(value, { stream: true });
+      bytes += typeof value === "string" ? Buffer.byteLength(value) : Number(value?.byteLength ?? 0);
+      if (bytes > MEMORY_BODY_READ_MAX_BYTES) return { reason: "overflow" };
+      chunks.push(chunk);
+    }
+  })().catch((error) => ({ reason: "error", error }));
+  timer = setTimeout(() => settle({ reason: "timeout" }), MEMORY_BODY_READ_TIMEOUT_MS);
+  timer.unref?.();
+  if (signal && typeof signal.addEventListener === "function") {
+    if (signal.aborted === true) settle({ reason: "aborted", error: signal.reason });
+    else {
+      onAbort = () => settle({ reason: "aborted", error: signal.reason });
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  }
+  const result = await Promise.race([readLoop, stopped]);
+  if (timer !== void 0) clearTimeout(timer);
+  if (onAbort !== void 0) {
+    try {
+      signal.removeEventListener("abort", onAbort);
+    } catch {
+    }
+  }
+  try {
+    await reader.cancel();
+  } catch {
+  }
+  try {
+    reader.releaseLock();
+  } catch {
+  }
+  return result;
+}
+async function readBlobCopy(blob) {
+  if (blob.size > MEMORY_BODY_READ_MAX_BYTES) return { reason: "overflow" };
+  try {
+    return { text: await blob.text() };
+  } catch (error) {
+    return { reason: "error", error };
+  }
 }
 function captureRequestInput(input, init) {
   const body = init?.body;
@@ -47479,7 +47589,7 @@ function captureRequestInput(input, init) {
       return { init, unreadable: "Request cannot be cloned" };
     }
     if (copy.body === null) return { init };
-    return { init, copy: { read: () => copy.text(), cancel: cancelCopy(copy.body) } };
+    return { init, copy: { read: (signal) => readStreamCopy(copy.body, signal) } };
   }
   if (typeof body === "string") return { init, text: body };
   if (body instanceof Uint8Array) return { init, text: Buffer.from(body).toString("utf8") };
@@ -47488,12 +47598,11 @@ function captureRequestInput(input, init) {
   if (body instanceof URLSearchParams) return { init, text: body.toString() };
   if (typeof FormData !== "undefined" && body instanceof FormData) return { init, text: formText(body) };
   if (typeof Blob !== "undefined" && body instanceof Blob) {
-    return { init, copy: { read: () => body.text(), cancel: () => {
-    } } };
+    return { init, copy: { read: () => readBlobCopy(body) } };
   }
   if (typeof body.getReader === "function" && typeof body.tee === "function") {
     const [forRequest, forProbe] = body.tee();
-    return { init: { ...init, body: forRequest }, copy: { read: () => streamToText(forProbe), cancel: cancelCopy(forProbe) } };
+    return { init: { ...init, body: forRequest }, copy: { read: (signal) => readStreamCopy(forProbe, signal) } };
   }
   return { init, unreadable: `unsupported body type: ${describeBody(body)}` };
 }
@@ -47510,33 +47619,23 @@ function describeError(error) {
   const text = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
   return text.replace(/(https?:\/\/)[^/@\s]*@/gi, "$1***@").replace(/(https?:\/\/[^\s?'"]*)\?[^\s'"]*/gi, "$1?[redacted]").slice(0, ERROR_MESSAGE_MAX_CHARS2);
 }
-function readCopy(read, cancel) {
-  return new Promise((resolve2) => {
-    const timer = setTimeout(() => {
-      cancel();
-      resolve2(void 0);
-    }, MEMORY_BODY_READ_TIMEOUT_MS);
-    timer.unref?.();
-    read().then(
-      (text) => {
-        clearTimeout(timer);
-        resolve2(typeof text === "string" ? text : void 0);
-      },
-      () => {
-        clearTimeout(timer);
-        resolve2(void 0);
-      }
-    );
-  });
+function streamInterruptedError() {
+  return new TypeError("response body stream interrupted while reading");
 }
-function readResponseBody(response) {
+function readResponseBody(response, signal) {
   let clone;
   try {
     clone = response.clone();
-  } catch {
-    return Promise.resolve(void 0);
+  } catch (error) {
+    return Promise.resolve({ reason: "error", error });
   }
-  return readCopy(() => clone.text(), cancelCopy(clone.body));
+  if (clone !== null && typeof clone === "object" && !("body" in clone) && typeof clone.text === "function") {
+    return clone.text().then(
+      (text) => ({ text }),
+      (error) => ({ reason: "error", error })
+    );
+  }
+  return readStreamCopy(clone?.body, signal);
 }
 function copyOwnProperties(source, target) {
   for (const key of [...Object.getOwnPropertyNames(source), ...Object.getOwnPropertySymbols(source)]) {
@@ -47546,6 +47645,9 @@ function copyOwnProperties(source, target) {
     }
   }
 }
+function isCallFailure(result) {
+  return result !== void 0 && (result.reason === "aborted" || result.reason === "error");
+}
 function observeMemoryCall(original, self2, input, init, info, observer) {
   const startMs = Date.now();
   let ticket;
@@ -47553,6 +47655,7 @@ function observeMemoryCall(original, self2, input, init, info, observer) {
   let callInit = init;
   let inputCopy;
   const partial = {};
+  const signal = requestSignal(input, init);
   try {
     ticket = observer.onStart?.(info);
     capture = observer.captureContent?.() === true;
@@ -47580,7 +47683,7 @@ function observeMemoryCall(original, self2, input, init, info, observer) {
         input: outcome.input ?? partial.input,
         responseSizeBytes: outcome.responseSizeBytes ?? partial.responseSizeBytes,
         statusCode: outcome.statusCode,
-        errorCode: memoryErrorCode(outcome.error, outcome.statusCode, requestSignal(input, init)),
+        errorCode: memoryErrorCode(outcome.error, outcome.statusCode, signal),
         errorMessage: outcome.error === void 0 ? void 0 : describeError(outcome.error),
         output: outcome.output
       };
@@ -47592,19 +47695,36 @@ function observeMemoryCall(original, self2, input, init, info, observer) {
     try {
       endMs = Date.now();
       if (response !== void 0) partial.responseSizeBytes = contentLength(response);
-      const outputCopy = response === void 0 || !capture ? void 0 : readResponseBody(response);
+      const outputCopy = response === void 0 || !capture ? void 0 : readResponseBody(response, signal);
       if (inputCopy === void 0 && outputCopy === void 0) {
         finalize({ statusCode, error, responseSizeBytes: partial.responseSizeBytes });
         return;
       }
-      void Promise.all([inputCopy ? readCopy(inputCopy.read, inputCopy.cancel) : Promise.resolve(void 0), outputCopy ?? Promise.resolve(void 0)]).then(
-        ([input2, output]) => finalize({
-          statusCode,
-          input: input2,
-          output,
-          responseSizeBytes: output === void 0 ? void 0 : Buffer.byteLength(output)
-        }),
-        () => finalize({ statusCode, responseSizeBytes: partial.responseSizeBytes })
+      void Promise.all([inputCopy ? inputCopy.read(signal) : Promise.resolve(void 0), outputCopy ?? Promise.resolve(void 0)]).then(
+        ([inputResult, outputResult]) => {
+          const failure = isCallFailure(outputResult) ? outputResult : void 0;
+          if (failure !== void 0 && error === void 0) {
+            endMs = Date.now();
+            finalize({
+              statusCode,
+              error: failure.error ?? streamInterruptedError(),
+              input: inputResult?.text ?? partial.input,
+              responseSizeBytes: partial.responseSizeBytes
+            });
+            return;
+          }
+          if (outputResult !== void 0 && outputResult.text === void 0) {
+            observer.debug?.(`memory ${info.spanName}: response body was not captured (${outputResult.reason ?? "unknown"})`);
+          }
+          finalize({
+            statusCode,
+            error,
+            input: inputResult?.text ?? partial.input,
+            output: outputResult?.text,
+            responseSizeBytes: outputResult?.text === void 0 ? partial.responseSizeBytes : Buffer.byteLength(outputResult.text)
+          });
+        },
+        () => finalize({ statusCode, error, responseSizeBytes: partial.responseSizeBytes })
       );
     } catch {
       finalize({ statusCode, error, responseSizeBytes: partial.responseSizeBytes });
@@ -47811,8 +47931,8 @@ var DshMetricsPlugin = class {
       metrics: config.metrics
     });
     const coordinator = new DshTraceCoordinator(config, userId, dsh.logger);
-    coordinator.onTurnStart = (startTime, parentContext, subagentName, isSubagent) => {
-      return beginRootSpan(startTime, parentContext, subagentName, isSubagent);
+    coordinator.onTurnStart = (startTime, parentContext, subagentName, isSubagent, requestAttributes) => {
+      return beginRootSpan(startTime, parentContext, subagentName, isSubagent, requestAttributes);
     };
     coordinator.onTurnComplete = (events, handle2) => {
       if (events.length === 0) return void 0;
