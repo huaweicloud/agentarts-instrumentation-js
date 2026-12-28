@@ -41770,7 +41770,11 @@ var KNOWN_OTEL_KEYS = [
   "agentarts_agentops_otel_agent_apm_enable",
   "agentarts_agentops_otel_agent_aom_enable",
   "agent_domain_id",
+  // IAM 项目 ID：AOM 的 gRPC projectid 头、指标公共 Label agentarts_project_id、span 属性 gen_ai.project.id
   "agentarts_project_id",
+  // 智能体项目 ID：指标公共 Label agentarts_agent_project_id、span 属性 agentarts.project.id
+  //（沙箱环境变量 AGENTARTS_AGENT_PROJECT_ID 优先，见 resolveAgentProjectId）
+  "agentarts_agent_project_id",
   "agent_resource_id",
   "resource_type",
   // 已废弃：资源版本改由运行中的 DSH 版本提供，此键仅为兼容旧配置而保留识别
@@ -41794,6 +41798,16 @@ var HEADER_VALUE_KEYS = [
 ];
 function sanitizeHeaderValue(value) {
   return String(value ?? "").replace(/[\u0000-\u001f\u007f]/g, "");
+}
+var AGENT_PROJECT_ID_SANDBOX_ENV = "AGENTARTS_AGENT_PROJECT_ID";
+function resolveAgentProjectId(otel, env = process.env) {
+  const sandbox = readEnvExact(AGENT_PROJECT_ID_SANDBOX_ENV, env);
+  const sandboxValue = typeof sandbox === "string" ? sandbox.trim() : "";
+  if (sandboxValue) return { value: sandboxValue, source: "sandbox" };
+  const configured = otel?.agentarts_agent_project_id;
+  const configValue = typeof configured === "string" ? configured.trim() : "";
+  if (configValue) return { value: configValue, source: "config" };
+  return { value: "", source: null };
 }
 var DEFAULT_RESOURCE_TYPE = "agent";
 var KNOWN_RESOURCE_TYPES = ["agent", "deepseekharness", "multiagents", "workflow"];
@@ -42096,16 +42110,16 @@ function applyEnvLayer(config) {
   }
   return normalizeMemoryConfig(normalizeBooleanConfig(expanded));
 }
-function resolveReportingState(config) {
+function resolveReportingState(config, env = process.env) {
   const otel = config?.otel ?? {};
   const missing = [];
   const apmWanted = otel.agentarts_agentops_otel_agent_apm_enable === true;
   const apmEnabled = apmWanted && typeof otel.agentarts_agentops_apm_exporter_endpoint === "string" && otel.agentarts_agentops_apm_exporter_endpoint !== "" && typeof otel.agentarts_agentops_apm_token === "string" && otel.agentarts_agentops_apm_token !== "";
   if (apmWanted && !apmEnabled) missing.push("APM (endpoint + token)");
   const aomWanted = otel.agentarts_agentops_otel_agent_aom_enable === true;
-  const aomEnabled = aomWanted && typeof otel.agentarts_agentops_aom_exporter_endpoint === "string" && otel.agentarts_agentops_aom_exporter_endpoint !== "" && typeof otel.agentarts_agentops_aom_access_code === "string" && otel.agentarts_agentops_aom_access_code !== "" && typeof otel.agentarts_agentops_aom_prometheus_id === "string" && otel.agentarts_agentops_aom_prometheus_id !== "" && typeof otel.agentarts_project_id === "string" && otel.agentarts_project_id !== "" && typeof otel.agent_resource_id === "string" && otel.agent_resource_id !== "";
+  const aomEnabled = aomWanted && typeof otel.agentarts_agentops_aom_exporter_endpoint === "string" && otel.agentarts_agentops_aom_exporter_endpoint !== "" && typeof otel.agentarts_agentops_aom_access_code === "string" && otel.agentarts_agentops_aom_access_code !== "" && typeof otel.agentarts_agentops_aom_prometheus_id === "string" && otel.agentarts_agentops_aom_prometheus_id !== "" && typeof otel.agentarts_project_id === "string" && otel.agentarts_project_id !== "" && resolveAgentProjectId(otel, env).value !== "" && typeof otel.agent_resource_id === "string" && otel.agent_resource_id !== "";
   if (aomWanted && !aomEnabled) {
-    missing.push("AOM (endpoint + access code + prometheus id + project id + resource id)");
+    missing.push("AOM (endpoint + access code + prometheus id + project id + agent project id + resource id)");
   }
   const enabled = config?.enabled !== false;
   return { apmEnabled, aomEnabled, ready: enabled && (apmEnabled || aomEnabled), missing };
@@ -42208,7 +42222,7 @@ function unknownKeyIssues(section, obj, knownKeys) {
   }
   return issues;
 }
-function validateConfig(config) {
+function validateConfig(config, env = process.env) {
   const issues = [];
   issues.push(...unknownKeyIssues("config", config, KNOWN_ROOT_KEYS));
   if (config.enabled !== void 0 && typeof config.enabled !== "boolean") {
@@ -42349,6 +42363,7 @@ function validateConfig(config) {
     if (!otel.agentarts_agentops_aom_exporter_endpoint) missing.push("agentarts_agentops_aom_exporter_endpoint");
     if (!otel.agentarts_agentops_aom_prometheus_id) missing.push("agentarts_agentops_aom_prometheus_id");
     if (!otel.agentarts_project_id) missing.push("agentarts_project_id");
+    if (!resolveAgentProjectId(otel, env).value) missing.push("agentarts_agent_project_id");
     if (!otel.agent_resource_id) missing.push("agent_resource_id");
     if (missing.length > 0) {
       issues.push({
@@ -44890,8 +44905,18 @@ function initTracePipeline(config, resource, options) {
     const projectAttributes = resolveProjectSpanAttributesSafely(process.env, (error) => {
       logError("[agentarts-dsh] project span attributes resolution failed; spans are reported without them:", error);
     });
+    const agentProjectId = resolveAgentProjectId(config);
+    const configFallback = [];
+    const staticAttributes = { ...projectAttributes.attributes };
+    const agentProjectKey = PROJECT_ATTRIBUTE_ENV_KEYS.AGENTARTS_AGENT_PROJECT_ID;
+    if (!staticAttributes[agentProjectKey] && agentProjectId.source === "config") {
+      staticAttributes[agentProjectKey] = agentProjectId.value;
+      configFallback.push(agentProjectKey);
+    }
     log("[agentarts-dsh] project span attributes:", {
-      present: Object.keys(projectAttributes.attributes),
+      present: Object.keys(staticAttributes),
+      // 由配置项回填的属性键（沙箱未注入对应的环境变量）
+      configFallback,
       missingEnv: projectAttributes.missingEnv
     });
     const batchProcessor = new import_sdk_trace_base.BatchSpanProcessor(traceExporter, {
@@ -44904,7 +44929,7 @@ function initTracePipeline(config, resource, options) {
     pipelineState.tracerProvider = new import_sdk_trace_base.BasicTracerProvider({
       resource,
       spanProcessors: [
-        new CountingSpanProcessor(new StaticAttributesSpanProcessor(batchProcessor, projectAttributes.attributes))
+        new CountingSpanProcessor(new StaticAttributesSpanProcessor(batchProcessor, staticAttributes))
       ]
     });
     pipelineState.tracer = pipelineState.tracerProvider.getTracer(SCOPE_NAME, PROBE_VERSION);
@@ -45001,7 +45026,10 @@ var LABELS = {
   resourceType: "resource_type",
   userId: "user_id",
   conversationId: "conversation_id",
+  // IAM 项目 ID（AOM 的 projectid 头）
   projectId: "agentarts_project_id",
+  // 智能体项目 ID（span 属性 agentarts.project.id）
+  agentProjectId: "agentarts_agent_project_id",
   probeVersion: "probe_version",
   spanKind: "span_kind",
   modelName: "model_name",
@@ -45302,6 +45330,7 @@ function seriesAttributes(common, identity) {
     [LABELS.userId]: identity.userId,
     [LABELS.conversationId]: identity.conversationId,
     [LABELS.projectId]: common.agentarts_project_id,
+    [LABELS.agentProjectId]: common.agentarts_agent_project_id,
     [LABELS.probeVersion]: common.probe_version,
     [LABELS.spanKind]: identity.spanKind,
     // model_name 只对 LLM 有值；其余类型按空值聚合
@@ -45448,6 +45477,7 @@ function buildProbeExportMetrics(common, userId, source, deltas, startTime, endT
       [LABELS.userId]: userId,
       [LABELS.conversationId]: "",
       [LABELS.projectId]: common.agentarts_project_id,
+      [LABELS.agentProjectId]: common.agentarts_agent_project_id,
       [LABELS.probeVersion]: common.probe_version,
       [LABELS.instance]: source.instanceId,
       [LABELS.channel]: channel
@@ -46295,7 +46325,7 @@ function initMetricsPipeline(config, resource, settings, options, apmEnabled) {
     metricMetadata.set("authorization", `Bearer ${sanitizeHeaderValue(config.agentarts_agentops_aom_access_code)}`);
     metricMetadata.set("projectid", sanitizeHeaderValue(config.agentarts_project_id));
     metricMetadata.set("promid", sanitizeHeaderValue(config.agentarts_agentops_aom_prometheus_id));
-    const metricExporter = new import_exporter_metrics_otlp_grpc.OTLPMetricExporter({
+    const metricExporter = options.metricExporter ?? new import_exporter_metrics_otlp_grpc.OTLPMetricExporter({
       url: toGrpcUrl(aomEndpoint),
       metadata: metricMetadata,
       timeoutMillis: EXPORT_TIMEOUT_MS
@@ -46361,6 +46391,9 @@ function initMetricsPipeline(config, resource, settings, options, apmEnabled) {
         resource_id: config.agent_resource_id ?? "",
         resource_type: config.resource_type || DEFAULT_RESOURCE_TYPE,
         agentarts_project_id: config.agentarts_project_id ?? "",
+        // 智能体项目 ID：沙箱环境变量 AGENTARTS_AGENT_PROJECT_ID 优先，其次配置项；
+        // 与调用链通道写入 span 的 agentarts.project.id 取同一个值
+        agentarts_agent_project_id: resolveAgentProjectId(config).value,
         probe_version: PROBE_VERSION
       },
       userId: options.userId ?? "",
@@ -47335,6 +47368,9 @@ function initOtel(config, options = {}) {
     resourceType: config.resource_type || DEFAULT_RESOURCE_TYPE,
     promId: config.agentarts_agentops_aom_prometheus_id,
     projectId: config.agentarts_project_id,
+    // 智能体项目 ID 只记录取值来源（沙箱环境变量 / 配置项），不记录取值：
+    // 沙箱注入的标识不落入本地日志
+    agentProjectIdSource: resolveAgentProjectId(config).source ?? "(not set)",
     export: {
       timeoutMs: EXPORT_TIMEOUT_MS,
       maxAttempts: EXPORT_MAX_ATTEMPTS,

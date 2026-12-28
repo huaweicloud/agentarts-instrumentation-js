@@ -4,7 +4,7 @@
 // 旧的累计型指标（过渡期双发，metrics.legacyMetrics）也在本文件：仪表的创建、Label 构造与记录函数。
 import { MeterProvider, PeriodicExportingMetricReader } from "@opentelemetry/sdk-metrics"
 import type { PeriodicExportingMetricReaderOptions } from "@opentelemetry/sdk-metrics"
-import type { MetricData, ResourceMetrics, ScopeMetrics } from "@opentelemetry/sdk-metrics"
+import type { MetricData, PushMetricExporter, ResourceMetrics, ScopeMetrics } from "@opentelemetry/sdk-metrics"
 import type { Meter } from "@opentelemetry/api"
 import type { ExportResult } from "@opentelemetry/core"
 import { ExportResultCode } from "@opentelemetry/core"
@@ -21,7 +21,7 @@ import {
   recordExportSuccess
 } from "../health.js"
 import { PROBE_VERSION } from "../probe-version.generated.js"
-import { DEFAULT_RESOURCE_TYPE, sanitizeHeaderValue } from "../config.js"
+import { DEFAULT_RESOURCE_TYPE, resolveAgentProjectId, sanitizeHeaderValue } from "../config.js"
 import type { MetricsSettings } from "../config.js"
 import { CallMetricsAggregator } from "../metrics/aggregator.js"
 import { nextWindowBoundary } from "../metrics/aggregator.js"
@@ -827,7 +827,8 @@ export function initMetricsPipeline(
     metricMetadata.set("authorization", `Bearer ${sanitizeHeaderValue(config.agentarts_agentops_aom_access_code)}`)
     metricMetadata.set("projectid", sanitizeHeaderValue(config.agentarts_project_id))
     metricMetadata.set("promid", sanitizeHeaderValue(config.agentarts_agentops_aom_prometheus_id))
-    const metricExporter = new OTLPMetricExporter({
+    // 测试可传入内存导出器以断言导出的数据点；缺省为 OTLP gRPC 导出器
+    const metricExporter: PushMetricExporter = options.metricExporter ?? new OTLPMetricExporter({
       url: toGrpcUrl(aomEndpoint),
       metadata: metricMetadata,
       timeoutMillis: EXPORT_TIMEOUT_MS
@@ -898,6 +899,9 @@ export function initMetricsPipeline(
         resource_id: config.agent_resource_id ?? "",
         resource_type: config.resource_type || DEFAULT_RESOURCE_TYPE,
         agentarts_project_id: config.agentarts_project_id ?? "",
+        // 智能体项目 ID：沙箱环境变量 AGENTARTS_AGENT_PROJECT_ID 优先，其次配置项；
+        // 与调用链通道写入 span 的 agentarts.project.id 取同一个值
+        agentarts_agent_project_id: resolveAgentProjectId(config).value,
         probe_version: PROBE_VERSION
       },
       userId: options.userId ?? "",

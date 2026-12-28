@@ -77,7 +77,10 @@ export const LABELS = {
   resourceType: "resource_type",
   userId: "user_id",
   conversationId: "conversation_id",
+  // IAM 项目 ID（AOM 的 projectid 头）
   projectId: "agentarts_project_id",
+  // 智能体项目 ID（span 属性 agentarts.project.id）
+  agentProjectId: "agentarts_agent_project_id",
   probeVersion: "probe_version",
   spanKind: "span_kind",
   modelName: "model_name",
@@ -89,14 +92,17 @@ export const LABELS = {
 } as const
 
 /**
- * 公共 Label（6 个），对所有调用指标与状态指标默认添加。
- * resource_id / resource_type / agentarts_project_id / probe_version 在进程内恒定，
- * user_id / conversation_id 随调用变化，由事件携带。
+ * 公共 Label（7 个），对所有调用指标与探针自监控指标默认添加。
+ * resource_id / resource_type / agentarts_project_id / agentarts_agent_project_id / probe_version
+ * 在进程内恒定，user_id / conversation_id 随调用变化，由事件携带。
  */
 export interface CommonLabels {
   resource_id: string
   resource_type: string
+  /** IAM 项目 ID */
   agentarts_project_id: string
+  /** 智能体项目 ID（指标定义中的必填公共 Label） */
+  agentarts_agent_project_id: string
   probe_version: string
 }
 

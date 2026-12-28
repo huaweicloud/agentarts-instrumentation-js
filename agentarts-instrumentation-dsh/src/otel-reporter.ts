@@ -16,7 +16,7 @@ import { resourceFromAttributes } from "@opentelemetry/resources"
 import { log, logError, redactEndpoint } from "./logger.js"
 import { resetHealth } from "./health.js"
 import { PROBE_VERSION } from "./probe-version.generated.js"
-import { DEFAULT_RESOURCE_TYPE, detectDshVersion, resolveMetricsSettings } from "./config.js"
+import { DEFAULT_RESOURCE_TYPE, detectDshVersion, resolveAgentProjectId, resolveMetricsSettings } from "./config.js"
 import {
   EXPORT_MAX_ATTEMPTS,
   EXPORT_RETRY_BACKOFF_MS,
@@ -78,6 +78,9 @@ function initOtel(config: AgentArtsOtelConfig, options: InitOtelOptions = {}): s
     resourceType: config.resource_type || DEFAULT_RESOURCE_TYPE,
     promId: config.agentarts_agentops_aom_prometheus_id,
     projectId: config.agentarts_project_id,
+    // 智能体项目 ID 只记录取值来源（沙箱环境变量 / 配置项），不记录取值：
+    // 沙箱注入的标识不落入本地日志
+    agentProjectIdSource: resolveAgentProjectId(config).source ?? "(not set)",
     export: {
       timeoutMs: EXPORT_TIMEOUT_MS,
       maxAttempts: EXPORT_MAX_ATTEMPTS,

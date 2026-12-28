@@ -4,7 +4,13 @@ import assert from "node:assert/strict"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { applyDirectEnvOverrides, loadConfig, readEnvExact } from "../config.js"
+import {
+  AGENT_PROJECT_ID_SANDBOX_ENV,
+  applyDirectEnvOverrides,
+  loadConfig,
+  readEnvExact,
+  resolveAgentProjectId
+} from "../config.js"
 
 /**
  * 模拟 Windows 的 process.env：属性访问不区分大小写，但 Object.keys 保留变量名的原始大小写。
@@ -137,6 +143,54 @@ test("键名环境变量：真实 process.env 下，沙箱变量 AGENTARTS_AGENT
     // 没有配置文件也没有命中任何配置键时 otel 段保持未定义（即没有被覆盖出一个 project id）
     assert.equal(config.otel?.agentarts_project_id, undefined)
   })
+})
+
+test("键名环境变量：agentarts_agent_project_id（智能体项目 ID）可由同名环境变量提供与覆盖", () => {
+  withConfigFile({ otel: { agentarts_agent_project_id: "from-file" } }, (configPath) => {
+    // 同名环境变量未设置时保留文件里的值；沙箱变量在此场景没有注入
+    withEnv({ AGENTARTS_AGENT_PROJECT_ID: undefined }, () => {
+      assert.equal(loadConfig(configPath).otel.agentarts_agent_project_id, "from-file")
+    })
+    withEnv({ agentarts_agent_project_id: "from-env" }, () => {
+      assert.equal(loadConfig(configPath).otel.agentarts_agent_project_id, "from-env", "同名环境变量覆盖配置项")
+    })
+  })
+})
+
+test("resolveAgentProjectId：沙箱变量 AGENTARTS_AGENT_PROJECT_ID 优先，其次配置项；都没有时为空", () => {
+  assert.equal(AGENT_PROJECT_ID_SANDBOX_ENV, "AGENTARTS_AGENT_PROJECT_ID")
+  // 沙箱变量与配置项同时存在：以平台注入的沙箱值为准（与 span 属性 agentarts.project.id 的来源一致）
+  assert.deepEqual(resolveAgentProjectId({ agentarts_agent_project_id: "from-config" }, { AGENTARTS_AGENT_PROJECT_ID: " from-sandbox " }), {
+    value: "from-sandbox",
+    source: "sandbox"
+  })
+  // 沙箱变量缺失或只有空白：回退到配置项
+  assert.deepEqual(resolveAgentProjectId({ agentarts_agent_project_id: " from-config " }, {}), {
+    value: "from-config",
+    source: "config"
+  })
+  assert.deepEqual(resolveAgentProjectId({ agentarts_agent_project_id: "from-config" }, { AGENTARTS_AGENT_PROJECT_ID: "   " }), {
+    value: "from-config",
+    source: "config"
+  })
+  // 都没有：空串，来源为 null（非字符串的配置值按缺失处理）
+  assert.deepEqual(resolveAgentProjectId({}, {}), { value: "", source: null })
+  assert.deepEqual(resolveAgentProjectId(undefined, {}), { value: "", source: null })
+  assert.deepEqual(resolveAgentProjectId({ agentarts_agent_project_id: 123 as unknown as string }, {}), {
+    value: "",
+    source: null
+  })
+})
+
+test("resolveAgentProjectId：Windows 式不区分大小写的环境里，沙箱变量不会被当作配置键 agentarts_agent_project_id 的同名覆盖", () => {
+  // 沙箱变量 AGENTARTS_AGENT_PROJECT_ID 与配置键 agentarts_agent_project_id 只差大小写：
+  // 同名环境变量覆盖按大小写精确匹配，不会把它写进配置；智能体项目 ID 由 resolveAgentProjectId 单独读取
+  const env = windowsLikeEnv({ AGENTARTS_AGENT_PROJECT_ID: "sandbox-agent-project" })
+  const config = { otel: { agentarts_agent_project_id: "from-config" } }
+  const unchanged = applyDirectEnvOverrides(config, env)
+  assert.equal(unchanged, config, "沙箱变量不应命中配置键 agentarts_agent_project_id")
+  assert.equal(unchanged.otel.agentarts_agent_project_id, "from-config")
+  assert.deepEqual(resolveAgentProjectId(unchanged.otel, env), { value: "sandbox-agent-project", source: "sandbox" })
 })
 
 test("键名环境变量：布尔值支持 true/false/1/0/yes/no", () => {

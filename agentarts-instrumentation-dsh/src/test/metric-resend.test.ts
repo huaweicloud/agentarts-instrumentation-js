@@ -44,6 +44,7 @@ function setup(maxExportDataPoints: number) {
     resource_id: "r1",
     resource_type: "agent",
     agentarts_project_id: "p1",
+    agentarts_agent_project_id: "ap1",
     probe_version: "1.0.2"
   }
   const producer = new GenaiMetricProducer({
@@ -221,7 +222,13 @@ test("无法重建的保留快照只丢弃自身：其余单元照常补发，�
   >[0]
   const ancillaryErrors: unknown[] = []
   const guarded = new GenaiMetricProducer({
-    commonLabels: { resource_id: "r1", resource_type: "agent", agentarts_project_id: "p1", probe_version: "1.0.2" },
+    commonLabels: {
+      resource_id: "r1",
+      resource_type: "agent",
+      agentarts_project_id: "p1",
+      agentarts_agent_project_id: "ap1",
+      probe_version: "1.0.2"
+    },
     userId: "u1",
     aggregator: new CallMetricsAggregator({}, millisToHrTime(0)),
     onAncillaryError: (error) => ancillaryErrors.push(error)

@@ -11,7 +11,10 @@
 //      memory.* 子 span 的挂靠层级（execute_tool / react step / 独立根 span）、属性与 MEMORY 指标。
 //   4. 再跑一遍「沙箱环境变量」场景：按 AgentArts 平台注入运行沙箱的方式设置 5 个项目维度
 //      环境变量（AGENT_VERSION、AGENTARTS_*），断言每一个导出的 span 都带 agentarts.* 属性、
-//      取值与环境变量一致、日志不记录变量值；第一轮不注入这些变量，断言 span 上不出现 agentarts.* 属性。
+//      取值与环境变量一致、日志不记录变量值；第一轮不注入这些变量，断言 span 上只出现由配置项
+//      回填的 agentarts.project.id（智能体项目 ID），其余 agentarts.* 属性不出现。
+//      两轮都断言每个指标数据点同时带两个必填公共 Label：agentarts_project_id（IAM 项目 ID，来自配置项）
+//      与 agentarts_agent_project_id（智能体项目 ID：沙箱变量优先，其次配置项）。
 //      这是「沙箱环境变量 → 项目维度属性」在构建产物级（真实 gRPC 导出）上的验证；
 //      对真实沙箱与平台入库的验证仍需按接入指导手工完成一次。
 //
@@ -136,6 +139,7 @@ function runHarness(port, home, { projectEnv = {}, configJson } = {}) {
     agentarts_agentops_aom_access_code: "e2e-aom-access-code",
     agentarts_agentops_aom_prometheus_id: "prom-e2e",
     agentarts_project_id: "project-e2e",
+    agentarts_agent_project_id: "agent-project-e2e",
     agent_resource_id: "agent-e2e",
     exportIntervalSeconds: "10"
   }
@@ -443,10 +447,25 @@ function main() {
     if (traceAuth.length > 0 && traceAuth.every((value) => value && value[0] === "e2e-apm-token-000000"))
       ok("调用链请求携带 authentication metadata")
     else fail(`调用链请求的 authentication metadata 不符：${JSON.stringify(traceAuth)}`)
-    // 沙箱没有注入项目维度环境变量时：不写空属性，span 上不出现任何 agentarts.*
+    // 沙箱没有注入项目维度环境变量时：不写空属性，agentarts.* 里只有由配置项回填的
+    // agentarts.project.id（智能体项目 ID），其余属性不出现
     const withProjectAttrs = spans.filter((span) => projectAttributeKeys(span).length > 0)
-    if (spans.length > 0 && withProjectAttrs.length === 0) ok("未注入沙箱环境变量时 span 不带 agentarts.* 属性")
-    else fail(`未注入沙箱环境变量，却有 ${withProjectAttrs.length} 个 span 带了 agentarts.* 属性`)
+    const onlyAgentProjectFromConfig =
+      spans.length > 0 &&
+      spans.every(
+        (span) =>
+          projectAttributeKeys(span).join(",") === "agentarts.project.id" &&
+          span.attributes["agentarts.project.id"] === "agent-project-e2e"
+      )
+    if (onlyAgentProjectFromConfig)
+      ok("未注入沙箱环境变量时，span 上只有由配置项回填的 agentarts.project.id，其余 agentarts.* 属性不出现")
+    else
+      fail(
+        `未注入沙箱环境变量时 agentarts.* 属性不符：${withProjectAttrs
+          .slice(0, 3)
+          .map((span) => `${span.name}=${JSON.stringify(span.attributes["agentarts.project.id"])}/${projectAttributeKeys(span).join(",")}`)
+          .join(" | ")}`
+      )
 
     // 指标
     const points = metricRequests.flatMap((request) => decodeMetrics(request.bytes))
@@ -536,6 +555,8 @@ function main() {
     )
       ok("指标请求携带 authorization / projectid / promid metadata")
     else fail(`指标请求的 metadata 不符：${JSON.stringify(metricMeta)}`)
+    // 两个项目 ID 都是必填公共 Label：每一个数据点（调用类指标与探针自监控指标）都要携带
+    assertProjectIdLabels(points, "project-e2e", "agent-project-e2e", "配置项提供")
 
     // health.json
     const healthPath = path.join(home, ".dsh", "plugins", "agentarts-instrumentation-dsh", "data", "health.json")
@@ -554,6 +575,10 @@ function main() {
     else fail("插件日志中出现了凭据明文")
     if (!logs.includes("e2e-memory-key")) ok("插件日志中没有出现 memory 数据面的鉴权头")
     else fail("插件日志中出现了 memory 数据面的鉴权头")
+    // 智能体项目 ID 的取值不写入日志，只记录来源
+    if (!logs.includes("agent-project-e2e") && logs.includes('"agentProjectIdSource":"config"'))
+      ok("插件日志只记录智能体项目 ID 的来源（config），不记录取值")
+    else fail("插件日志应记录 agentProjectIdSource=config，且不出现智能体项目 ID 的取值")
 
     // ── 沙箱环境变量 → 项目维度属性（第二轮，隔离 HOME，注入 5 个变量） ──────────
     const traceMark = traceRequests.length
@@ -562,9 +587,12 @@ function main() {
     homes.push(sandboxHome)
     // 配置项 agentarts_project_id 写在隔离 HOME 的 config.json 里，而不是同名环境变量；
     // 沙箱注入的 AGENTARTS_AGENT_PROJECT_ID 走环境变量，两者分开提供，下面分别断言各自生效。
+    // 配置项里也写一个不同的智能体项目 ID：断言沙箱变量优先于配置项
     const sandboxChild = await runHarness(receiver.port, sandboxHome, {
       projectEnv: SANDBOX_PROJECT_ENV,
-      configJson: { otel: { agentarts_project_id: "project-e2e" } }
+      configJson: {
+        otel: { agentarts_project_id: "project-e2e", agentarts_agent_project_id: "agent-project-from-config" }
+      }
     })
     if (sandboxChild.code !== 0) {
       fail(`沙箱场景子进程退出码 ${sandboxChild.code}${sandboxChild.signal ? `（信号 ${sandboxChild.signal}）` : ""}`)
@@ -609,6 +637,12 @@ function main() {
     if (sandboxMetricMeta && sandboxMetricMeta.projectid?.[0] === "project-e2e")
       ok("沙箱场景：AOM 请求的 projectid 取自配置项 agentarts_project_id，而不是沙箱环境变量")
     else fail(`沙箱场景的 AOM metadata 不符：${JSON.stringify(sandboxMetricMeta)}`)
+    assertProjectIdLabels(
+      metricRequests.slice(metricMark).flatMap((request) => decodeMetrics(request.bytes)),
+      "project-e2e",
+      SANDBOX_PROJECT_ENV.AGENTARTS_AGENT_PROJECT_ID,
+      "沙箱变量优先于配置项"
+    )
     // 日志只记录已读到的属性键名与缺失的变量名，不记录环境变量的值
     const sandboxLogs = readPluginLogs(sandboxHome)
     const attributeLine = sandboxLogs.split("\n").findLast((line) => line.includes("project span attributes:"))
@@ -623,6 +657,30 @@ function main() {
     const leakedValues = Object.values(SANDBOX_PROJECT_ENV).filter((value) => sandboxLogs.includes(value))
     if (leakedValues.length === 0) ok("插件日志没有出现沙箱环境变量的值")
     else fail(`插件日志中出现了沙箱环境变量的值：${leakedValues.join(", ")}`)
+    if (
+      attributeLine &&
+      attributeLine.includes('"configFallback":[]') &&
+      sandboxLogs.includes('"agentProjectIdSource":"sandbox"')
+    )
+      ok("沙箱场景：智能体项目 ID 的来源为沙箱变量，没有配置回填")
+    else fail(`沙箱场景的智能体项目 ID 来源不符：${attributeLine ?? "(没有 project span attributes 行)"}`)
+  }
+
+  /** 断言每个指标数据点都带两个必填公共 Label：agentarts_project_id（IAM 项目 ID）与 agentarts_agent_project_id（智能体项目 ID） */
+  function assertProjectIdLabels(points, iamProjectId, agentProjectId, scenario) {
+    const wrong = points.filter(
+      (point) =>
+        point.attributes.agentarts_project_id !== iamProjectId ||
+        point.attributes.agentarts_agent_project_id !== agentProjectId
+    )
+    if (points.length > 0 && wrong.length === 0)
+      ok(`${scenario}：每个指标数据点都带 agentarts_project_id=${iamProjectId} 与 agentarts_agent_project_id=${agentProjectId}`)
+    else
+      fail(
+        `${scenario}：${wrong.length}/${points.length} 个数据点的项目 ID Label 不符，例如 ${JSON.stringify(
+          wrong[0]?.attributes
+        )}`
+      )
   }
 }
 

@@ -38,6 +38,7 @@ function validConfig(): Record<string, any> {
       agentarts_agentops_otel_agent_aom_enable: true,
       agent_domain_id: "d1",
       agentarts_project_id: "p1",
+      agentarts_agent_project_id: "ap1",
       agent_resource_id: "r1",
       agentarts_agentops_apm_token: "t",
       agentarts_agentops_apm_exporter_endpoint: "https://apm-access.cn-southwest-2.myhuaweicloud.com",
@@ -99,6 +100,35 @@ test("validateConfig：两个上报通道都关闭时告警", () => {
   config.otel.agentarts_agentops_otel_agent_aom_enable = false
   const issues = validateConfig(config)
   assert.equal(issues.some((i) => i.message.includes("are off; nothing will be reported")), true)
+})
+
+test("validateConfig：AOM 开启但智能体项目 ID 缺失（配置项与沙箱变量都没有）时告警，并按已知键处理", () => {
+  const config = validConfig()
+  delete config.otel.agentarts_agent_project_id
+  // 显式传空环境：开发机上可能模拟了沙箱变量 AGENTARTS_AGENT_PROJECT_ID
+  const issues = validateConfig(config, {})
+  const aomMissing = issues.find((i) => i.message.includes("AOM (metrics) is enabled but missing"))
+  assert.ok(aomMissing, "缺少智能体项目 ID 时应有 AOM 必填项告警")
+  assert.match(aomMissing!.message, /agentarts_agent_project_id/)
+  assert.equal(
+    issues.some((i) => i.field === "otel.agentarts_agent_project_id" && /unknown config key/.test(i.message)),
+    false,
+    "agentarts_agent_project_id 是已知键，不应按未知键告警"
+  )
+
+  // 类型不对时按字符串键告警
+  config.otel.agentarts_agent_project_id = 123
+  assert.ok(
+    validateConfig(config, {}).some(
+      (i) => i.field === "otel.agentarts_agent_project_id" && /expected string/.test(i.message)
+    )
+  )
+})
+
+test("validateConfig：沙箱注入了 AGENTARTS_AGENT_PROJECT_ID 时，未配置智能体项目 ID 也不告警", () => {
+  const config = validConfig()
+  delete config.otel.agentarts_agent_project_id
+  assert.deepEqual(validateConfig(config, { AGENTARTS_AGENT_PROJECT_ID: "sandbox-agent-project" }), [])
 })
 
 test("validateConfig：拼写错误的键给出最近键建议", () => {

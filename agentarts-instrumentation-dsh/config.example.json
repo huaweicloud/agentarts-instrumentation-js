@@ -44,9 +44,13 @@
     "agentarts_agentops_otel_agent_apm_enable": true,
     // ── AgentArts 控制台参数 ──
     "agent_resource_id": "", // Agent 资源 ID（gen_ai.resource.id；指标公共 Label resource_id，上报指标时必填）
-    // 智能体项目 ID：开启 AOM 时必填。用作 AOM 的 projectid 头，写入 span 的
+    // IAM 项目 ID：开启 AOM 时必填。用作 AOM 的 projectid 头，写入 span 的
     // gen_ai.project.id，并作为指标公共 Label agentarts_project_id
     "agentarts_project_id": "",
+    // 智能体项目 ID：开启 AOM 时必填（指标公共 Label agentarts_agent_project_id，span 属性 agentarts.project.id）。
+    // 运行在 AgentArts 沙箱时平台会注入环境变量 AGENTARTS_AGENT_PROJECT_ID，探针优先使用它，此处可留空；
+    // 沙箱之外（本地安装）需要填写。支持同名环境变量 agentarts_agent_project_id 覆盖
+    "agentarts_agent_project_id": "",
     // 资源版本不在此配置：统一取运行中的 DSH 版本。
     // ── APM（trace）OTLP gRPC ──
     "agentarts_agentops_apm_token": "", // APM 认证 token（gRPC metadata: authentication）
@@ -55,7 +59,7 @@
     //   apm-access.<region>.myhuaweicloud.com:443       （域名:端口）
     //   10.x.x.x:4317                                   （内网明文 gRPC）
     "agentarts_agentops_apm_exporter_endpoint": "",
-    // ── AOM（指标）总开关：开启需同时配置以下四项，缺一则指标通道不启用 ──
+    // ── AOM（指标）总开关：开启需同时配置以下三项，以及上面的 agent_resource_id 与两个项目 ID，缺一则指标通道不启用 ──
     "agentarts_agentops_otel_agent_aom_enable": false,
     "agentarts_agentops_aom_access_code": "", // AOM 接入码
     // 形如 https://aom-access.<region>.myhuaweicloud.com:443

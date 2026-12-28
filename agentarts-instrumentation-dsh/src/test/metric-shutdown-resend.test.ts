@@ -84,6 +84,7 @@ test(
           agentarts_agentops_aom_access_code: "test-access-code",
           agentarts_agentops_aom_prometheus_id: "prom-test",
           agentarts_project_id: "project-test",
+          agentarts_agent_project_id: "agent-project-test",
           agent_resource_id: "r-shutdown",
           metrics: { exportIntervalSeconds: 10 }
         },

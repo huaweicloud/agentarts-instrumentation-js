@@ -102,6 +102,7 @@ function seriesAttributes(common: CommonLabels, identity: SeriesIdentity): Attri
     [LABELS.userId]: identity.userId,
     [LABELS.conversationId]: identity.conversationId,
     [LABELS.projectId]: common.agentarts_project_id,
+    [LABELS.agentProjectId]: common.agentarts_agent_project_id,
     [LABELS.probeVersion]: common.probe_version,
     [LABELS.spanKind]: identity.spanKind,
     // model_name 只对 LLM 有值；其余类型按空值聚合
@@ -300,6 +301,7 @@ export function buildProbeExportMetrics(
       [LABELS.userId]: userId,
       [LABELS.conversationId]: "",
       [LABELS.projectId]: common.agentarts_project_id,
+      [LABELS.agentProjectId]: common.agentarts_agent_project_id,
       [LABELS.probeVersion]: common.probe_version,
       [LABELS.instance]: source.instanceId,
       [LABELS.channel]: channel

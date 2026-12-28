@@ -124,7 +124,9 @@ bash 版加 `trap ... EXIT`。
 3. **项目维度标识**：运行沙箱环境变量 `AGENTARTS_USER_ID`、`AGENTARTS_AGENT_PROJECT_ID`、
     `AGENTARTS_WORKSPACE_ID`、`AGENTARTS_CHANNEL_ID` 的值会作为 `agentarts.*` span 属性
     随每一个 span 上送。它们是平台注入的标识而非凭据；变量未设置时不上报对应属性。
-    这些值**不写入插件日志**（日志只有属性键名与缺失的变量名）；读取或写入失败时
+    沙箱未注入 `AGENTARTS_AGENT_PROJECT_ID` 时，`agentarts.project.id` 由配置项 `otel.agentarts_agent_project_id` 回填
+    （它同时是指标公共 Label `agentarts_agent_project_id` 的取值，随每一个指标数据点上送）。
+    这些值**不写入插件日志**（日志只有属性键名、缺失的变量名与取值来源）；读取或写入失败时
     退化为不上报这些属性并告警，不影响调用链上报。
 4. **进程实例标识**：探针不上报 CPU / 内存等主机资源指标；探针自监控指标带有进程级实例标识
    （`instance`，形如 `dsh-<pid>-<启动时间>`，仅由进程号与启动时间组成，不含主机名等设备信息）。
@@ -132,8 +134,9 @@ bash 版加 `trap ... EXIT`。
     当前用"文件权限收紧"控制访问面。
 6. **TLS 未做证书 pinning**：使用系统根证书校验（grpc-js 默认），未固定证书。
     属常规做法；若部署环境要求 pinning 需另行实现。
-7. **指标通道的必填项**：`agentarts_project_id` 既是 AOM 的 `projectid` 头，也是指标
-    必填 Label；缺失时指标通道不启用（插件日志提示缺失项），不会带空项目 ID 上报。
+7. **指标通道的必填项**：`agentarts_project_id`（IAM 项目 ID）既是 AOM 的 `projectid` 头，也是指标
+    必填 Label；`agentarts_agent_project_id`（智能体项目 ID，取自沙箱环境变量 `AGENTARTS_AGENT_PROJECT_ID`
+    或配置项）同为必填 Label。任一缺失时指标通道不启用（插件日志提示缺失项），不会带空项目 ID 上报。
 
 ## 复现本次审查
 

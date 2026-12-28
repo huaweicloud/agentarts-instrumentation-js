@@ -147,9 +147,9 @@ DSH 宿主进程
 
 | 项 | 优先级 | 状态 | 说明与证据 |
 |---|---|---|---|
-| 单元测试覆盖 | P0 | ✅ | 284 个用例（`node --test`）：配置加载与校验（含 AOM 必填项）、配置脚本内嵌的合并逻辑（首次生成的默认值与插件一致、合并保留已有取值、ps1 / sh 同步）、环境变量、配置文件监听（原子保存后重新建立监听、删除后重建自动恢复、重试用尽上报监听失效、解析错误描述不含配置原文）、导出重试与分批、调用链失败批次内存缓冲与补报、指标失败数据按块补发（保留原始时间范围、后端永久拒绝时丢弃并计数、关闭时补发、关闭时取消在途重试）、上报周期边界对齐 UTC 整分、聚合与基数、producer（含心跳只为 `genai_call_count` 补 0）、自监控指标、协调器口径（含 LLM 重试成功不计步骤 / AGENT 失败）、项目 ID span 属性（`gen_ai.project.id` 随配置写入事件与 span）、映射、脱敏、限频、投影回退、健康计数 |
+| 单元测试覆盖 | P0 | ✅ | 357 个用例（`node --test`）：配置加载与校验（含 AOM 必填项与两个项目 ID）、配置脚本内嵌的合并逻辑（首次生成的默认值与插件一致、合并保留已有取值、ps1 / sh 同步、智能体项目 ID 参数）、环境变量（含沙箱变量 `AGENTARTS_AGENT_PROJECT_ID` 与同名环境变量的大小写精确匹配）、配置文件监听（原子保存后重新建立监听、删除后重建自动恢复、重试用尽上报监听失效、解析错误描述不含配置原文）、导出重试与分批、调用链失败批次内存缓冲与补报、指标失败数据按块补发（保留原始时间范围、后端永久拒绝时丢弃并计数、关闭时补发、关闭时取消在途重试）、上报周期边界对齐 UTC 整分、聚合与基数、producer（含心跳只为 `genai_call_count` 补 0）、自监控指标、协调器口径（含 LLM 重试成功不计步骤 / AGENT 失败）、项目 ID span 属性（`gen_ai.project.id` 随配置写入事件与 span；`agentarts.project.id` 沙箱变量优先、缺失时回退配置项）、指标数据点携带两个项目 ID Label、映射、脱敏、限频、投影回退、健康计数 |
 | 故障注入测试 | P0 | ✅ | 已覆盖：导出失败 / 重试耗尽 / 重试后成功、导出器同步抛错（照常重试并计入健康计数）、导出器永不回调（不安排重试）、延迟失败（模拟导出超时）、分块导出中同步抛错（未发送的分块进入内存缓冲）、状态指标采样抛错、采集构造失败、畸形事件负载、关闭永不结束（按预算超时）与关闭抛异常（保留原始错误）、黑洞端点下宿主关闭预算（3s 内返回） |
-| 契约测试 | P0 | ✅ | 指标名、公共 Label、`le` 边界、`error_type` 受控枚举与失败码映射、span 公共属性都有断言 |
+| 契约测试 | P0 | ✅ | 指标名、公共 Label（含必填的 `agentarts_project_id` 与 `agentarts_agent_project_id`）、`le` 边界、`error_type` 受控枚举与失败码映射、span 公共属性都有断言 |
 | 安全测试 | P0 | ✅ | 断言 token / access code 不出现在日志文件、告警不回显凭据、CR / LF 被清理、端点 userinfo 脱敏 |
 | 端到端测试 | P0 | ✅ | `npm run e2e` 在纯净子进程中经真实 gRPC 验证 trace + metrics 双通道的导出内容，以及沙箱环境变量 → 项目维度属性的正反两个场景（见 G4）；对真实 AgentArts 平台的入库验证与真实沙箱的验证仍为手工步骤 |
 | 混沌 / 长稳 | P1 | ❌ | 没有断网、DNS 抖动、5xx、token 过期、SIGKILL 与内存 soak 测试 |
@@ -285,7 +285,7 @@ APM / AOM，DSH 0.3.0-rc.5，探针 1.1.0-rc.3）：工具触发的检索 / 保�
 数据面调用失败（HTTP 403，只标记 memory span 自身）、`features.memory.enabled` 关闭（记忆插件照常工作，不再产生
 `memory.*` span 与 `MEMORY` 指标），在探针日志、APM 调用链与 AOM 指标三处结果一致；AOM 侧按会话的
 `genai_call_count{span_kind="MEMORY"}` 与 memory span 条数相同，空闲心跳为 0，失败调用计入
-`genai_call_errors_count{span_kind="MEMORY", error_type="memory_error"}`。尚未在真实环境验证：同一会话内重复保存、
+`genai_call_errors_count{span_kind="MEMORY", error_type="memory_error"}`。同一会话内重复保存已验证：`memory.create_memory_session` 因会话已存在返回 400，随后是读回会话的 `memory.http` 与写入消息的 `memory.add_messages`；该 400 调用被记为失败的 memory span 并计入 MEMORY 错误指标。尚未在真实环境验证：
 capture 推送。步骤见接入指导「记忆观测联调验证」。
 
 本次提交：`tsc` 与 esbuild 构建通过，`dist/plugin.mjs` 已重新构建；全量 337 个单元测试通过，`npm run e2e` 通过。

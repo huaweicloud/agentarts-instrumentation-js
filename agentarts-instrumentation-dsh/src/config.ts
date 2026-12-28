@@ -95,7 +95,11 @@ export const KNOWN_OTEL_KEYS = [
   "agentarts_agentops_otel_agent_apm_enable",
   "agentarts_agentops_otel_agent_aom_enable",
   "agent_domain_id",
+  // IAM 项目 ID：AOM 的 gRPC projectid 头、指标公共 Label agentarts_project_id、span 属性 gen_ai.project.id
   "agentarts_project_id",
+  // 智能体项目 ID：指标公共 Label agentarts_agent_project_id、span 属性 agentarts.project.id
+  //（沙箱环境变量 AGENTARTS_AGENT_PROJECT_ID 优先，见 resolveAgentProjectId）
+  "agentarts_agent_project_id",
   "agent_resource_id",
   "resource_type",
   // 已废弃：资源版本改由运行中的 DSH 版本提供，此键仅为兼容旧配置而保留识别
@@ -126,6 +130,47 @@ export const HEADER_VALUE_KEYS = [
 /** 去掉 header 值中的控制字符（保留首尾空白以外的可见字符），用于写入 gRPC metadata 之前 */
 export function sanitizeHeaderValue(value: unknown): string {
   return String(value ?? "").replace(/[\u0000-\u001f\u007f]/g, "")
+}
+
+/**
+ * 平台注入运行沙箱的智能体项目 ID 环境变量。
+ * 它与配置键 agentarts_agent_project_id 只差大小写：Windows 的环境块不区分大小写，
+ * 因此一律经 readEnvExact 按大小写精确匹配读取，不会与同名环境变量覆盖混淆。
+ */
+export const AGENT_PROJECT_ID_SANDBOX_ENV = "AGENTARTS_AGENT_PROJECT_ID"
+
+/** 智能体项目 ID 的取值来源 */
+export type AgentProjectIdSource = "sandbox" | "config"
+
+export interface AgentProjectIdResolution {
+  /** 去除首尾空白后的取值；两个来源都没有时为空串 */
+  value: string
+  /** 取值来源；没有取值时为 null */
+  source: AgentProjectIdSource | null
+}
+
+/**
+ * 解析智能体项目 ID：指标公共 Label agentarts_agent_project_id 与 span 属性 agentarts.project.id 的取值。
+ *
+ * 按以下顺序取第一个非空值：
+ *   1. 平台注入运行沙箱的环境变量 AGENTARTS_AGENT_PROJECT_ID；
+ *   2. 配置项 otel.agentarts_agent_project_id（配置加载时已被同名环境变量覆盖后的值）。
+ *
+ * 沙箱里运行的智能体以平台注入的值为准：它标识这次运行所属的智能体项目，也是 span 属性
+ * agentarts.project.id 的来源，两者取同一个值才能让指标与调用链按智能体项目互相关联；
+ * 沙箱之外（本地安装）没有该变量，由配置项提供。非字符串的配置值按缺失处理。
+ */
+export function resolveAgentProjectId(
+  otel: { agentarts_agent_project_id?: unknown } | undefined,
+  env: Readonly<Record<string, string | undefined>> = process.env
+): AgentProjectIdResolution {
+  const sandbox = readEnvExact(AGENT_PROJECT_ID_SANDBOX_ENV, env)
+  const sandboxValue = typeof sandbox === "string" ? sandbox.trim() : ""
+  if (sandboxValue) return { value: sandboxValue, source: "sandbox" }
+  const configured = otel?.agentarts_agent_project_id
+  const configValue = typeof configured === "string" ? configured.trim() : ""
+  if (configValue) return { value: configValue, source: "config" }
+  return { value: "", source: null }
 }
 
 // 资源类型默认 agent（平台通用取值），可在配置中通过 otel.resource_type 覆盖；
@@ -544,7 +589,10 @@ export interface ReportingState {
  * `_enable` 为 true 但缺少必填项（端点/凭证）时不视为可用——
  * 否则插件会注册一堆钩子却永远发不出去，白白增加运行时开销。
  */
-export function resolveReportingState(config: Record<string, any> | undefined): ReportingState {
+export function resolveReportingState(
+  config: Record<string, any> | undefined,
+  env: Readonly<Record<string, string | undefined>> = process.env
+): ReportingState {
   const otel = (config?.otel ?? {}) as Record<string, any>
   const missing: string[] = []
 
@@ -558,9 +606,11 @@ export function resolveReportingState(config: Record<string, any> | undefined): 
   if (apmWanted && !apmEnabled) missing.push("APM (endpoint + token)")
 
   const aomWanted = otel.agentarts_agentops_otel_agent_aom_enable === true
-  // 开启 AOM 时，除端点与凭证外还有两项必填：
+  // 开启 AOM 时，除端点与凭证外还有三项必填：
   // - agentarts_project_id 既是 AOM 的 gRPC projectid 头，也是指标的必填公共 Label
   //   （agentarts_project_id），缺失时数据无法归属项目；
+  // - agentarts_agent_project_id 是指标的必填公共 Label（智能体项目 ID），取自沙箱环境变量
+  //   AGENTARTS_AGENT_PROJECT_ID 或配置项，缺失时数据无法归属到智能体项目；
   // - agent_resource_id 是指标的必填公共 Label resource_id，缺失时数据无法按智能体资源聚合。
   const aomEnabled =
     aomWanted &&
@@ -572,10 +622,11 @@ export function resolveReportingState(config: Record<string, any> | undefined): 
     otel.agentarts_agentops_aom_prometheus_id !== "" &&
     typeof otel.agentarts_project_id === "string" &&
     otel.agentarts_project_id !== "" &&
+    resolveAgentProjectId(otel, env).value !== "" &&
     typeof otel.agent_resource_id === "string" &&
     otel.agent_resource_id !== ""
   if (aomWanted && !aomEnabled) {
-    missing.push("AOM (endpoint + access code + prometheus id + project id + resource id)")
+    missing.push("AOM (endpoint + access code + prometheus id + project id + agent project id + resource id)")
   }
 
   const enabled = config?.enabled !== false
@@ -741,7 +792,10 @@ function unknownKeyIssues(section: string, obj: Record<string, any>, knownKeys: 
  * 校验配置（纯函数，无副作用）。返回告警列表；空数组表示配置有效。
  * 所有问题均为告警级：拼错字段静默失效是当前排障的最大痛点，这里集中提示。
  */
-export function validateConfig(config: Record<string, any>): ConfigIssue[] {
+export function validateConfig(
+  config: Record<string, any>,
+  env: Readonly<Record<string, string | undefined>> = process.env
+): ConfigIssue[] {
   const issues: ConfigIssue[] = []
   issues.push(...unknownKeyIssues("config", config, KNOWN_ROOT_KEYS))
 
@@ -909,6 +963,9 @@ export function validateConfig(config: Record<string, any>): ConfigIssue[] {
     if (!otel.agentarts_agentops_aom_exporter_endpoint) missing.push("agentarts_agentops_aom_exporter_endpoint")
     if (!otel.agentarts_agentops_aom_prometheus_id) missing.push("agentarts_agentops_aom_prometheus_id")
     if (!otel.agentarts_project_id) missing.push("agentarts_project_id")
+    // 智能体项目 ID 是指标的必填公共 Label：沙箱环境变量 AGENTARTS_AGENT_PROJECT_ID 与配置项
+    // 任一提供即可（沙箱变量优先），都没有时指标通道不会启用
+    if (!resolveAgentProjectId(otel, env).value) missing.push("agentarts_agent_project_id")
     // resource_id 是指标的必填公共 Label：开启 AOM 时必填，未配置时指标通道不会启用
     if (!otel.agent_resource_id) missing.push("agent_resource_id")
     if (missing.length > 0) {

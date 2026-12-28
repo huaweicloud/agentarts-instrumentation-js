@@ -19,6 +19,12 @@
 
 ### 新增
 
+- **智能体项目 ID 上报（`agentarts_agent_project_id`）**：按最新版指标定义，`agentarts_project_id`（IAM 项目 ID）与
+  `agentarts_agent_project_id`（智能体项目 ID）都是必填公共 Label，探针现在同时上报二者：每个指标数据点（调用类指标与
+  探针自监控指标）都带这两个 Label。智能体项目 ID 的取值优先取平台注入沙箱的环境变量 `AGENTARTS_AGENT_PROJECT_ID`，
+  沙箱未注入时取配置项 `otel.agentarts_agent_project_id`（支持同名环境变量覆盖）；调用链 span 上的 `agentarts.project.id`
+  在沙箱未注入时也由该配置项回填，与指标 Label 取同一个值。配置脚本新增 `-AgentProjectId` / `--agent-project-id`，
+  `status` 分别显示 IAM 项目 ID 与智能体项目 ID。
 - **记忆观测（`memory.*` 子 span + `MEMORY` 指标）**：安装记忆插件（`dsh-agentarts-memory`）后，探针在进程内包装
   `globalThis.fetch`，按 URL 路径 `/v1/core/spaces/` 识别记忆插件发往 AgentArts memory 数据面的 REST 调用
   （语义检索、删除长期记忆、建立 / 列出记忆会话、写入 / 读取会话消息，其余走 `memory.http` 兜底），
@@ -56,12 +62,15 @@
 ### 变更
 
 - **升级注意（已开启指标上报的用户）**：
-  1. `agentarts_project_id` 改为开启 AOM 的必填项（同时用作 AOM 的 `projectid` 请求头、指标公共 Label 与 span 属性 `gen_ai.project.id`）；
+  1. 新增必填项 `agentarts_agent_project_id`（智能体项目 ID）：按指标定义它是必填公共 Label，开启 AOM 时必须提供，
+     未提供时指标通道不启用，DSH 主日志会提示缺失项。运行在 AgentArts 沙箱时平台注入的环境变量 `AGENTARTS_AGENT_PROJECT_ID`
+     即可满足，无需配置；沙箱之外需补配（配置脚本 `-AgentProjectId` / `--agent-project-id`，或 `config.json` 的 `otel` 段）。
+  2. `agentarts_project_id` 改为开启 AOM 的必填项（它是 IAM 项目 ID，同时用作 AOM 的 `projectid` 请求头、指标公共 Label 与 span 属性 `gen_ai.project.id`）；
      未配置时指标通道不启用，DSH 主日志会提示缺失项。
-  2. 旧的累计型指标（`gen_ai.usage.input_tokens`、`gen_ai_client_operation_duration_seconds`、`gen_ai_server_time_to_first_token_seconds`、
+  3. 旧的累计型指标（`gen_ai.usage.input_tokens`、`gen_ai_client_operation_duration_seconds`、`gen_ai_server_time_to_first_token_seconds`、
      `total.requests` 等）默认不再上报，改由 `metrics.legacyMetrics` 控制（默认 `false`）。旧看板尚未迁移时可临时设为 `true` 双发。
      详见接入指导「从旧版本升级」。(#4)
-  3. `agent_resource_id` 改为开启 AOM 的必填项（指标公共 Label `resource_id` 的来源）；未配置时指标通道不启用，
+  4. `agent_resource_id` 改为开启 AOM 的必填项（指标公共 Label `resource_id` 的来源）；未配置时指标通道不启用，
      DSH 主日志会提示缺失项。
 - `AGENT` 与 `STEP` 的失败判定改为以最终结果为准，与其 span 状态一致：LLM 调用失败（如限流）后同一步骤内重试成功的，
   失败的 attempt 仍计入 `LLM` 的失败次数，但所在的步骤与整轮不再记为失败（此前只要有失败的子调用就记为失败）。
@@ -118,6 +127,8 @@
 - 写入 gRPC metadata 的值去掉 CR / LF 等控制字符，配置里出现时启动告警（不回显凭据）。(#4)
 - 配置解析错误只保留错误类别与位置，不把含凭据的配置原文回显到 DSH 主日志。(#5)
 - 项目维度属性的初始化日志只记录已读到的属性键名与缺失的变量名，不记录沙箱环境变量的值。(#5)
+- 智能体项目 ID 的初始化日志只记录取值来源（`agentProjectIdSource`：`sandbox` / `config` / 未设置）与由配置回填的属性键名，
+  不记录沙箱环境变量或配置项的取值。
 
 ### 指标契约
 
@@ -133,7 +144,8 @@
 - `genai_call_errors_count` 中 `span_kind=STEP` / `AGENT` 的数据点只在步骤 / 整轮最终失败时出现：LLM 失败后重试成功的不算，
   失败的 attempt 只计入 `span_kind=LLM`。
 - 周期增量指标的时间戳为 UTC，窗口边界与整分对齐（周期为 60 秒的整数倍时对齐到相应的整分时刻）。
-- 公共 Label：`resource_id`、`resource_type`、`user_id`、`conversation_id`、`agentarts_project_id`、`probe_version`，
+- 公共 Label（7 个）：`resource_id`、`resource_type`、`user_id`、`conversation_id`、`agentarts_project_id`（IAM 项目 ID）、
+  `agentarts_agent_project_id`（智能体项目 ID）、`probe_version`，
   调用类指标另带 `span_kind`（`AGENT` / `LLM` / `TOOL` / `STEP` / `MEMORY`）。
 - `span_kind=MEMORY`：记忆插件发往 AgentArts memory 数据面的每次调用计一次，`conversation_id` 取发起调用的 DSH 会话 ID；
   失败归 `memory_error`（HTTP 非 2xx、网络错误、超时），调用方主动取消不计入错误。`MEMORY` 与 `AGENT` / `TOOL` / `STEP` 一样
@@ -273,9 +285,9 @@
 
 | 验证项 | 状态 | 说明 |
 |---|---|---|
-| 构建、单元测试、端到端冒烟 | ✅ | `npm run build`、`npm test`（337 个用例）、`npm run e2e`（60 项断言，含沙箱环境变量与记忆数据面调用场景） |
+| 构建、单元测试、端到端冒烟 | ✅ | `npm run build`、`npm test`（357 个用例）、`npm run e2e`（63 项断言，含沙箱环境变量、两个项目 ID Label 与记忆数据面调用场景） |
 | 真实 DSH 宿主：加载、热重载、关闭、双通道导出 | ✅ | 已在本机 DSH 上用真实的 APM / AOM 接入点验证（拆分 `otel-reporter.ts` 之前的代码）；拆分后的构建已通过单元测试与端到端冒烟，发布前需在真实宿主上回归一次 |
 | **AgentArts 运行沙箱：项目维度属性** | ⏳ 待验证 | 平台注入沙箱的 5 个环境变量是否出现在 DSH 进程环境里、上报的 span 是否带 `agentarts.*` 属性。目前只用模拟的环境变量做过产物级验证（`npm run e2e` 的沙箱场景）与真实宿主验证。验证步骤见接入指导「项目维度属性 → 在沙箱中验证」 |
-| **记忆观测：真实记忆插件 + 平台联调** | ✅（2026-12-26 ~ 2026-12-28） | 使用真实的 `dsh-agentarts-memory` 插件（`recall.mode: auto`）、AgentArts memory 数据面与 APM / AOM 平台，在 DSH 0.3.0-rc.5 上完成联调（12 月 26 日首轮使用 rc.3 发布前的分支构建，12 月 28 日使用 1.1.0-rc.3）。工具触发的检索（`memory.search_memories`）与保存（`memory.create_memory_session` / `memory.add_messages`）挂在对应的 `execute_tool` 之下；recall 的 `memory.*` 直接挂在根 span `invoke_agent` 之下、排在第一个 `react step` 之前（记忆插件的 recall 在 `agent/pre-step` 钩子内执行并等待结果，该钩子先于 DSH 的 `step/start`）；API Key 无效时（数据面返回 403）memory span 带 `gen_ai.memory.error.type=HTTP_403` 且只标记自身，所在工具 / 步骤 / 根 span 不受影响；`features.memory.enabled=false` 热生效后记忆插件照常工作，不再产生 `memory.*` span 与 `MEMORY` 指标。探针上报的指标全部到达 AOM 的 `AgentArts` 实例，按会话的 `genai_call_count{span_kind="MEMORY"}` 与调用链中的 memory span 条数一致，空闲心跳为 0，失败调用计入 `genai_call_errors_count{span_kind="MEMORY", error_type="memory_error"}`。尚未在真实环境验证：同一会话内重复保存时 `memory.create_memory_session` 的状态码及其后的会话读回（`memory.http`）、capture 推送（会话销毁后的独立根 span）。验证步骤见接入指导「记忆观测联调验证」 |
+| **记忆观测：真实记忆插件 + 平台联调** | ✅（2026-12-26 ~ 2026-12-28） | 使用真实的 `dsh-agentarts-memory` 插件（`recall.mode: auto`）、AgentArts memory 数据面与 APM / AOM 平台，在 DSH 0.3.0-rc.5 上完成联调（12 月 26 日首轮使用 rc.3 发布前的分支构建，12 月 28 日使用 1.1.0-rc.3）。工具触发的检索（`memory.search_memories`）与保存（`memory.create_memory_session` / `memory.add_messages`）挂在对应的 `execute_tool` 之下；recall 的 `memory.*` 直接挂在根 span `invoke_agent` 之下、排在第一个 `react step` 之前（记忆插件的 recall 在 `agent/pre-step` 钩子内执行并等待结果，该钩子先于 DSH 的 `step/start`）；API Key 无效时（数据面返回 403）memory span 带 `gen_ai.memory.error.type=HTTP_403` 且只标记自身，所在工具 / 步骤 / 根 span 不受影响；`features.memory.enabled=false` 热生效后记忆插件照常工作，不再产生 `memory.*` span 与 `MEMORY` 指标。探针上报的指标全部到达 AOM 的 `AgentArts` 实例，按会话的 `genai_call_count{span_kind="MEMORY"}` 与调用链中的 memory span 条数一致，空闲心跳为 0，失败调用计入 `genai_call_errors_count{span_kind="MEMORY", error_type="memory_error"}`。同一会话内重复保存时，`memory.create_memory_session` 因会话已存在收到数据面的 400（`AgentArts.01020001`），记忆插件随即读回会话（显示为 `memory.http`）再写入消息（`memory.add_messages`，201）；该 400 调用被探针记为失败的 memory span（`gen_ai.memory.error.type=HTTP_400`）并计入 MEMORY 错误指标。尚未在真实环境验证：capture 推送（会话销毁后的独立根 span）。验证步骤见接入指导「记忆观测联调验证」 |
 
 沙箱验证通过后确定版本号并发布，再把本节的验证状态改为已完成。

@@ -42,6 +42,7 @@ function setup(retryBackoffMs: readonly number[]) {
     resource_id: "r1",
     resource_type: "agent",
     agentarts_project_id: "p1",
+    agentarts_agent_project_id: "ap1",
     probe_version: "1.0.2"
   }
   const producer = new GenaiMetricProducer({

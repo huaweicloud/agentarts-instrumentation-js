@@ -67,6 +67,7 @@ test("配置脚本：首次生成 config.json 时 metrics 默认值与插件的�
     // 不带参数时提示词 / 脚本不会凭空写入凭据或资源 ID
     assert.equal(config.otel.agentarts_agentops_apm_token, "")
     assert.equal(config.otel.agent_resource_id, "")
+    assert.equal(config.otel.agentarts_agent_project_id, "", "首次生成的配置包含智能体项目 ID 键（默认留空）")
   })
 })
 
@@ -157,6 +158,93 @@ test("配置脚本：开启 AOM 但必填项缺失时输出告警", () => {
     const result = spawnSync(process.execPath, [scriptPath, configPath, updatesPath], { encoding: "utf8" })
     assert.equal(result.status, 0, result.stderr)
     assert.match(result.stdout, /WARN: AOM \(metrics\) is enabled but missing: .*agent_resource_id/)
+  })
+})
+
+test("配置脚本：智能体项目 ID 缺失时计入 AOM 必填项告警；沙箱已注入 AGENTARTS_AGENT_PROJECT_ID 时不告警", () => {
+  withTempDir((dir) => {
+    const scriptPath = path.join(dir, "merge.cjs")
+    const configPath = path.join(dir, "config.json")
+    const updatesPath = path.join(dir, "updates.json")
+    const run = (env: NodeJS.ProcessEnv) => {
+      const result = spawnSync(process.execPath, [scriptPath, configPath, updatesPath], {
+        encoding: "utf8",
+        env: { ...process.env, ...env }
+      })
+      assert.equal(result.status, 0, result.stderr)
+      return result.stdout
+    }
+    for (const [name, script] of [
+      ["ps1", mergeScriptFromPs1],
+      ["sh", mergeScriptFromSh]
+    ] as const) {
+      fs.writeFileSync(scriptPath, script)
+      fs.writeFileSync(
+        updatesPath,
+        JSON.stringify({
+          otel: {
+            agentarts_agentops_otel_agent_aom_enable: true,
+            agentarts_agentops_aom_exporter_endpoint: "https://aom.example",
+            agentarts_agentops_aom_access_code: "c",
+            agentarts_agentops_aom_prometheus_id: "prom-1",
+            agentarts_project_id: "iam-project",
+            agent_resource_id: "agent-1"
+          }
+        })
+      )
+      // 开发机的进程环境里可能带着沙箱变量：显式去掉，告警只由配置项决定
+      const missing = run({ AGENTARTS_AGENT_PROJECT_ID: undefined })
+      assert.match(missing, /WARN: AOM \(metrics\) is enabled but missing: agentarts_agent_project_id/, `${name}：缺少智能体项目 ID 时告警`)
+      const fromSandbox = run({ AGENTARTS_AGENT_PROJECT_ID: "sandbox-agent-project" })
+      assert.equal(fromSandbox.includes("WARN:"), false, `${name}：沙箱已注入智能体项目 ID 时不告警：${fromSandbox}`)
+    }
+  })
+})
+
+test("配置脚本：两个脚本都提供智能体项目 ID 参数（-AgentProjectId / --agent-project-id），写入 otel.agentarts_agent_project_id", () => {
+  assert.match(ps1, /\[string\]\$AgentProjectId/)
+  assert.match(ps1, /@\{ p = "AgentProjectId"; k = "agentarts_agent_project_id" \}/)
+  assert.match(sh, /--agent-project-id\)\s+AGENT_PROJECT_ID=/)
+  const updates = shUpdates({ AGENT_PROJECT_ID: "agent-project-1" })
+  assert.equal(updates.otel && (updates.otel as Record<string, unknown>).agentarts_agent_project_id, "agent-project-1")
+  assert.deepEqual(shUpdates({}).otel, undefined, "不传参数时不产生 otel 更新（保持现状）")
+  withTempDir((dir) => {
+    const config = generate(mergeScriptFromPs1, dir, updates)
+    assert.equal(config.otel.agentarts_agent_project_id, "agent-project-1")
+  })
+})
+
+test("配置脚本：-EnableAom / --enable-aom 首次生成配置时要求两个项目 ID（沙箱已注入智能体项目 ID 时可省略）", () => {
+  // 静态检查：两份脚本的 -EnableAom 必填检查都包含 AgentProjectId，并放行沙箱变量
+  assert.match(ps1, /-not \$AgentProjectId -and -not \$env:AGENTARTS_AGENT_PROJECT_ID/)
+  assert.match(sh, /\[ -n "\$AGENT_PROJECT_ID" \] \|\| \[ -n "\$\{AGENTARTS_AGENT_PROJECT_ID:-\}" \] \|\| missing\+=\(--agent-project-id\)/)
+})
+
+test("配置脚本：status 子命令分别显示 IAM 项目 ID 与智能体项目 ID", () => {
+  const statusScript = between(sh, "<<'NODE_STATUS'", "NODE_STATUS")
+  withTempDir((dir) => {
+    const scriptPath = path.join(dir, "status.cjs")
+    const configPath = path.join(dir, "config.json")
+    fs.writeFileSync(scriptPath, statusScript)
+    const show = (otel: Record<string, unknown>, env: NodeJS.ProcessEnv = {}) => {
+      fs.writeFileSync(configPath, JSON.stringify({ otel: { agentarts_agentops_otel_agent_aom_enable: true, ...otel } }))
+      const result = spawnSync(process.execPath, [scriptPath, configPath, dir], {
+        encoding: "utf8",
+        env: { ...process.env, AGENTARTS_AGENT_PROJECT_ID: undefined, ...env }
+      })
+      assert.equal(result.status, 0, result.stderr)
+      return result.stdout
+    }
+    const configured = show({ agentarts_project_id: "iam-project", agentarts_agent_project_id: "agent-project" })
+    assert.match(configured, /iam project id\s+: \(set, 11 chars\)/)
+    assert.match(configured, /agent project id\s+: \(set, 13 chars\)/)
+    const unset = show({ agentarts_project_id: "iam-project" })
+    assert.match(unset, /agent project id\s+: \(not set\)/)
+    const fromSandbox = show({ agentarts_project_id: "iam-project" }, { AGENTARTS_AGENT_PROJECT_ID: "sandbox-agent-project" })
+    assert.match(fromSandbox, /agent project id\s+: \(from env AGENTARTS_AGENT_PROJECT_ID\)/)
+    // ps1 的 status 也输出这两行
+    assert.match(ps1, /iam project id\s+: \{0\}/)
+    assert.match(ps1, /agent project id : \{0\}/)
   })
 })
 

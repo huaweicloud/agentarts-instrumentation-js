@@ -94,7 +94,13 @@ test("producer：边界之前采集不导出调用类指标，边界之后导出
   const clock = { now: 65_000 }
   const aggregator = new CallMetricsAggregator({ windowIntervalMillis: MINUTE }, millisToHrTime(65_000))
   const producer = new GenaiMetricProducer({
-    commonLabels: { resource_id: "r1", resource_type: "agent", agentarts_project_id: "p1", probe_version: "t" },
+    commonLabels: {
+      resource_id: "r1",
+      resource_type: "agent",
+      agentarts_project_id: "p1",
+      agentarts_agent_project_id: "ap1",
+      probe_version: "t"
+    },
     userId: "u1",
     aggregator,
     now: () => clock.now
@@ -134,7 +140,13 @@ test("AlignedPeriodicMetricReader：在每个边界之后采集，导出的窗�
   const createdMs = Date.now()
   const aggregator = new CallMetricsAggregator({ windowIntervalMillis: interval }, millisToHrTime(createdMs))
   const producer = new GenaiMetricProducer({
-    commonLabels: { resource_id: "r1", resource_type: "agent", agentarts_project_id: "p1", probe_version: "t" },
+    commonLabels: {
+      resource_id: "r1",
+      resource_type: "agent",
+      agentarts_project_id: "p1",
+      agentarts_agent_project_id: "ap1",
+      probe_version: "t"
+    },
     userId: "u1",
     aggregator
   })

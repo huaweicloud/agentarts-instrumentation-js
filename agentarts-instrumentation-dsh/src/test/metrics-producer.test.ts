@@ -29,6 +29,7 @@ const common: CommonLabels = {
   resource_id: "r1",
   resource_type: "agent",
   agentarts_project_id: "p1",
+  agentarts_agent_project_id: "ap1",
   probe_version: "1.0.2"
 }
 
@@ -81,7 +82,7 @@ test("buildWindowMetrics：活动序列产出 7 个调用指标，Label 为 Span
     assert.equal(metric.dataPointType, DataPointType.GAUGE, "周期增量指标是 Gauge，不是累计 Counter")
   }
   const active = { conversation_id: "conv-1" }
-  // 公共 6 个 Label + span_kind + model_name
+  // 公共 7 个 Label + span_kind + model_name
   const callPoint = points(metrics, METRIC_NAMES.callCount, active)[0]
   assert.deepEqual(callPoint.attributes, {
     [LABELS.resourceId]: "r1",
@@ -89,6 +90,7 @@ test("buildWindowMetrics：活动序列产出 7 个调用指标，Label 为 Span
     [LABELS.userId]: "u1",
     [LABELS.conversationId]: "conv-1",
     [LABELS.projectId]: "p1",
+    [LABELS.agentProjectId]: "ap1",
     [LABELS.probeVersion]: "1.0.2",
     [LABELS.spanKind]: "LLM",
     [LABELS.modelName]: "deepseek-v4"
@@ -188,6 +190,7 @@ test("buildWindowMetrics：心跳只上报一条值为 0 的 genai_call_count，
     assert.equal(value(idle, METRIC_NAMES.callCount, attrs), 0)
     const heartbeat = points(idle, METRIC_NAMES.callCount, attrs)[0]
     assert.equal(heartbeat.attributes[LABELS.userId], "hb-user", "心跳序列携带进程级用户标识")
+    assert.equal(heartbeat.attributes[LABELS.agentProjectId], "ap1", "心跳序列同样携带必填的智能体项目 ID")
   }
   assert.equal(
     points(idle, METRIC_NAMES.callCount, { span_kind: "MEMORY", conversation_id: "" })[0].attributes[LABELS.modelName],
@@ -331,6 +334,9 @@ test("自监控指标：按周期增量上报各通道的导出次数与导出�
   assert.equal(point.attributes[LABELS.instance], "dsh-1-1000", "带 instance：多进程时不会相互覆盖")
   assert.equal(point.attributes[LABELS.conversationId], "")
   assert.equal(point.attributes[LABELS.probeVersion], "1.0.2")
+  // 两个项目 ID 都是必填公共 Label：自监控指标同样携带
+  assert.equal(point.attributes[LABELS.projectId], "p1")
+  assert.equal(point.attributes[LABELS.agentProjectId], "ap1")
   assert.equal(points(first, METRIC_NAMES.probeExportCount, { channel: "metrics" })[0].attributes[LABELS.channel], "metrics")
   // 只上报两类计数：没有成功率或缓冲水位之类的指标
   const probeNames = first.map((m) => m.descriptor.name).filter((name) => name.startsWith("agentarts_probe_"))

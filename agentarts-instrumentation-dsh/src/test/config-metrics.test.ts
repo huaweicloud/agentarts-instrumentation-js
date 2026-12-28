@@ -47,6 +47,7 @@ const aomConfig = (): Record<string, any> => ({
     agentarts_agentops_otel_agent_apm_enable: false,
     agentarts_agentops_otel_agent_aom_enable: true,
     agentarts_project_id: "p1",
+    agentarts_agent_project_id: "ap1",
     agent_resource_id: "r1",
     agentarts_agentops_aom_exporter_endpoint: "https://aom.example",
     agentarts_agentops_aom_access_code: "c",
