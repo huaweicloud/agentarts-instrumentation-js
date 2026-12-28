@@ -41721,7 +41721,7 @@ var DEFAULT_CONFIG = {
   // 指标（AOM）配置：周期增量 Gauge 的上报周期、基数上限与开关
   metrics: {
     exportIntervalSeconds: 60,
-    // 上报周期（秒），规范建议 30 或 60
+    // 上报周期（秒），规范建议统一为 60
     maxConversationCardinality: 1e4,
     // conversation_id 基数上限，超限归并为 other（0 表示不限制）
     maxUserCardinality: 100,
@@ -41809,8 +41809,8 @@ function resolveAgentProjectId(otel, env = process.env) {
   if (configValue) return { value: configValue, source: "config" };
   return { value: "", source: null };
 }
-var DEFAULT_RESOURCE_TYPE = "agent";
-var KNOWN_RESOURCE_TYPES = ["agent", "deepseekharness", "multiagents", "workflow"];
+var DEFAULT_RESOURCE_TYPE = "api";
+var KNOWN_RESOURCE_TYPES = ["api", "agent", "deepseekharness", "multiagents", "workflow"];
 var cachedDshVersion = null;
 function detectDshVersion() {
   if (cachedDshVersion !== null) return cachedDshVersion;
@@ -42110,16 +42110,16 @@ function applyEnvLayer(config) {
   }
   return normalizeMemoryConfig(normalizeBooleanConfig(expanded));
 }
-function resolveReportingState(config, env = process.env) {
+function resolveReportingState(config) {
   const otel = config?.otel ?? {};
   const missing = [];
   const apmWanted = otel.agentarts_agentops_otel_agent_apm_enable === true;
   const apmEnabled = apmWanted && typeof otel.agentarts_agentops_apm_exporter_endpoint === "string" && otel.agentarts_agentops_apm_exporter_endpoint !== "" && typeof otel.agentarts_agentops_apm_token === "string" && otel.agentarts_agentops_apm_token !== "";
   if (apmWanted && !apmEnabled) missing.push("APM (endpoint + token)");
   const aomWanted = otel.agentarts_agentops_otel_agent_aom_enable === true;
-  const aomEnabled = aomWanted && typeof otel.agentarts_agentops_aom_exporter_endpoint === "string" && otel.agentarts_agentops_aom_exporter_endpoint !== "" && typeof otel.agentarts_agentops_aom_access_code === "string" && otel.agentarts_agentops_aom_access_code !== "" && typeof otel.agentarts_agentops_aom_prometheus_id === "string" && otel.agentarts_agentops_aom_prometheus_id !== "" && typeof otel.agentarts_project_id === "string" && otel.agentarts_project_id !== "" && resolveAgentProjectId(otel, env).value !== "" && typeof otel.agent_resource_id === "string" && otel.agent_resource_id !== "";
+  const aomEnabled = aomWanted && typeof otel.agentarts_agentops_aom_exporter_endpoint === "string" && otel.agentarts_agentops_aom_exporter_endpoint !== "" && typeof otel.agentarts_agentops_aom_access_code === "string" && otel.agentarts_agentops_aom_access_code !== "" && typeof otel.agentarts_agentops_aom_prometheus_id === "string" && otel.agentarts_agentops_aom_prometheus_id !== "" && typeof otel.agentarts_project_id === "string" && otel.agentarts_project_id !== "" && typeof otel.agent_resource_id === "string" && otel.agent_resource_id !== "";
   if (aomWanted && !aomEnabled) {
-    missing.push("AOM (endpoint + access code + prometheus id + project id + agent project id + resource id)");
+    missing.push("AOM (endpoint + access code + prometheus id + project id + resource id)");
   }
   const enabled = config?.enabled !== false;
   return { apmEnabled, aomEnabled, ready: enabled && (apmEnabled || aomEnabled), missing };
@@ -42222,7 +42222,7 @@ function unknownKeyIssues(section, obj, knownKeys) {
   }
   return issues;
 }
-function validateConfig(config, env = process.env) {
+function validateConfig(config) {
   const issues = [];
   issues.push(...unknownKeyIssues("config", config, KNOWN_ROOT_KEYS));
   if (config.enabled !== void 0 && typeof config.enabled !== "boolean") {
@@ -42363,7 +42363,6 @@ function validateConfig(config, env = process.env) {
     if (!otel.agentarts_agentops_aom_exporter_endpoint) missing.push("agentarts_agentops_aom_exporter_endpoint");
     if (!otel.agentarts_agentops_aom_prometheus_id) missing.push("agentarts_agentops_aom_prometheus_id");
     if (!otel.agentarts_project_id) missing.push("agentarts_project_id");
-    if (!resolveAgentProjectId(otel, env).value) missing.push("agentarts_agent_project_id");
     if (!otel.agent_resource_id) missing.push("agent_resource_id");
     if (missing.length > 0) {
       issues.push({
@@ -43491,7 +43490,6 @@ var DshTraceCoordinator = class {
       traceId,
       ended: false,
       rootSpanHandle,
-      firstTokenMs: null,
       failures: [],
       lastActivityMs: startTime
     };
@@ -43622,7 +43620,10 @@ var DshTraceCoordinator = class {
       return void 0;
     }
   }
-  /** turn 结束即产出 AGENT 指标事件（含 AGENT TTFT：turn 开始 → 首个可见 token） */
+  /**
+   * turn 结束即产出 AGENT 指标事件：调用量、错误量与耗时。
+   * 按指标定义 AGENT 不产出 TTFT；经确认 Token 也只对 LLM 上报，AGENT 不上报回合累计的 Token。
+   */
   emitTurnMetric(turn, reason, endTime) {
     const event = {
       spanKind: "AGENT",
@@ -43631,9 +43632,6 @@ var DshTraceCoordinator = class {
       durationSeconds: Math.max(0, endTime - turn.startTimeMs) / 1e3,
       errorType: this.turnErrorType(turn, reason)
     };
-    if (turn.firstTokenMs !== null) {
-      event.ttftSeconds = Math.max(0, turn.firstTokenMs - turn.startTimeMs) / 1e3;
-    }
     this.emitMetric(event);
   }
   /**
@@ -43745,8 +43743,6 @@ var DshTraceCoordinator = class {
         state2.firstTokenMs = Date.now();
         state2.lastTokenMs = state2.firstTokenMs;
         state2.tokenCount = 1;
-        const turn = this.sessions.get(String(state2.options.sessionId))?.turn;
-        if (turn && turn.firstTokenMs === null) turn.firstTokenMs = state2.firstTokenMs;
       } else {
         state2.lastTokenMs = Date.now();
         state2.tokenCount++;
@@ -44969,21 +44965,16 @@ var METRIC_NAMES = {
   durationBucket: "genai_call_duration_seconds_bucket",
   ttftSum: "genai_time_to_first_token_seconds_sum",
   ttftBucket: "genai_time_to_first_token_seconds_bucket",
-  tokenUsage: "genai_token_usage_count",
-  // 探针自监控：只上报导出次数与导出失败次数两类计数
-  probeExportCount: "agentarts_probe_export_count",
-  probeExportFailure: "agentarts_probe_export_failure_count"
+  tokenUsage: "genai_token_usage_count"
 };
 var METRIC_DESCRIPTIONS = {
   [METRIC_NAMES.callCount]: "Number of GenAI calls in the current export interval",
   [METRIC_NAMES.callErrors]: "Number of failed GenAI calls in the current export interval",
   [METRIC_NAMES.durationSum]: "Total duration of GenAI calls in the current export interval",
   [METRIC_NAMES.durationBucket]: "Duration histogram buckets of GenAI calls in the current export interval",
-  [METRIC_NAMES.ttftSum]: "Total time to first token of streaming calls in the current export interval",
-  [METRIC_NAMES.ttftBucket]: "Time to first token histogram buckets of streaming calls in the current export interval",
-  [METRIC_NAMES.tokenUsage]: "LLM token usage in the current export interval",
-  [METRIC_NAMES.probeExportCount]: "Number of probe export calls completed in the current export interval",
-  [METRIC_NAMES.probeExportFailure]: "Number of probe export calls that failed after retries in the current export interval"
+  [METRIC_NAMES.ttftSum]: "Total time to first token of streaming LLM calls in the current export interval",
+  [METRIC_NAMES.ttftBucket]: "Time to first token histogram buckets of streaming LLM calls in the current export interval",
+  [METRIC_NAMES.tokenUsage]: "LLM token usage in the current export interval"
 };
 var CALL_DURATION_BUCKET_BOUNDARIES = [
   0.01,
@@ -45035,9 +45026,7 @@ var LABELS = {
   modelName: "model_name",
   usageType: "usage_type",
   errorType: "error_type",
-  le: "le",
-  instance: "instance",
-  channel: "channel"
+  le: "le"
 };
 function formatLe(bound) {
   return String(bound);
@@ -45053,7 +45042,10 @@ function addBucketCount(counts, boundaries, value) {
   for (let i = index; i < counts.length; i++) counts[i] += 1;
 }
 function hasTtft(spanKind) {
-  return spanKind === "AGENT" || spanKind === "LLM";
+  return spanKind === "LLM";
+}
+function hasTokenUsage(spanKind) {
+  return spanKind === "LLM";
 }
 
 // src/metrics/aggregator.ts
@@ -45238,7 +45230,7 @@ var CallMetricsAggregator = class {
       series.ttftSum += ttft;
       addBucketCount(series.ttftBuckets, TTFT_BUCKET_BOUNDARIES, ttft);
     }
-    if (spanKind === "LLM") {
+    if (hasTokenUsage(spanKind)) {
       series.inputTokens += Math.round(safeNumber(event.inputTokens));
       series.outputTokens += Math.round(safeNumber(event.outputTokens));
     }
@@ -45312,11 +45304,6 @@ var CallMetricsAggregator = class {
   }
 };
 
-// src/metrics/instance.ts
-function createInstanceId(startedAtMs = Date.now()) {
-  return `dsh-${process.pid}-${startedAtMs}`;
-}
-
 // src/metrics/producer.ts
 init_esm();
 var import_sdk_metrics = __toESM(require_src10(), 1);
@@ -45381,7 +45368,7 @@ function pushSeriesPoints(points, common, identity, values) {
       valueType: INT
     });
   }
-  if (identity.spanKind === "LLM") {
+  if (hasTokenUsage(identity.spanKind)) {
     points.push({
       name: METRIC_NAMES.tokenUsage,
       value: values.inputTokens,
@@ -45467,36 +45454,6 @@ function groupGaugeMetrics(points, startTime, endTime) {
   }
   return metrics2;
 }
-function buildProbeExportMetrics(common, userId, source, deltas, startTime, endTime) {
-  const points = [];
-  for (const channel of source.channels) {
-    const delta = deltas[channel] ?? { exports: 0, failures: 0 };
-    const attributes = {
-      [LABELS.resourceId]: common.resource_id,
-      [LABELS.resourceType]: common.resource_type,
-      [LABELS.userId]: userId,
-      [LABELS.conversationId]: "",
-      [LABELS.projectId]: common.agentarts_project_id,
-      [LABELS.agentProjectId]: common.agentarts_agent_project_id,
-      [LABELS.probeVersion]: common.probe_version,
-      [LABELS.instance]: source.instanceId,
-      [LABELS.channel]: channel
-    };
-    points.push({
-      name: METRIC_NAMES.probeExportCount,
-      value: Math.max(0, Math.trunc(delta.exports)),
-      attributes,
-      valueType: INT
-    });
-    points.push({
-      name: METRIC_NAMES.probeExportFailure,
-      value: Math.max(0, Math.trunc(delta.failures)),
-      attributes,
-      valueType: INT
-    });
-  }
-  return groupGaugeMetrics(points, startTime, endTime);
-}
 var MAX_PENDING_WINDOWS = 50;
 var PERMANENT_REJECTION_REASON = "rejected by the backend (400); re-sending the same data cannot succeed";
 function isPermanentMetricRejection(error) {
@@ -45510,7 +45467,6 @@ var GenaiMetricProducer = class {
   }
   options;
   scope;
-  startedAt = nowHrTime();
   /** 等待补发的单元，按失败先后排列 */
   pending = [];
   resentWindows = 0;
@@ -45519,8 +45475,6 @@ var GenaiMetricProducer = class {
   issued = [];
   /** 最近一次丢弃待补发数据的原因 */
   discardReason = null;
-  /** 上一次采集时的探针导出累计值：用于计算本周期的增量 */
-  lastProbeCounters = null;
   /**
    * 已交给导出器、尚未得到结果（成功 / 放回）的补发块数。
    * 关闭时这些块若仍未发出即为丢失，discardPending 把它们一并计入丢弃数。
@@ -45660,22 +45614,6 @@ var GenaiMetricProducer = class {
       ]
     };
   }
-  /** 取走本周期的探针导出增量（导出次数 / 导出失败次数），并记下本次的累计值 */
-  takeProbeExportMetrics(source, startTime, endTime) {
-    const current = source.counters();
-    const previous = this.lastProbeCounters;
-    this.lastProbeCounters = current;
-    const deltas = {};
-    for (const channel of source.channels) {
-      const now = current[channel] ?? { ok: 0, fail: 0 };
-      const before = previous?.[channel] ?? { ok: 0, fail: 0 };
-      deltas[channel] = {
-        exports: now.ok + now.fail - (before.ok + before.fail),
-        failures: now.fail - before.fail
-      };
-    }
-    return buildProbeExportMetrics(this.options.commonLabels, this.options.userId, source, deltas, startTime, endTime);
-  }
   async collect() {
     const nowMs = (this.options.now ?? Date.now)();
     const endTime = millisToHrTime(nowMs);
@@ -45685,15 +45623,6 @@ var GenaiMetricProducer = class {
       const metrics2 = [];
       for (const window2 of windows) {
         metrics2.push(...buildWindowMetrics(window2, this.options.commonLabels, this.options.userId));
-      }
-      const rangeStart = windows.length > 0 ? windows[0].startTime : this.startedAt;
-      const probe = this.options.probeExport;
-      if (probe) {
-        try {
-          metrics2.push(...this.takeProbeExportMetrics(probe, rangeStart, endTime));
-        } catch (error) {
-          this.options.onAncillaryError?.(error);
-        }
       }
       return {
         resourceMetrics: {
@@ -46318,7 +46247,7 @@ var AlignedPeriodicMetricReader = class extends import_sdk_metrics2.PeriodicExpo
     this.timer.unref?.();
   }
 };
-function initMetricsPipeline(config, resource, settings, options, apmEnabled) {
+function initMetricsPipeline(config, resource, settings, options) {
   try {
     const aomEndpoint = config.agentarts_agentops_aom_exporter_endpoint;
     const metricMetadata = new import_grpc_js2.Metadata();
@@ -46385,14 +46314,13 @@ function initMetricsPipeline(config, resource, settings, options, apmEnabled) {
       // 周期边界与上报周期对齐（UTC 整分），采集只取走已经结束的窗口
       windowIntervalMillis: exportIntervalMillis
     });
-    const instanceId = createInstanceId();
     const producer = new GenaiMetricProducer({
       commonLabels: {
         resource_id: config.agent_resource_id ?? "",
         resource_type: config.resource_type || DEFAULT_RESOURCE_TYPE,
         agentarts_project_id: config.agentarts_project_id ?? "",
-        // 智能体项目 ID：沙箱环境变量 AGENTARTS_AGENT_PROJECT_ID 优先，其次配置项；
-        // 与调用链通道写入 span 的 agentarts.project.id 取同一个值
+        // 智能体项目 ID（选填 Label）：沙箱环境变量 AGENTARTS_AGENT_PROJECT_ID 优先，其次配置项；
+        // 与调用链通道写入 span 的 agentarts.project.id 取同一个值，两者都没有时按空值上报
         agentarts_agent_project_id: resolveAgentProjectId(config).value,
         probe_version: PROBE_VERSION
       },
@@ -46406,19 +46334,6 @@ function initMetricsPipeline(config, resource, settings, options, apmEnabled) {
           "[agentarts-dsh] supplementary metrics failed (call metrics unaffected):",
           error
         );
-      },
-      // 探针自监控指标：本周期各通道的导出次数与导出失败次数（周期增量），经 AOM 通道上报；
-      // 只上报计数，成功率与缓冲水位不作为指标上报
-      probeExport: {
-        channels: apmEnabled ? ["trace", "metrics"] : ["metrics"],
-        counters: () => {
-          const { trace: trace2, metrics: metrics2 } = healthSnapshot().channels;
-          return {
-            trace: { ok: trace2.exportOk, fail: trace2.exportFail },
-            metrics: { ok: metrics2.exportOk, fail: metrics2.exportFail }
-          };
-        },
-        instanceId
       }
     });
     pipeline.producer = producer;
@@ -47393,7 +47308,7 @@ function initOtel(config, options = {}) {
     resource_version: detectDshVersion()
   });
   if (apmEnabled) initTracePipeline(config, resource, options);
-  if (aomEnabled) initMetricsPipeline(config, resource, settings, options, apmEnabled);
+  if (aomEnabled) initMetricsPipeline(config, resource, settings, options);
   return token;
 }
 

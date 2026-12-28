@@ -40,7 +40,7 @@ param(
     # AgentArts 业务参数（写入 config.json）
     [string]$AgentId,
     [string]$AgentName,
-    # 资源类型：agent（默认）/ deepseekharness / multiagents / workflow
+    # 资源类型：api（默认，代表第三方智能体上报）/ agent（旧版默认值）/ deepseekharness / multiagents / workflow
     [string]$ResourceType,
     [string]$UserId,
     [string]$Endpoint,
@@ -50,9 +50,9 @@ param(
     [string]$AomPrometheusId,
     # IAM 项目 ID：AOM 的 projectid 头，也是指标必填公共 Label agentarts_project_id
     [string]$ProjectId,
-    # 智能体项目 ID：指标必填公共 Label agentarts_agent_project_id（沙箱已注入 AGENTARTS_AGENT_PROJECT_ID 时可省略）
+    # 智能体项目 ID：选填，指标公共 Label agentarts_agent_project_id（沙箱注入的 AGENTARTS_AGENT_PROJECT_ID 优先于此处）
     [string]$AgentProjectId,
-    # 开启指标（AOM）上报；需同时提供 AOM 参数与两个项目 ID
+    # 开启指标（AOM）上报；需同时提供 AOM 参数、IAM 项目 ID（-ProjectId）与智能体资源 ID（-AgentId）
     [switch]$EnableAom,
 
     # 子 agent trace 是否串联到父 trace：true / false（不传则保持现状）
@@ -132,10 +132,10 @@ console.log('written: ' + configPath + ' (' + (existed ? 'merged' : 'generated')
 // 合并后复查：AOM 已开启但必填项缺失时告警（插件启动时指标通道不会启用）
 const mergedOtel = config.otel
 if (mergedOtel && mergedOtel.agentarts_agentops_otel_agent_aom_enable === true) {
-  // 智能体项目 ID 也可由平台注入沙箱的环境变量 AGENTARTS_AGENT_PROJECT_ID 提供（此时配置项可缺省）
+  // 智能体项目 ID（agentarts_agent_project_id）是选填 Label，不计入必填项
   const missing = ['agentarts_agentops_aom_exporter_endpoint', 'agentarts_agentops_aom_access_code',
-    'agentarts_agentops_aom_prometheus_id', 'agentarts_project_id', 'agentarts_agent_project_id', 'agent_resource_id']
-    .filter((k) => !mergedOtel[k] && !(k === 'agentarts_agent_project_id' && process.env.AGENTARTS_AGENT_PROJECT_ID))
+    'agentarts_agentops_aom_prometheus_id', 'agentarts_project_id', 'agent_resource_id']
+    .filter((k) => !mergedOtel[k])
   if (missing.length) console.log('WARN: AOM (metrics) is enabled but missing: ' + missing.join(', ') +
     '; the metrics channel stays disabled until they are set')
 }
@@ -300,9 +300,8 @@ function Invoke-Configure {
         }
     }
     if ($EnableAom -and -not $configExists) {
-        # 智能体项目 ID：沙箱已注入 AGENTARTS_AGENT_PROJECT_ID 时可省略（探针优先取沙箱变量）
+        # 智能体项目 ID（-AgentProjectId）是选填项，不在此要求
         $missing = @(@("AomEndpoint", "AomAccessCode", "AomPrometheusId", "ProjectId") | Where-Object { -not (Get-Variable $_ -ValueOnly) })
-        if (-not $AgentProjectId -and -not $env:AGENTARTS_AGENT_PROJECT_ID) { $missing += "AgentProjectId" }
         if ($missing.Count -gt 0) {
             Write-Err "-EnableAom requires: $($missing -join ', ')"
             exit 1
@@ -396,17 +395,18 @@ Optional:
   -ProjectId <id>        IAM project ID (required for AOM; also the
                           agentarts_project_id label on metrics and the
                           gen_ai.project.id span attribute)
-  -AgentProjectId <id>   AgentArts agent project ID (required for AOM; also the
+  -AgentProjectId <id>   AgentArts agent project ID (optional; also the
                           agentarts_agent_project_id label on metrics and the
-                          agentarts.project.id span attribute). May be omitted
-                          when the sandbox injects AGENTARTS_AGENT_PROJECT_ID,
-                          which the probe prefers over this value.
+                          agentarts.project.id span attribute). The sandbox-injected
+                          AGENTARTS_AGENT_PROJECT_ID, when present, takes
+                          precedence over this value; when neither is set the
+                          label is reported with an empty value.
   -EnableAom             Turn on metrics (AOM) reporting. Requires the AOM
-                          parameters, -ProjectId, -AgentProjectId and -AgentId when config.json is new; when
+                          parameters, -ProjectId and -AgentId when config.json is new; when
                          merging into an existing config.json, a warning is printed
                          if any of them is still missing afterwards.
   -AgentName <name>      Agent name (gen_ai.agent.name)
-  -ResourceType <type>   Resource type: agent (default) | deepseekharness |
+  -ResourceType <type>   Resource type: api (default) | agent | deepseekharness |
                          multiagents | workflow
   -UserId <id>           User identifier (user.id; hostname when empty)
   -LinkSubagentTrace <true|false>       Link subagent traces to the parent trace

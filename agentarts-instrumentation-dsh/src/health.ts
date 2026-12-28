@@ -1,9 +1,8 @@
 // 探针自监控：进程内的健康计数与快照。
 //
 // 回答「通道是否启用、发了多少、丢了多少、最近一次成功 / 失败是什么时候、为什么失败」。
-// 计数在内存中累加：其中各通道的导出次数与导出失败次数另作为周期增量指标经 AOM 上报
-//（见 producer 的 probeExport），其余经日志摘要与 <outputDir>/health.json 暴露，
-// 异常时不必翻整份日志就能判断状态。
+// 计数只在内存中累加，经日志摘要与 <outputDir>/health.json 暴露，不作为指标上报
+//（指标定义 2.1 只包含 7 个 genai_* 智能体观测指标），异常时不必翻整份日志就能判断状态。
 import { redactText } from "./logger.js"
 
 export type ChannelName = "trace" | "metrics"

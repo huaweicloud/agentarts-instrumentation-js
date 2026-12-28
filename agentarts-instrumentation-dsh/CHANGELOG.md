@@ -19,12 +19,12 @@
 
 ### 新增
 
-- **智能体项目 ID 上报（`agentarts_agent_project_id`）**：按最新版指标定义，`agentarts_project_id`（IAM 项目 ID）与
-  `agentarts_agent_project_id`（智能体项目 ID）都是必填公共 Label，探针现在同时上报二者：每个指标数据点（调用类指标与
-  探针自监控指标）都带这两个 Label。智能体项目 ID 的取值优先取平台注入沙箱的环境变量 `AGENTARTS_AGENT_PROJECT_ID`，
-  沙箱未注入时取配置项 `otel.agentarts_agent_project_id`（支持同名环境变量覆盖）；调用链 span 上的 `agentarts.project.id`
-  在沙箱未注入时也由该配置项回填，与指标 Label 取同一个值。配置脚本新增 `-AgentProjectId` / `--agent-project-id`，
-  `status` 分别显示 IAM 项目 ID 与智能体项目 ID。
+- **智能体项目 ID 上报（`agentarts_agent_project_id`，选填）**：按最新版指标定义，公共 Label 新增选填的
+  `agentarts_agent_project_id`（智能体项目 ID），`agentarts_project_id` 的含义明确为 IAM 项目 ID，探针同时上报二者：
+  每个指标数据点都带这两个 Label。智能体项目 ID 的取值优先取平台注入沙箱的环境变量 `AGENTARTS_AGENT_PROJECT_ID`，
+  沙箱未注入时取配置项 `otel.agentarts_agent_project_id`（支持同名环境变量覆盖）；两者都没有时该 Label 按空值上报，
+  不影响指标通道启用。调用链 span 上的 `agentarts.project.id` 在沙箱未注入时也由该配置项回填，与指标 Label 取同一个值。
+  配置脚本新增 `-AgentProjectId` / `--agent-project-id`（选填），`status` 分别显示 IAM 项目 ID 与智能体项目 ID。
 - **记忆观测（`memory.*` 子 span + `MEMORY` 指标）**：安装记忆插件（`dsh-agentarts-memory`）后，探针在进程内包装
   `globalThis.fetch`，按 URL 路径 `/v1/core/spaces/` 识别记忆插件发往 AgentArts memory 数据面的 REST 调用
   （语义检索、删除长期记忆、建立 / 列出记忆会话、写入 / 读取会话消息，其余走 `memory.http` 兜底），
@@ -50,7 +50,7 @@
   `AGENTARTS_USER_ID`、`AGENTARTS_CHANNEL_ID`，写入每一个上报 span 的 `agentarts.*` 属性（根 span 与各级子 span 全部携带）；
   未设置的变量不写空属性。(#5)
 - **探针自监控**：`health.json`（每次导出后更新）记录两条通道的入队 / 导出 / 失败 / 重试 / 丢弃 / 队列深度与最近一次成功、失败的原因；
-  探针自身的导出次数与导出失败次数作为 `agentarts_probe_export_count` / `agentarts_probe_export_failure_count` 经 AOM 上报。(#4)
+  导出次数与导出失败次数不作为指标上报（探针自监控指标已下线，见「变更」）。(#4)
 - **配置**：新增 `metrics` 段（上报周期、基数上限、`legacyMetrics`、`maxSeriesPerWindow`），
   全部支持同名环境变量；配置脚本新增 `-ProjectId` / `--project-id` 与 `-EnableAom` / `--enable-aom`。(#4)
 - `features.maxContentChars`：每个内容属性（输入 / 输出消息、工具参数与结果）的字符预算，默认 200000，`0` 不限制，热生效，
@@ -61,17 +61,27 @@
 
 ### 变更
 
-- **升级注意（已开启指标上报的用户）**：
-  1. 新增必填项 `agentarts_agent_project_id`（智能体项目 ID）：按指标定义它是必填公共 Label，开启 AOM 时必须提供，
-     未提供时指标通道不启用，DSH 主日志会提示缺失项。运行在 AgentArts 沙箱时平台注入的环境变量 `AGENTARTS_AGENT_PROJECT_ID`
-     即可满足，无需配置；沙箱之外需补配（配置脚本 `-AgentProjectId` / `--agent-project-id`，或 `config.json` 的 `otel` 段）。
-  2. `agentarts_project_id` 改为开启 AOM 的必填项（它是 IAM 项目 ID，同时用作 AOM 的 `projectid` 请求头、指标公共 Label 与 span 属性 `gen_ai.project.id`）；
+- **升级注意（已开启指标上报的用户，需要补配置）**：
+  1. `agentarts_project_id` 改为开启 AOM 的必填项（它是 IAM 项目 ID，同时用作 AOM 的 `projectid` 请求头、指标公共 Label 与 span 属性 `gen_ai.project.id`）；
      未配置时指标通道不启用，DSH 主日志会提示缺失项。
+  2. `agent_resource_id` 改为开启 AOM 的必填项（指标公共 Label `resource_id` 的来源）；未配置时指标通道不启用，
+     DSH 主日志会提示缺失项。
   3. 旧的累计型指标（`gen_ai.usage.input_tokens`、`gen_ai_client_operation_duration_seconds`、`gen_ai_server_time_to_first_token_seconds`、
      `total.requests` 等）默认不再上报，改由 `metrics.legacyMetrics` 控制（默认 `false`）。旧看板尚未迁移时可临时设为 `true` 双发。
      详见接入指导「从旧版本升级」。(#4)
-  4. `agent_resource_id` 改为开启 AOM 的必填项（指标公共 Label `resource_id` 的来源）；未配置时指标通道不启用，
-     DSH 主日志会提示缺失项。
+- **升级注意（指标口径，按 2026-12-28 的指标定义，不需要改配置）**：
+  1. `AGENT` 不再产出 TTFT 指标：`genai_time_to_first_token_seconds_{sum,bucket}` 只有 `span_kind=LLM` 的数据点
+     （此前按「turn 开始 → 首个可见 token」上报 `AGENT` 的 TTFT）。按 TTFT 分析端到端响应的看板请改用 `span_kind=LLM`。
+  2. Token 指标维持只对 `LLM` 上报：指标定义表 4 把 `genai_token_usage_count` 的 `span_kind` 写为「LLM，AGENT」，经确认探针不对 `AGENT`
+     上报回合累计的 Token（避免 LLM 与 AGENT 的 Token 相加时重复计算），该指标仍只有 `span_kind=LLM` 的数据点。
+  3. 探针自监控指标不再上报：指标定义 2.1 只包含 7 个 `genai_*` 指标，`agentarts_probe_export_count` 与
+     `agentarts_probe_export_failure_count`（带 `channel`、`instance` 标签）已下线，平台侧的告警最佳实践也移除了基于它们的
+     「数据导出持续失败」告警；导出次数、失败次数与丢弃数请在本机 `health.json` 与日志摘要中查看。
+  4. `resource_type` 的缺省值由 `agent` 改为 `api`（指标定义 1.1：代表第三方智能体上报），该值同时写入指标 Label `resource_type`
+     与 span 属性 `gen_ai.resource.type`。需要沿用旧取值的用户请显式配置 `otel.resource_type: "agent"`（`agent` 仍是已知取值）。
+  5. 智能体项目 ID `agentarts_agent_project_id` 为选填公共 Label：未配置（沙箱也未注入 `AGENTARTS_AGENT_PROJECT_ID`）时该 Label
+     按空值上报，不影响指标通道启用；需要按智能体项目聚合时再配置（配置脚本 `-AgentProjectId` / `--agent-project-id`，或
+     `config.json` 的 `otel` 段）。
 - `AGENT` 与 `STEP` 的失败判定改为以最终结果为准，与其 span 状态一致：LLM 调用失败（如限流）后同一步骤内重试成功的，
   失败的 attempt 仍计入 `LLM` 的失败次数，但所在的步骤与整轮不再记为失败（此前只要有失败的子调用就记为失败）。
   step span 与根 span 的状态同步调整：失败的 attempt 自己的 `chat` span 仍为 ERROR，step span 与根 span 为 OK。
@@ -82,7 +92,7 @@
   （`agent_cpu_utilization_ratio`、`agent_memory_utilization_ratio`），依赖这两项指标的看板与告警需要移除；
   指标定义与告警配置最佳实践已同步去掉这两项。`metrics.stateMetrics` 与 `metrics.stateScope` 随之废弃：
   已有配置里保留这两个键不会报错，启动时只提示可以删除；同名环境变量不再读取；配置脚本不再写入它们。
-  探针自监控指标的 `instance` 标签不变。
+  探针自监控指标此后也已下线（见上方「指标口径」升级注意）。
 - `metrics.maxConversationCardinality` 默认值由 `100` 提高到 `10000`：`conversation_id` 的基数上限过小，长时间运行的 DSH 进程里
   新会话很快被归并为 `other`。配置脚本首次生成的 `config.json` 与 `config.example.json` 同步更新；
   `maxUserCardinality`（默认 100）与单个周期内的序列总数上限 `maxSeriesPerWindow`（默认 2000）不变，
@@ -133,8 +143,13 @@
 ### 指标契约
 
 - 新增周期增量 Gauge：`genai_call_count`、`genai_call_errors_count`、`genai_call_duration_seconds_{sum,bucket}`、
-  `genai_time_to_first_token_seconds_{sum,bucket}`、`genai_token_usage_count`；探针自监控指标
-  `agentarts_probe_export_count`、`agentarts_probe_export_failure_count`（带 `instance` 标签）。
+  `genai_time_to_first_token_seconds_{sum,bucket}`、`genai_token_usage_count`。探针只上报这 7 个 `genai_*` 指标；
+  探针自监控指标 `agentarts_probe_export_count`、`agentarts_probe_export_failure_count` 已随指标定义的更新下线，不再上报。
+- `AGENT` 不产出 TTFT：`genai_time_to_first_token_seconds_{sum,bucket}` 只有 `span_kind=LLM` 的数据点（指标定义表 3）。
+- `genai_token_usage_count` 仍只有 `span_kind=LLM` 的数据点：指标定义表 4 把 `span_kind` 写为「LLM，AGENT」，经确认探针不对 `AGENT`
+  上报回合累计的 Token，避免 LLM 与 AGENT 的 Token 相加时重复计算。
+- 公共 Label 中 `resource_type` 缺省为 `api`（指标定义 1.1：代表第三方智能体上报），`agentarts_agent_project_id` 为选填
+  （未配置时按空值上报），`agentarts_project_id` 为 IAM 项目 ID。
 - 不上报任何状态类指标：CPU 与内存使用率为与 openjiuwen 保持一致而去掉；`agent_active_sessions`、`agent_instances`、
   `agent_network_io_bytes_interval` 与 `knowledge_base_remaining_capacity_bytes` 不在规范内。
 - 空闲周期的心跳只为 `genai_call_count` 补 0：`genai_call_errors_count`、`genai_call_duration_seconds_{sum,bucket}`、
@@ -285,7 +300,7 @@
 
 | 验证项 | 状态 | 说明 |
 |---|---|---|
-| 构建、单元测试、端到端冒烟 | ✅ | `npm run build`、`npm test`（357 个用例）、`npm run e2e`（63 项断言，含沙箱环境变量、两个项目 ID Label 与记忆数据面调用场景） |
+| 构建、单元测试、端到端冒烟 | ✅ | `npm run build`、`npm test`（354 个用例）、`npm run e2e`（65 项断言，含沙箱环境变量、两个项目 ID Label、AGENT 无 TTFT / 无 Token 与记忆数据面调用场景） |
 | 真实 DSH 宿主：加载、热重载、关闭、双通道导出 | ✅ | 已在本机 DSH 上用真实的 APM / AOM 接入点验证（拆分 `otel-reporter.ts` 之前的代码）；拆分后的构建已通过单元测试与端到端冒烟，发布前需在真实宿主上回归一次 |
 | **AgentArts 运行沙箱：项目维度属性** | ⏳ 待验证 | 平台注入沙箱的 5 个环境变量是否出现在 DSH 进程环境里、上报的 span 是否带 `agentarts.*` 属性。目前只用模拟的环境变量做过产物级验证（`npm run e2e` 的沙箱场景）与真实宿主验证。验证步骤见接入指导「项目维度属性 → 在沙箱中验证」 |
 | **记忆观测：真实记忆插件 + 平台联调** | ✅（2026-12-26 ~ 2026-12-28） | 使用真实的 `dsh-agentarts-memory` 插件（`recall.mode: auto`）、AgentArts memory 数据面与 APM / AOM 平台，在 DSH 0.3.0-rc.5 上完成联调（12 月 26 日首轮使用 rc.3 发布前的分支构建，12 月 28 日使用 1.1.0-rc.3）。工具触发的检索（`memory.search_memories`）与保存（`memory.create_memory_session` / `memory.add_messages`）挂在对应的 `execute_tool` 之下；recall 的 `memory.*` 直接挂在根 span `invoke_agent` 之下、排在第一个 `react step` 之前（记忆插件的 recall 在 `agent/pre-step` 钩子内执行并等待结果，该钩子先于 DSH 的 `step/start`）；API Key 无效时（数据面返回 403）memory span 带 `gen_ai.memory.error.type=HTTP_403` 且只标记自身，所在工具 / 步骤 / 根 span 不受影响；`features.memory.enabled=false` 热生效后记忆插件照常工作，不再产生 `memory.*` span 与 `MEMORY` 指标。探针上报的指标全部到达 AOM 的 `AgentArts` 实例，按会话的 `genai_call_count{span_kind="MEMORY"}` 与调用链中的 memory span 条数一致，空闲心跳为 0，失败调用计入 `genai_call_errors_count{span_kind="MEMORY", error_type="memory_error"}`。同一会话内重复保存时，`memory.create_memory_session` 因会话已存在收到数据面的 400（`AgentArts.01020001`），记忆插件随即读回会话（显示为 `memory.http`）再写入消息（`memory.add_messages`，201）；该 400 调用被探针记为失败的 memory span（`gen_ai.memory.error.type=HTTP_400`）并计入 MEMORY 错误指标。尚未在真实环境验证：capture 推送（会话销毁后的独立根 span）。验证步骤见接入指导「记忆观测联调验证」 |

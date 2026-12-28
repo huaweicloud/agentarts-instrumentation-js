@@ -13,7 +13,6 @@ import { Metadata } from "@grpc/grpc-js"
 import { OTLPMetricExporter } from "@opentelemetry/exporter-metrics-otlp-grpc"
 import { log, logDebug, logError, logErrorLimited, isDebugEnabled, redactEndpoint } from "../logger.js"
 import {
-  healthSnapshot,
   healthSummaryLine,
   noteObserverError,
   recordExportFailure,
@@ -26,7 +25,6 @@ import type { MetricsSettings } from "../config.js"
 import { CallMetricsAggregator } from "../metrics/aggregator.js"
 import { nextWindowBoundary } from "../metrics/aggregator.js"
 import type { WindowSnapshot } from "../metrics/aggregator.js"
-import { createInstanceId } from "../metrics/instance.js"
 import { GenaiMetricProducer, isPermanentMetricRejection, PERMANENT_REJECTION_REASON } from "../metrics/producer.js"
 import type { CallMetricEvent } from "../metrics/types.js"
 import type { TurnEventRecord } from "../coordinator.js"
@@ -816,9 +814,7 @@ export function initMetricsPipeline(
   config: AgentArtsOtelConfig,
   resource: Resource,
   settings: MetricsSettings,
-  options: InitOtelOptions,
-  /** 调用链通道是否启用：决定探针自监控指标里是否包含 trace 通道的导出计数 */
-  apmEnabled: boolean
+  options: InitOtelOptions
 ) {
   try {
     const aomEndpoint = config.agentarts_agentops_aom_exporter_endpoint
@@ -892,15 +888,13 @@ export function initMetricsPipeline(
       // 周期边界与上报周期对齐（UTC 整分），采集只取走已经结束的窗口
       windowIntervalMillis: exportIntervalMillis
     })
-    // 进程级实例标识：探针自监控指标带 instance，区分同一用户同时运行的多个 DSH 进程
-    const instanceId = createInstanceId()
     const producer = new GenaiMetricProducer({
       commonLabels: {
         resource_id: config.agent_resource_id ?? "",
         resource_type: config.resource_type || DEFAULT_RESOURCE_TYPE,
         agentarts_project_id: config.agentarts_project_id ?? "",
-        // 智能体项目 ID：沙箱环境变量 AGENTARTS_AGENT_PROJECT_ID 优先，其次配置项；
-        // 与调用链通道写入 span 的 agentarts.project.id 取同一个值
+        // 智能体项目 ID（选填 Label）：沙箱环境变量 AGENTARTS_AGENT_PROJECT_ID 优先，其次配置项；
+        // 与调用链通道写入 span 的 agentarts.project.id 取同一个值，两者都没有时按空值上报
         agentarts_agent_project_id: resolveAgentProjectId(config).value,
         probe_version: PROBE_VERSION
       },
@@ -914,19 +908,6 @@ export function initMetricsPipeline(
           "[agentarts-dsh] supplementary metrics failed (call metrics unaffected):",
           error
         )
-      },
-      // 探针自监控指标：本周期各通道的导出次数与导出失败次数（周期增量），经 AOM 通道上报；
-      // 只上报计数，成功率与缓冲水位不作为指标上报
-      probeExport: {
-        channels: apmEnabled ? ["trace", "metrics"] : ["metrics"],
-        counters: () => {
-          const { trace, metrics } = healthSnapshot().channels
-          return {
-            trace: { ok: trace.exportOk, fail: trace.exportFail },
-            metrics: { ok: metrics.exportOk, fail: metrics.exportFail }
-          }
-        },
-        instanceId
       }
     })
     pipeline.producer = producer

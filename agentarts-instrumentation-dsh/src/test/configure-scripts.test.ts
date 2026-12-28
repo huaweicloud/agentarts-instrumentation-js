@@ -161,7 +161,7 @@ test("配置脚本：开启 AOM 但必填项缺失时输出告警", () => {
   })
 })
 
-test("配置脚本：智能体项目 ID 缺失时计入 AOM 必填项告警；沙箱已注入 AGENTARTS_AGENT_PROJECT_ID 时不告警", () => {
+test("配置脚本：智能体项目 ID 是选填项，缺少时 AOM 必填项告警不包含它", () => {
   withTempDir((dir) => {
     const scriptPath = path.join(dir, "merge.cjs")
     const configPath = path.join(dir, "config.json")
@@ -192,11 +192,11 @@ test("配置脚本：智能体项目 ID 缺失时计入 AOM 必填项告警；�
           }
         })
       )
-      // 开发机的进程环境里可能带着沙箱变量：显式去掉，告警只由配置项决定
+      // 必填项齐全、只缺选填的智能体项目 ID：不应有任何告警（沙箱变量是否注入都不影响）
       const missing = run({ AGENTARTS_AGENT_PROJECT_ID: undefined })
-      assert.match(missing, /WARN: AOM \(metrics\) is enabled but missing: agentarts_agent_project_id/, `${name}：缺少智能体项目 ID 时告警`)
+      assert.equal(missing.includes("WARN:"), false, `${name}：缺少选填的智能体项目 ID 时不告警：${missing}`)
       const fromSandbox = run({ AGENTARTS_AGENT_PROJECT_ID: "sandbox-agent-project" })
-      assert.equal(fromSandbox.includes("WARN:"), false, `${name}：沙箱已注入智能体项目 ID 时不告警：${fromSandbox}`)
+      assert.equal(fromSandbox.includes("WARN:"), false, `${name}：沙箱注入智能体项目 ID 时同样不告警：${fromSandbox}`)
     }
   })
 })
@@ -214,10 +214,13 @@ test("配置脚本：两个脚本都提供智能体项目 ID 参数（-AgentProj
   })
 })
 
-test("配置脚本：-EnableAom / --enable-aom 首次生成配置时要求两个项目 ID（沙箱已注入智能体项目 ID 时可省略）", () => {
-  // 静态检查：两份脚本的 -EnableAom 必填检查都包含 AgentProjectId，并放行沙箱变量
-  assert.match(ps1, /-not \$AgentProjectId -and -not \$env:AGENTARTS_AGENT_PROJECT_ID/)
-  assert.match(sh, /\[ -n "\$AGENT_PROJECT_ID" \] \|\| \[ -n "\$\{AGENTARTS_AGENT_PROJECT_ID:-\}" \] \|\| missing\+=\(--agent-project-id\)/)
+test("配置脚本：-EnableAom / --enable-aom 首次生成配置时不要求智能体项目 ID（选填），仍要求 IAM 项目 ID", () => {
+  // 静态检查：两份脚本的 -EnableAom 必填检查都不再包含智能体项目 ID
+  assert.doesNotMatch(ps1, /missing \+= "AgentProjectId"/)
+  assert.doesNotMatch(sh, /missing\+=\(--agent-project-id\)/)
+  // IAM 项目 ID 仍是必填项
+  assert.match(ps1, /"AomEndpoint", "AomAccessCode", "AomPrometheusId", "ProjectId"/)
+  assert.match(sh, /\[ -n "\$PROJECT_ID" \] \|\| missing\+=\(--project-id\)/)
 })
 
 test("配置脚本：status 子命令分别显示 IAM 项目 ID 与智能体项目 ID", () => {

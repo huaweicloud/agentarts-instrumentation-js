@@ -16,7 +16,7 @@ const completeAom = {
   agentarts_agentops_aom_prometheus_id: "p",
   // 既是 AOM 的 projectid 头，也是指标必填公共 Label agentarts_project_id
   agentarts_project_id: "proj-1",
-  // 智能体项目 ID：指标必填公共 Label agentarts_agent_project_id（沙箱变量 AGENTARTS_AGENT_PROJECT_ID 或配置项）
+  // 智能体项目 ID：选填公共 Label agentarts_agent_project_id（沙箱变量 AGENTARTS_AGENT_PROJECT_ID 或配置项）
   agentarts_agent_project_id: "aproj-1",
   // 指标必填公共 Label resource_id
   agent_resource_id: "agent-1"
@@ -81,21 +81,10 @@ test("resolveReportingState：AOM 缺少 agent_resource_id 时不就绪（resour
   assert.match(state.missing[0], /resource id/)
 })
 
-test("resolveReportingState：AOM 缺少智能体项目 ID（配置项与沙箱变量都没有）时不就绪（agentarts_agent_project_id 是指标必填 Label）", () => {
+test("resolveReportingState：未配置智能体项目 ID 时 AOM 仍就绪（agentarts_agent_project_id 是选填 Label，按空值上报）", () => {
   const { agentarts_agent_project_id: _omitted, ...withoutAgentProject } = completeAom
-  // 显式传空环境：开发机上可能模拟了沙箱变量，不能让结果依赖进程环境
-  const state = resolveReportingState({ enabled: true, otel: { ...withoutAgentProject } }, {})
-  assert.equal(state.ready, false)
-  assert.equal(state.aomEnabled, false)
-  assert.match(state.missing[0], /agent project id/)
-})
-
-test("resolveReportingState：未配置智能体项目 ID 但沙箱注入了 AGENTARTS_AGENT_PROJECT_ID 时 AOM 就绪", () => {
-  const { agentarts_agent_project_id: _omitted, ...withoutAgentProject } = completeAom
-  const state = resolveReportingState({ enabled: true, otel: { ...withoutAgentProject } }, {
-    AGENTARTS_AGENT_PROJECT_ID: "sandbox-agent-project"
-  })
-  assert.equal(state.ready, true)
+  const state = resolveReportingState({ enabled: true, otel: { ...withoutAgentProject } })
+  assert.equal(state.ready, true, "选填 Label 缺失不影响指标通道启用")
   assert.equal(state.aomEnabled, true)
   assert.deepEqual(state.missing, [])
 })

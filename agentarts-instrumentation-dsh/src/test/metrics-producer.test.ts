@@ -1,5 +1,5 @@
 // 指标产出与导出链路测试：Label 投影、空闲补 0、MeterProvider + reader.collect 端到端导出、
-// OTLP protobuf 序列化冒烟、探针自监控指标，以及指标导出的数据点分批。
+// OTLP protobuf 序列化冒烟，以及指标导出的数据点分批。
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { ValueType } from "@opentelemetry/api"
@@ -13,7 +13,6 @@ import {
 import type { DataPoint, MetricData, ResourceMetrics } from "@opentelemetry/sdk-metrics"
 import { resourceFromAttributes } from "@opentelemetry/resources"
 import { CallMetricsAggregator, millisToHrTime } from "../metrics/aggregator.js"
-import { createInstanceId } from "../metrics/instance.js"
 import { GenaiMetricProducer, MAX_PENDING_WINDOWS, buildWindowMetrics } from "../metrics/producer.js"
 import {
   CALL_DURATION_BUCKET_BOUNDARIES,
@@ -159,7 +158,7 @@ test("buildWindowMetrics：非 LLM 调用的 model_name 为空，TOOL / STEP 不
   aggregator.record(llmEvent({ spanKind: "STEP", modelName: "ignored" }))
   const metrics = buildWindowMetrics(aggregator.takeWindow(millisToHrTime(60_000)), common, "hb")
   const names = metrics.map((m) => m.descriptor.name)
-  assert.equal(names.includes(METRIC_NAMES.tokenUsage), false, "没有 LLM 调用就不产出 Token 指标")
+  assert.equal(names.includes(METRIC_NAMES.tokenUsage), false, "没有 LLM / AGENT 调用就不产出 Token 指标")
   assert.equal(points(metrics, METRIC_NAMES.ttftSum, { span_kind: "TOOL" }).length, 0, "TOOL 无 TTFT（含心跳）")
   assert.equal(points(metrics, METRIC_NAMES.ttftSum, { span_kind: "STEP" }).length, 0, "STEP 无 TTFT（含心跳）")
   assert.equal(points(metrics, METRIC_NAMES.ttftSum, { span_kind: "AGENT" }).length, 0, "心跳不为 TTFT 补 0")
@@ -167,6 +166,22 @@ test("buildWindowMetrics：非 LLM 调用的 model_name 为空，TOOL / STEP 不
   assert.equal(value(metrics, METRIC_NAMES.callCount, { span_kind: "STEP", conversation_id: "conv-1" }), 1)
   const tool = points(metrics, METRIC_NAMES.callCount, { span_kind: "TOOL", conversation_id: "conv-1" })[0]
   assert.equal(tool.attributes[LABELS.modelName], "", "非 LLM 调用按空模型名聚合")
+})
+
+test("buildWindowMetrics：AGENT 不产出 Token 与 TTFT，只上报调用量、错误量与耗时", () => {
+  const aggregator = new CallMetricsAggregator({}, millisToHrTime(0))
+  aggregator.record(
+    llmEvent({ spanKind: "AGENT", modelName: "ignored", inputTokens: 34, outputTokens: 3, ttftSeconds: 0.5 })
+  )
+  const metrics = buildWindowMetrics(aggregator.takeWindow(millisToHrTime(60_000)), common, "hb")
+  const active = { span_kind: "AGENT", conversation_id: "conv-1" }
+  assert.equal(points(metrics, METRIC_NAMES.tokenUsage, active).length, 0, "经确认 AGENT 不上报 Token（只对 LLM 上报）")
+  assert.equal(points(metrics, METRIC_NAMES.ttftSum, active).length, 0, "AGENT 不产出 TTFT")
+  assert.equal(points(metrics, METRIC_NAMES.ttftBucket, active).length, 0, "AGENT 不产出 TTFT 桶")
+  assert.equal(value(metrics, METRIC_NAMES.callCount, active), 1)
+  assert.equal(value(metrics, METRIC_NAMES.durationSum, active), 0.03)
+  const callPoint = points(metrics, METRIC_NAMES.callCount, active)[0]
+  assert.equal(callPoint.attributes[LABELS.modelName], "", "非 LLM 调用按空模型名聚合")
 })
 
 test("buildWindowMetrics：心跳只上报一条值为 0 的 genai_call_count，不为错误数 / 耗时 / TTFT / Token 补 0", () => {
@@ -190,7 +205,7 @@ test("buildWindowMetrics：心跳只上报一条值为 0 的 genai_call_count，
     assert.equal(value(idle, METRIC_NAMES.callCount, attrs), 0)
     const heartbeat = points(idle, METRIC_NAMES.callCount, attrs)[0]
     assert.equal(heartbeat.attributes[LABELS.userId], "hb-user", "心跳序列携带进程级用户标识")
-    assert.equal(heartbeat.attributes[LABELS.agentProjectId], "ap1", "心跳序列同样携带必填的智能体项目 ID")
+    assert.equal(heartbeat.attributes[LABELS.agentProjectId], "ap1", "心跳序列同样携带智能体项目 ID")
   }
   assert.equal(
     points(idle, METRIC_NAMES.callCount, { span_kind: "MEMORY", conversation_id: "" })[0].attributes[LABELS.modelName],
@@ -274,25 +289,19 @@ test("GenaiMetricProducer：经 MeterProvider + reader.collect 导出，资源�
   }
 })
 
-test("GenaiMetricProducer：不产出 CPU / 内存使用率等状态类指标（agent_*）", async () => {
+test("GenaiMetricProducer：不产出 CPU / 内存使用率等状态类指标（agent_*），也不产出探针自监控指标（agentarts_probe_*）", async () => {
   const aggregator = new CallMetricsAggregator({}, millisToHrTime(0))
   aggregator.record(llmEvent())
-  const producer = new GenaiMetricProducer({
-    commonLabels: common,
-    userId: "u1",
-    aggregator,
-    probeExport: { channels: ["metrics"], counters: () => ({ trace: { ok: 0, fail: 0 }, metrics: { ok: 1, fail: 0 } }), instanceId: "dsh-1-1000" }
-  })
+  const producer = new GenaiMetricProducer({ commonLabels: common, userId: "u1", aggregator })
   const names = (await producer.collect()).resourceMetrics.scopeMetrics[0].metrics.map((m) => m.descriptor.name)
   assert.equal(names.some((name) => name.startsWith("agent_")), false, "探针不再上报任何 agent_* 状态类指标")
-  assert.deepEqual(
-    names.filter((name) => name.startsWith("agentarts_probe_")).sort(),
-    [METRIC_NAMES.probeExportCount, METRIC_NAMES.probeExportFailure].sort(),
-    "agentarts_probe_* 是探针自监控指标，照常上报"
-  )
+  assert.equal(names.some((name) => name.startsWith("agentarts_probe_")), false, "探针自监控指标已下线，不再上报")
+  // 本次调用没有失败，因此除错误数外的 6 个指标都应出现，且没有规范之外的指标
+  const expected = Object.values(METRIC_NAMES).filter((name) => name !== METRIC_NAMES.callErrors)
+  assert.deepEqual([...new Set(names)].sort(), [...expected].sort(), "只上报指标定义 2.1 的 genai_* 智能体观测指标")
 })
 
-test("METRIC_NAMES：已移除的状态指标（含 CPU / 内存使用率）不再上报", () => {
+test("METRIC_NAMES：已移除的状态指标（含 CPU / 内存使用率）与探针自监控指标不再上报", () => {
   const names: string[] = Object.values(METRIC_NAMES)
   for (const removed of [
     "agent_active_sessions",
@@ -301,80 +310,13 @@ test("METRIC_NAMES：已移除的状态指标（含 CPU / 内存使用率）不�
     "knowledge_base_remaining_capacity_bytes",
     // 为与 openjiuwen 保持一致，CPU / 内存使用率也不再上报
     "agent_cpu_utilization_ratio",
-    "agent_memory_utilization_ratio"
+    "agent_memory_utilization_ratio",
+    // 指标定义 2.1 只包含 7 个 genai_* 指标，探针自监控指标随之不再上报
+    "agentarts_probe_export_count",
+    "agentarts_probe_export_failure_count"
   ]) {
-    assert.equal(names.includes(removed), false, `${removed} 已从指标定义移除，不应再上报`)
+    assert.equal(names.includes(removed), false, `${removed} 已不再上报`)
   }
-})
-
-test("createInstanceId：只由进程号与启动时间组成，不同启动时刻的进程标识互不相同", () => {
-  assert.match(createInstanceId(1_000), new RegExp(`^dsh-${process.pid}-1000$`), "形如 dsh-<pid>-<启动时间>")
-  assert.notEqual(createInstanceId(1_000), createInstanceId(2_000), "多进程时 instance 不会相互覆盖")
-})
-
-test("自监控指标：按周期增量上报各通道的导出次数与导出失败次数，空闲周期为 0", async () => {
-  let counters = { trace: { ok: 0, fail: 0 }, metrics: { ok: 0, fail: 0 } }
-  const aggregator = new CallMetricsAggregator({}, millisToHrTime(0))
-  const producer = new GenaiMetricProducer({
-    commonLabels: common,
-    userId: "u1",
-    aggregator,
-    probeExport: { channels: ["trace", "metrics"], counters: () => counters, instanceId: "dsh-1-1000" }
-  })
-  const collect = async () => (await producer.collect()).resourceMetrics.scopeMetrics[0].metrics
-
-  counters = { trace: { ok: 3, fail: 1 }, metrics: { ok: 1, fail: 0 } }
-  const first = await collect()
-  assert.equal(value(first, METRIC_NAMES.probeExportCount, { channel: "trace" }), 4, "导出次数 = 成功 + 失败")
-  assert.equal(value(first, METRIC_NAMES.probeExportFailure, { channel: "trace" }), 1)
-  assert.equal(value(first, METRIC_NAMES.probeExportCount, { channel: "metrics" }), 1)
-  assert.equal(value(first, METRIC_NAMES.probeExportFailure, { channel: "metrics" }), 0)
-  const point = points(first, METRIC_NAMES.probeExportCount, { channel: "trace" })[0]
-  assert.equal(point.attributes[LABELS.channel], "trace")
-  assert.equal(point.attributes[LABELS.instance], "dsh-1-1000", "带 instance：多进程时不会相互覆盖")
-  assert.equal(point.attributes[LABELS.conversationId], "")
-  assert.equal(point.attributes[LABELS.probeVersion], "1.0.2")
-  // 两个项目 ID 都是必填公共 Label：自监控指标同样携带
-  assert.equal(point.attributes[LABELS.projectId], "p1")
-  assert.equal(point.attributes[LABELS.agentProjectId], "ap1")
-  assert.equal(points(first, METRIC_NAMES.probeExportCount, { channel: "metrics" })[0].attributes[LABELS.channel], "metrics")
-  // 只上报两类计数：没有成功率或缓冲水位之类的指标
-  const probeNames = first.map((m) => m.descriptor.name).filter((name) => name.startsWith("agentarts_probe_"))
-  assert.deepEqual(probeNames.sort(), [METRIC_NAMES.probeExportCount, METRIC_NAMES.probeExportFailure])
-
-  // 下一个周期没有新的导出：增量为 0，而不是重复上报累计值
-  const idle = await collect()
-  assert.equal(value(idle, METRIC_NAMES.probeExportCount, { channel: "trace" }), 0)
-  assert.equal(value(idle, METRIC_NAMES.probeExportFailure, { channel: "trace" }), 0)
-
-  counters = { trace: { ok: 4, fail: 1 }, metrics: { ok: 1, fail: 2 } }
-  const next = await collect()
-  assert.equal(value(next, METRIC_NAMES.probeExportCount, { channel: "trace" }), 1)
-  assert.equal(value(next, METRIC_NAMES.probeExportFailure, { channel: "trace" }), 0)
-  assert.equal(value(next, METRIC_NAMES.probeExportCount, { channel: "metrics" }), 2)
-  assert.equal(value(next, METRIC_NAMES.probeExportFailure, { channel: "metrics" }), 2, "两次重试耗尽的失败")
-})
-
-test("自监控指标：只为启用的通道产出；未提供计数来源时不产出", async () => {
-  const aggregator = new CallMetricsAggregator({}, millisToHrTime(0))
-  const traceOnly = new GenaiMetricProducer({
-    commonLabels: common,
-    userId: "u1",
-    aggregator,
-    probeExport: {
-      channels: ["trace"],
-      counters: () => ({ trace: { ok: 1, fail: 0 }, metrics: { ok: 9, fail: 9 } }),
-      instanceId: "dsh-2-1"
-    }
-  })
-  const metrics = (await traceOnly.collect()).resourceMetrics.scopeMetrics[0].metrics
-  assert.deepEqual(points(metrics, METRIC_NAMES.probeExportCount, { channel: "metrics" }), [], "未启用的通道不产出")
-  assert.equal(value(metrics, METRIC_NAMES.probeExportCount, { channel: "trace" }), 1)
-
-  const none = new GenaiMetricProducer({ commonLabels: common, userId: "u1", aggregator })
-  const names = (await none.collect()).resourceMetrics.scopeMetrics[0].metrics.map((metric) => metric.descriptor.name)
-  assert.equal(names.includes(METRIC_NAMES.probeExportCount), false)
-  assert.equal(names.includes(METRIC_NAMES.probeExportFailure), false)
 })
 
 test("OTLP 序列化冒烟：自定义 Gauge 数据点可被 protobuf 序列化器编码", async (t) => {
@@ -564,33 +506,6 @@ test("导出失败保留：进程退出时 discardPending 丢弃待补发数据�
   assert.equal(producer.droppedWindowCount, 1)
   assert.equal(producer.lastDiscardReason, "shutdown")
   assert.equal(producer.discardPending("shutdown"), 0, "重复调用返回 0")
-})
-
-test("自监控指标隔离：计数来源抛错只丢自监控指标，调用指标照常导出并回调 onAncillaryError", async () => {
-  const aggregator = new CallMetricsAggregator({}, millisToHrTime(0))
-  const ancillaryErrors: unknown[] = []
-  const producer = new GenaiMetricProducer({
-    commonLabels: common,
-    userId: "u1",
-    aggregator,
-    /** 读取必然失败的计数来源：模拟健康状态快照抛错 */
-    probeExport: {
-      channels: ["metrics"],
-      counters: () => {
-        throw new Error("health snapshot failed")
-      },
-      instanceId: "dsh-1-1000"
-    },
-    onAncillaryError: (error) => ancillaryErrors.push(error)
-  })
-  aggregator.record(llmEvent())
-  const result = await producer.collect()
-  assert.deepEqual(result.errors, [], "调用指标本身没有错误")
-  const metrics = scopeMetricsOf(result)
-  assert.equal(value(metrics, METRIC_NAMES.callCount, { conversation_id: "conv-1" }), 1, "调用指标不受影响")
-  assert.equal(metrics.some((m) => m.descriptor.name === METRIC_NAMES.probeExportCount), false, "自监控指标被跳过")
-  assert.equal(ancillaryErrors.length, 1)
-  assert.match(String(ancillaryErrors[0]), /health snapshot failed/)
 })
 
 test("采集失败不丢数据：构造指标抛错时返回错误并保留已取走的窗口，补发时由快照按原时间范围构造", async () => {

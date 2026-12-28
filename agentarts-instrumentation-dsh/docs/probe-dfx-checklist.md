@@ -78,7 +78,7 @@ DSH 宿主进程
 | 项 | 优先级 | 状态 | 说明与证据 |
 |---|---|---|---|
 | 业务路径零网络 | P0 | ✅ | 事件回调只做内存聚合；导出发生在 SDK 定时器上；日志为异步追加；没有会在回调里等待的锁。每条 span 的明细日志已降为 debug 级别 |
-| 全回调异常隔离 | P0 | ✅ | 投影、span 构建、指标派生、flush、shutdown 每层独立捕获；探针自监控指标构造失败只丢自监控指标，已取走的调用指标窗口照常导出；配置热重载回调运行在定时器里，也有兜底（`src/metrics/producer.ts` `collect`、`src/plugin.ts` `watchConfig` 回调） |
+| 全回调异常隔离 | P0 | ✅ | 投影、span 构建、指标派生、flush、shutdown 每层独立捕获；保留窗口重建补发数据失败只丢该窗口并计数，已取走的调用指标窗口照常导出；配置热重载回调运行在定时器里，也有兜底（`src/metrics/producer.ts` `collect`、`src/plugin.ts` `watchConfig` 回调） |
 | fetch 补丁不影响业务请求 | P0 | ✅ | 记忆观测的整个观测逻辑（识别、挂靠、读请求 / 响应体）都在 try/catch 内；观测回调抛错、请求体 / 响应体副本读取失败或超时（5s）只影响观测记录，业务请求与响应对象不受影响；memory 请求返回的 Promise 与原始调用同生同灭（同样的响应对象 / 拒绝原因）。请求体只读字符串 / 字节与副本：`Request` 对象经 clone、流经 tee 后读副本（业务请求收到相同的字节；流式请求体发给原始 fetch 的是 tee 出来的一份），内容采集关闭时不做任何复制（`src/memory/fetch-patch.ts` `captureRequestInput` / `observeMemoryCall`） |
 | 投影失败回退 | P0 | ✅ | 映射函数对畸形输入设防：`content` 不是数组、缺少 `source` 等情况返回空结果而不是抛错，`tool.result` 事件照常生成，工具不会被误判为被 harness 中断的失败；异常计入 `observer.errors`（`src/mapping.ts`、`src/coordinator.ts` `endTool`） |
 | 不污染全局状态 | P0 | ✅ | 私有 `TracerProvider` / `MeterProvider`，从不调用全局注册；context manager 只在尚未注册时注册；OTel diag logger 只作用于 bundle 内的 API 副本。唯一的全局改动是记忆观测对 `globalThis.fetch` 的包装（`features.memory.enabled`，默认开启）：非 memory 请求原样透传（同一个 Promise），关闭开关时补丁是纯透传，插件卸载时还原；同进程只保留一层补丁，新实例安装前先还原遗留补丁（`src/memory/fetch-patch.ts`） |
@@ -108,7 +108,7 @@ DSH 宿主进程
 | 健康计数 | P0 | ✅ | `src/health.ts`：trace 与 metrics 各有 `enqueued / exported / exportOk / exportFail / retries / dropped / queueDepth / inFlight / buffered / resent / lastSuccessTs / lastFailureTs / lastError`（`inFlight / buffered / resent` 用于 trace：导出中、内存缓冲待补报、已补报成功的 span 数）；metrics 另有 `pendingWindows / resentWindows / foldedOther / seriesCapFolded / labelsTruncated`；observer 有 `errors / lastError / suppressedLogs` |
 | 关键节点汇总日志 | P0 | ✅ | 每次指标导出的 `exporting` 行附带一行健康摘要；关闭时输出 `OTel shutdown complete; health: ...`；导出最终失败、待补发数据被丢弃都有明确日志 |
 | 告警限频 | P0 | ✅ | 协调器的告警按事件类型限频（60 秒窗口只输出第一条，窗口结束后的第一条注明抑制条数），DSH 主日志与文件日志同步限频；上报层的异常按位置限频；被抑制条数计入 `observer.suppressedLogs` |
-| 可查询接口 | P0 | ✅ | 进程内 `getHealth()`；运行期间每次导出后更新 `<outputDir>/health.json`，不必翻日志即可判断通道状态；各通道的导出次数与导出失败次数另作为周期增量指标经 AOM 上报（`agentarts_probe_export_count` / `agentarts_probe_export_failure_count`），可在平台上对导出失败告警 |
+| 可查询接口 | P0 | ✅ | 进程内 `getHealth()`；运行期间每次导出后更新 `<outputDir>/health.json`，不必翻日志即可判断通道状态；各通道的导出次数、导出失败次数与丢弃数记录在 `health.json` 与日志摘要中（探针自监控指标 `agentarts_probe_export_*` 已随指标定义的更新下线，不再上报） |
 | 诊断审计模式 | P1 | ✅ | `features.debug` 输出每个数据点的 Label 与取值、step 事件时间戳、span 创建明细 |
 
 ### E. 安全与隐私
@@ -147,9 +147,9 @@ DSH 宿主进程
 
 | 项 | 优先级 | 状态 | 说明与证据 |
 |---|---|---|---|
-| 单元测试覆盖 | P0 | ✅ | 357 个用例（`node --test`）：配置加载与校验（含 AOM 必填项与两个项目 ID）、配置脚本内嵌的合并逻辑（首次生成的默认值与插件一致、合并保留已有取值、ps1 / sh 同步、智能体项目 ID 参数）、环境变量（含沙箱变量 `AGENTARTS_AGENT_PROJECT_ID` 与同名环境变量的大小写精确匹配）、配置文件监听（原子保存后重新建立监听、删除后重建自动恢复、重试用尽上报监听失效、解析错误描述不含配置原文）、导出重试与分批、调用链失败批次内存缓冲与补报、指标失败数据按块补发（保留原始时间范围、后端永久拒绝时丢弃并计数、关闭时补发、关闭时取消在途重试）、上报周期边界对齐 UTC 整分、聚合与基数、producer（含心跳只为 `genai_call_count` 补 0）、自监控指标、协调器口径（含 LLM 重试成功不计步骤 / AGENT 失败）、项目 ID span 属性（`gen_ai.project.id` 随配置写入事件与 span；`agentarts.project.id` 沙箱变量优先、缺失时回退配置项）、指标数据点携带两个项目 ID Label、映射、脱敏、限频、投影回退、健康计数 |
+| 单元测试覆盖 | P0 | ✅ | 354 个用例（`node --test`）：配置加载与校验（含 AOM 必填项、选填的智能体项目 ID 与 `resource_type` 缺省值）、配置脚本内嵌的合并逻辑（首次生成的默认值与插件一致、合并保留已有取值、ps1 / sh 同步、智能体项目 ID 参数）、环境变量（含沙箱变量 `AGENTARTS_AGENT_PROJECT_ID` 与同名环境变量的大小写精确匹配）、配置文件监听（原子保存后重新建立监听、删除后重建自动恢复、重试用尽上报监听失效、解析错误描述不含配置原文）、导出重试与分批、调用链失败批次内存缓冲与补报、指标失败数据按块补发（保留原始时间范围、后端永久拒绝时丢弃并计数、关闭时补发、关闭时取消在途重试）、上报周期边界对齐 UTC 整分、聚合与基数、producer（含心跳只为 `genai_call_count` 补 0、只产出 7 个 `genai_*` 指标）、协调器口径（含 LLM 重试成功不计步骤 / AGENT 失败、AGENT 不产出 TTFT 与 Token）、项目 ID span 属性（`gen_ai.project.id` 随配置写入事件与 span；`agentarts.project.id` 沙箱变量优先、缺失时回退配置项）、指标数据点携带两个项目 ID Label（智能体项目 ID 未配置时为空值）、映射、脱敏、限频、投影回退、健康计数 |
 | 故障注入测试 | P0 | ✅ | 已覆盖：导出失败 / 重试耗尽 / 重试后成功、导出器同步抛错（照常重试并计入健康计数）、导出器永不回调（不安排重试）、延迟失败（模拟导出超时）、分块导出中同步抛错（未发送的分块进入内存缓冲）、状态指标采样抛错、采集构造失败、畸形事件负载、关闭永不结束（按预算超时）与关闭抛异常（保留原始错误）、黑洞端点下宿主关闭预算（3s 内返回） |
-| 契约测试 | P0 | ✅ | 指标名、公共 Label（含必填的 `agentarts_project_id` 与 `agentarts_agent_project_id`）、`le` 边界、`error_type` 受控枚举与失败码映射、span 公共属性都有断言 |
+| 契约测试 | P0 | ✅ | 指标名、公共 Label（含必填的 `agentarts_project_id`、选填的 `agentarts_agent_project_id` 与缺省 `api` 的 `resource_type`）、`le` 边界、`error_type` 受控枚举与失败码映射、span 公共属性都有断言 |
 | 安全测试 | P0 | ✅ | 断言 token / access code 不出现在日志文件、告警不回显凭据、CR / LF 被清理、端点 userinfo 脱敏 |
 | 端到端测试 | P0 | ✅ | `npm run e2e` 在纯净子进程中经真实 gRPC 验证 trace + metrics 双通道的导出内容，以及沙箱环境变量 → 项目维度属性的正反两个场景（见 G4）；对真实 AgentArts 平台的入库验证与真实沙箱的验证仍为手工步骤 |
 | 混沌 / 长稳 | P1 | ❌ | 没有断网、DNS 抖动、5xx、token 过期、SIGKILL 与内存 soak 测试 |
@@ -175,7 +175,7 @@ DSH 宿主进程
 | 记忆数据面调用 | 宿主没有 memory 事件、记忆插件也不发事件：探针包装 `globalThis.fetch`，按 URL 路径 `/v1/core/spaces/` 识别记忆插件发往 AgentArts memory 数据面的 REST 调用，生成 `memory.*` 子 span（`gen_ai.span.kind=MEMORY`）与 `MEMORY` 指标。挂靠按发起时的活动上下文：正在执行的工具 → 当前步骤 → 当前 turn 的根 span → 独立根 span（会话销毁后 capture 推送的调用，靠 `gen_ai.conversation.id` 关联会话）；URL 里带 memory 会话 ID 且登记过归属的调用按登记精确归属，其余调用的会话归属是推断（规则与局限见接入指导「限制说明」）。span 在 turn 结束时随其他事件一起构建，与 LLM / 工具 span 的方式一致；独立调用的公共属性只按白名单沿用会话的标识字段，不带入该会话的对话内容 |
 | 上下文传播 | 自定义 `MetricProducer` 直接构造数据点，不经过 SDK 仪表存储，避开单仪表 2000 个 Label 集合的上限与历史序列重发 |
 | 热重载 | `features.*` 与 `agent_name` 即时生效；`otel` / `metrics` / `enabled` / `outputDir` / `user.id` 变更提示重启 |
-| 进程模型 | 每个 DSH 进程各自上报，探针自监控指标带 `instance`（`dsh-<pid>-<启动时间>`）区分；同一进程只允许一个探针实例上报 |
+| 进程模型 | 每个 DSH 进程各自上报；同一进程只允许一个探针实例上报 |
 
 ## 5. 发布前 Definition of Done（验收 10 问）
 
@@ -246,7 +246,7 @@ DSH 宿主进程
 | 补齐项 | 实现 |
 |---|---|
 | 健康计数、汇总日志、可查询接口 | 新增 `src/health.ts`；`health.json` 与 `getHealth()` |
-| 自监控指标上报 | `GenaiMetricProducer` 的 `probeExport`：导出次数与导出失败次数按周期增量经 AOM 上报 |
+| 自监控指标上报 | 已随指标定义（2026-12-28）下线：`GenaiMetricProducer` 只产出 7 个 `genai_*` 指标，导出次数与导出失败次数只在 `health.json` 与日志摘要中查看 |
 | 凭据强制脱敏、端点脱敏、告警限频 | `src/logger.ts`；协调器与上报层接入 |
 | 指标失败数据保留补发 | `GenaiMetricProducer.settleUnsent` / `takeResendChunks` 与 `createResendingMetricExport`：失败的数据块保留原始时间范围、逐块单独补发，部分成功只补发未成功的块；后端永久拒绝（`isPermanentMetricRejection`）的数据直接丢弃并计数 |
 | 调用链失败批次内存缓冲与补报 | `src/export-resend.ts`；`createBufferedTraceExport`（`src/otel/trace.ts`） |
@@ -288,4 +288,5 @@ APM / AOM，DSH 0.3.0-rc.5，探针 1.1.0-rc.3）：工具触发的检索 / 保�
 `genai_call_errors_count{span_kind="MEMORY", error_type="memory_error"}`。同一会话内重复保存已验证：`memory.create_memory_session` 因会话已存在返回 400，随后是读回会话的 `memory.http` 与写入消息的 `memory.add_messages`；该 400 调用被记为失败的 memory span 并计入 MEMORY 错误指标。尚未在真实环境验证：
 capture 推送。步骤见接入指导「记忆观测联调验证」。
 
-本次提交：`tsc` 与 esbuild 构建通过，`dist/plugin.mjs` 已重新构建；全量 337 个单元测试通过，`npm run e2e` 通过。
+本次提交（按 2026-12-28 指标定义适配：AGENT 停止 TTFT、`agentarts_agent_project_id` 选填、`resource_type` 缺省 `api`、下线探针自监控指标；Token 仍只对 LLM 上报）：
+`tsc` 与 esbuild 构建通过，`dist/plugin.mjs` 已重新构建；全量 354 个单元测试通过，`npm run e2e` 通过（65 项断言）。

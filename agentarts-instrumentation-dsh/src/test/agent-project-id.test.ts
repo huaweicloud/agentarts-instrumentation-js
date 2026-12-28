@@ -1,6 +1,7 @@
 // 智能体项目 ID 上报测试：指标公共 Label agentarts_agent_project_id 的取值来源
 //（沙箱环境变量 AGENTARTS_AGENT_PROJECT_ID 优先，其次配置项 otel.agentarts_agent_project_id），
-// 以及它作为必填公共 Label 出现在每一个导出的数据点上（调用类指标与探针自监控指标）。
+// 以及它作为选填公共 Label 出现在每一个导出的数据点上（调用类指标与探针自监控指标）；
+// 未配置时数据点仍带该 Label，取值为空串。
 // IAM 项目 ID（agentarts_project_id）的 Label 同时保留，两个项目 ID 互不覆盖。
 import { test } from "node:test"
 import assert from "node:assert/strict"
@@ -52,10 +53,13 @@ const AOM_CONFIG = {
 }
 
 /** 初始化指标通道、记录一次调用并关闭（最终导出包含未满的当前窗口），返回导出的数据点属性 */
-async function exportOneCall(sandboxEnv: Record<string, string | undefined>) {
+async function exportOneCall(
+  sandboxEnv: Record<string, string | undefined>,
+  config: Record<string, unknown> = AOM_CONFIG
+) {
   const exporter = new CapturingMetricExporter(AggregationTemporality.CUMULATIVE)
   await withEnv(sandboxEnv, () => {
-    initOtel(AOM_CONFIG, { metricExporter: exporter })
+    initOtel(config, { metricExporter: exporter })
     recordCallMetric({
       spanKind: "LLM",
       modelName: "m1",
@@ -90,5 +94,16 @@ test("指标通道：沙箱注入 AGENTARTS_AGENT_PROJECT_ID 时，Label 取沙�
   for (const attrs of attributes) {
     assert.equal(attrs[LABELS.projectId], "iam-project", "IAM 项目 ID 不受沙箱变量影响")
     assert.equal(attrs[LABELS.agentProjectId], "sandbox-agent-project", "智能体项目 ID 以沙箱变量为准（去除首尾空白）")
+  }
+})
+
+test("指标通道：智能体项目 ID 是选填 Label，配置项与沙箱变量都没有时指标通道照常启用，Label 取值为空串", async () => {
+  const { agentarts_agent_project_id: _omitted, ...withoutAgentProject } = AOM_CONFIG
+  const attributes = await exportOneCall({ AGENTARTS_AGENT_PROJECT_ID: undefined }, withoutAgentProject)
+  assert.ok(attributes.length > 0, "缺少智能体项目 ID 时指标通道仍启用并有数据点")
+  for (const attrs of attributes) {
+    assert.equal(attrs[LABELS.projectId], "iam-project", "IAM 项目 ID（必填）不受影响")
+    assert.equal(LABELS.agentProjectId in attrs, true, "选填 Label 仍出现在数据点上")
+    assert.equal(attrs[LABELS.agentProjectId], "", "未配置时按空值上报")
   }
 })

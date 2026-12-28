@@ -13,7 +13,7 @@
 //      环境变量（AGENT_VERSION、AGENTARTS_*），断言每一个导出的 span 都带 agentarts.* 属性、
 //      取值与环境变量一致、日志不记录变量值；第一轮不注入这些变量，断言 span 上只出现由配置项
 //      回填的 agentarts.project.id（智能体项目 ID），其余 agentarts.* 属性不出现。
-//      两轮都断言每个指标数据点同时带两个必填公共 Label：agentarts_project_id（IAM 项目 ID，来自配置项）
+//      两轮都断言每个指标数据点同时带两个公共 Label：agentarts_project_id（IAM 项目 ID，必填，来自配置项）
 //      与 agentarts_agent_project_id（智能体项目 ID：沙箱变量优先，其次配置项）。
 //      这是「沙箱环境变量 → 项目维度属性」在构建产物级（真实 gRPC 导出）上的验证；
 //      对真实沙箱与平台入库的验证仍需按接入指导手工完成一次。
@@ -483,17 +483,20 @@ function main() {
       if (metricNames.includes(name)) ok(`指标 ${name}`)
       else fail(`缺少指标 ${name}`)
     }
-    // 已移除的状态指标不再上报：CPU / 内存使用率为与 openjiuwen 保持一致而去掉
+    // 已移除的指标不再上报：CPU / 内存使用率为与 openjiuwen 保持一致而去掉；
+    // 探针自监控指标随 2026-12-28 的指标定义下线（只保留 7 个 genai_* 指标）
     const removedStateMetrics = [
       "agent_active_sessions",
       "agent_instances",
       "agent_network_io_bytes_interval",
       "agent_cpu_utilization_ratio",
-      "agent_memory_utilization_ratio"
+      "agent_memory_utilization_ratio",
+      "agentarts_probe_export_count",
+      "agentarts_probe_export_failure_count"
     ]
     const leaked = points.filter((point) => removedStateMetrics.includes(point.name))
-    if (leaked.length === 0) ok(`已移除的状态指标不再上报（${removedStateMetrics.join(", ")}）`)
-    else fail(`仍在上报已移除的状态指标：${leaked.map((point) => point.name).join(", ")}`)
+    if (leaked.length === 0) ok(`已移除的状态指标与探针自监控指标不再上报（${removedStateMetrics.join(", ")}）`)
+    else fail(`仍在上报已移除的指标：${leaked.map((point) => point.name).join(", ")}`)
     // 本轮对话没有失败调用：genai_call_errors_count 只在有失败时上报，空闲心跳也不为它补 0
     const errorPoints = points.filter((point) => point.name === "genai_call_errors_count")
     if (errorPoints.length === 0) ok("没有失败调用时不产出 genai_call_errors_count（心跳不补 0）")
@@ -542,10 +545,26 @@ function main() {
           ...new Set(paddedGenai.map((point) => point.name))
         ].join(", ")}`
       )
-    const tokens = points.filter((point) => point.name === "genai_token_usage_count" && point.attributes.conversation_id === "e2e-session")
-    const tokenTotal = Object.fromEntries(tokens.map((point) => [point.attributes.usage_type, point.value]))
-    if (tokenTotal.input === 15 && tokenTotal.output === 7) ok("genai_token_usage_count：input 15、output 7")
-    else fail(`genai_token_usage_count 不符：${JSON.stringify(tokenTotal)}`)
+    // Token：只对 LLM 上报本次调用的用量；经确认 AGENT 不上报回合累计 Token（避免与 LLM 重复计算）
+    const tokenPoints = (spanKind) =>
+      points.filter(
+        (point) =>
+          point.name === "genai_token_usage_count" &&
+          point.attributes.conversation_id === "e2e-session" &&
+          point.attributes.span_kind === spanKind
+      )
+    const tokensBy = (spanKind) => Object.fromEntries(tokenPoints(spanKind).map((point) => [point.attributes.usage_type, point.value]))
+    const llmTokens = tokensBy("LLM")
+    if (llmTokens.input === 15 && llmTokens.output === 7) ok("genai_token_usage_count{span_kind=LLM}：input 15、output 7")
+    else fail(`genai_token_usage_count{span_kind=LLM} 不符：${JSON.stringify(llmTokens)}`)
+    if (tokenPoints("AGENT").length === 0) ok("AGENT 不上报 Token（genai_token_usage_count 只有 span_kind=LLM）")
+    else fail(`AGENT 不应产出 Token 数据点，实际有 ${tokenPoints("AGENT").length} 个`)
+    // 按指标定义 AGENT 不产出 TTFT
+    const agentTtft = points.filter(
+      (point) => point.name.startsWith("genai_time_to_first_token") && point.attributes.span_kind === "AGENT"
+    )
+    if (agentTtft.length === 0) ok("AGENT 不产出 TTFT 指标")
+    else fail(`AGENT 不应产出 TTFT 指标，实际有 ${agentTtft.length} 个数据点`)
     const metricMeta = metricRequests[metricRequests.length - 1]?.metadata
     if (
       metricMeta &&
@@ -555,7 +574,7 @@ function main() {
     )
       ok("指标请求携带 authorization / projectid / promid metadata")
     else fail(`指标请求的 metadata 不符：${JSON.stringify(metricMeta)}`)
-    // 两个项目 ID 都是必填公共 Label：每一个数据点（调用类指标与探针自监控指标）都要携带
+    // IAM 项目 ID（必填）与智能体项目 ID（选填，此处由配置项提供）都是公共 Label：每一个数据点都要携带
     assertProjectIdLabels(points, "project-e2e", "agent-project-e2e", "配置项提供")
 
     // health.json
@@ -666,7 +685,7 @@ function main() {
     else fail(`沙箱场景的智能体项目 ID 来源不符：${attributeLine ?? "(没有 project span attributes 行)"}`)
   }
 
-  /** 断言每个指标数据点都带两个必填公共 Label：agentarts_project_id（IAM 项目 ID）与 agentarts_agent_project_id（智能体项目 ID） */
+  /** 断言每个指标数据点都带两个公共 Label：agentarts_project_id（IAM 项目 ID，必填）与 agentarts_agent_project_id（智能体项目 ID，选填） */
   function assertProjectIdLabels(points, iamProjectId, agentProjectId, scenario) {
     const wrong = points.filter(
       (point) =>

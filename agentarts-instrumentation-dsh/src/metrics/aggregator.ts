@@ -16,6 +16,7 @@ import {
   CARDINALITY_OVERFLOW_VALUE,
   TTFT_BUCKET_BOUNDARIES,
   addBucketCount,
+  hasTokenUsage,
   hasTtft
 } from "./types.js"
 import type { CallMetricEvent, ErrorType, SpanKind } from "./types.js"
@@ -338,7 +339,7 @@ export class CallMetricsAggregator {
       series.ttftSum += ttft
       addBucketCount(series.ttftBuckets, TTFT_BUCKET_BOUNDARIES, ttft)
     }
-    if (spanKind === "LLM") {
+    if (hasTokenUsage(spanKind)) {
       series.inputTokens += Math.round(safeNumber(event.inputTokens))
       series.outputTokens += Math.round(safeNumber(event.outputTokens))
     }

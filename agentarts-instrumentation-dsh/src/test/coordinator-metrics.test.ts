@@ -81,8 +81,35 @@ test("成功的一轮：四个结束点各产出一条事件，耗时与事件�
   assert.equal(tool.modelName, undefined)
   assert.equal(step.durationSeconds, 1.5, "步骤耗时 = step/end - step/start")
   assert.equal(agent.durationSeconds, 2, "AGENT 耗时 = turn/end - turn/start")
-  assert.ok(agent.ttftSeconds !== undefined && agent.ttftSeconds >= 0, "AGENT TTFT：turn 开始 → 首个可见 token")
+  assert.equal(agent.ttftSeconds, undefined, "按指标定义 AGENT 不产出 TTFT，即使回合内观测到首 token")
   assert.equal(agent.modelName, undefined)
+})
+
+test("AGENT 不上报 Token：回合内多次 LLM 调用时只有 LLM 事件各计本次用量，AGENT 事件不携带 Token", async () => {
+  const { coordinator, session, events } = setup()
+  coordinator.onSessionEvent(session, { type: "turn/start", time: 1000, data: { turn: 1 } })
+  for (const step of [1, 2]) {
+    coordinator.onSessionEvent(session, { type: "step/start", time: 1100 + step * 1000, data: { turn: 1, step } })
+    await runLlm(coordinator, session, [
+      { type: "text-delta", text: "h" },
+      { type: "usage", usage: { inputTokens: 10 * step, outputTokens: step, cacheReadTokens: 2 } },
+      { type: "finish", reason: { kind: "stop" } }
+    ])
+    coordinator.onSessionEvent(session, { type: "step/end", time: 1500 + step * 1000, data: { turn: 1, step } })
+  }
+  coordinator.onSessionEvent(session, { type: "turn/end", time: 5000, data: { turn: 1, reason: { kind: "stop" } } })
+
+  const llmEvents = events.filter((e) => e.spanKind === "LLM")
+  const agent = events.find((e) => e.spanKind === "AGENT")!
+  assert.deepEqual(
+    llmEvents.map((e) => e.inputTokens),
+    [12, 22],
+    "两次 LLM 调用各计本次用量"
+  )
+  assert.equal(agent.inputTokens, undefined, "经确认 AGENT 不上报回合累计 Token，避免与 LLM 的 Token 重复计算")
+  assert.equal(agent.outputTokens, undefined)
+  assert.equal(agent.modelName, undefined)
+  assert.equal(agent.ttftSeconds, undefined)
 })
 
 test("LLM 失败：finish 带失败码时 LLM / 步骤 / AGENT 事件按同一失败码分类", async () => {

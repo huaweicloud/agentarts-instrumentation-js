@@ -118,7 +118,7 @@ test("累加器：耗时桶随 le 单调累计，+Inf 桶等于调用数", () =>
   assert.equal(llm.durationBuckets[llm.durationBuckets.length - 1], llm.count, "+Inf 桶等于调用数")
 })
 
-test("累加器：TTFT 只对 AGENT / LLM 统计，桶与总和使用 TTFT 专用边界", () => {
+test("累加器：TTFT 只对 LLM 统计（AGENT / TOOL 不统计），桶与总和使用 TTFT 专用边界", () => {
   const aggregator = new CallMetricsAggregator()
   aggregator.record(base({ ttftSeconds: 0.004 }))
   aggregator.record(base({ ttftSeconds: 0.02 }))
@@ -131,18 +131,22 @@ test("累加器：TTFT 只对 AGENT / LLM 统计，桶与总和使用 TTFT 专�
   assert.equal(llm.ttftBuckets.length, TTFT_BUCKET_BOUNDARIES.length + 1)
   assert.deepEqual(llm.ttftBuckets.slice(0, 5), [0, 1, 1, 2, 2], "0.004 落入 le=0.005，0.02 落入 le=0.02")
   const agent = snapshot.series.find((s) => s.spanKind === "AGENT")!
-  assert.equal(agent.ttftCount, 1)
+  assert.equal(agent.count, 1, "AGENT 调用本身仍然计数")
+  assert.equal(agent.ttftCount, 0, "按指标定义 AGENT 不统计 TTFT，即使事件带有 ttftSeconds")
   const tool = snapshot.series.find((s) => s.spanKind === "TOOL")!
   assert.equal(tool.ttftCount, 0, "TOOL 不统计 TTFT")
 })
 
-test("累加器：Token 用量只对 LLM 累计", () => {
+test("累加器：Token 用量只对 LLM 累计（AGENT / TOOL 即使事件带有 Token 也不累计）", () => {
   const aggregator = new CallMetricsAggregator()
   aggregator.record(base({ inputTokens: 10, outputTokens: 5 }))
+  aggregator.record(base({ spanKind: "AGENT", modelName: undefined, inputTokens: 34, outputTokens: 3 }))
   aggregator.record(base({ spanKind: "TOOL", modelName: undefined, inputTokens: 99, outputTokens: 99 }))
   const snapshot = aggregator.takeWindow()
   assert.equal(snapshot.series.find((s) => s.spanKind === "LLM")!.inputTokens, 10)
   assert.equal(snapshot.series.find((s) => s.spanKind === "LLM")!.outputTokens, 5)
+  assert.equal(snapshot.series.find((s) => s.spanKind === "AGENT")!.inputTokens, 0, "AGENT 不上报 Token")
+  assert.equal(snapshot.series.find((s) => s.spanKind === "AGENT")!.outputTokens, 0)
   assert.equal(snapshot.series.find((s) => s.spanKind === "TOOL")!.inputTokens, 0)
 })
 

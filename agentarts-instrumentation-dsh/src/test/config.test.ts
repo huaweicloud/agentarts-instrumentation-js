@@ -5,6 +5,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import {
+  DEFAULT_RESOURCE_TYPE,
   KNOWN_OTEL_KEYS,
   KNOWN_ROOT_KEYS,
   loadConfig,
@@ -102,14 +103,17 @@ test("validateConfig：两个上报通道都关闭时告警", () => {
   assert.equal(issues.some((i) => i.message.includes("are off; nothing will be reported")), true)
 })
 
-test("validateConfig：AOM 开启但智能体项目 ID 缺失（配置项与沙箱变量都没有）时告警，并按已知键处理", () => {
+test("validateConfig：智能体项目 ID 是选填键，未配置时 AOM 不告警，配置后按已知键处理", () => {
   const config = validConfig()
   delete config.otel.agentarts_agent_project_id
-  // 显式传空环境：开发机上可能模拟了沙箱变量 AGENTARTS_AGENT_PROJECT_ID
-  const issues = validateConfig(config, {})
-  const aomMissing = issues.find((i) => i.message.includes("AOM (metrics) is enabled but missing"))
-  assert.ok(aomMissing, "缺少智能体项目 ID 时应有 AOM 必填项告警")
-  assert.match(aomMissing!.message, /agentarts_agent_project_id/)
+  // 指标定义 1.1：agentarts_agent_project_id 为选填公共 Label，不是 AOM 的必填项；
+  // 结果不依赖进程环境（开发机上可能模拟了沙箱变量 AGENTARTS_AGENT_PROJECT_ID）
+  const issues = validateConfig(config)
+  assert.equal(
+    issues.some((i) => i.message.includes("AOM (metrics) is enabled but missing")),
+    false,
+    "缺少智能体项目 ID 不应产生 AOM 必填项告警"
+  )
   assert.equal(
     issues.some((i) => i.field === "otel.agentarts_agent_project_id" && /unknown config key/.test(i.message)),
     false,
@@ -119,16 +123,10 @@ test("validateConfig：AOM 开启但智能体项目 ID 缺失（配置项与沙�
   // 类型不对时按字符串键告警
   config.otel.agentarts_agent_project_id = 123
   assert.ok(
-    validateConfig(config, {}).some(
+    validateConfig(config).some(
       (i) => i.field === "otel.agentarts_agent_project_id" && /expected string/.test(i.message)
     )
   )
-})
-
-test("validateConfig：沙箱注入了 AGENTARTS_AGENT_PROJECT_ID 时，未配置智能体项目 ID 也不告警", () => {
-  const config = validConfig()
-  delete config.otel.agentarts_agent_project_id
-  assert.deepEqual(validateConfig(config, { AGENTARTS_AGENT_PROJECT_ID: "sandbox-agent-project" }), [])
 })
 
 test("validateConfig：拼写错误的键给出最近键建议", () => {
@@ -156,14 +154,15 @@ test("validateConfig：features 类型与取值检查", () => {
 })
 
 test("validateConfig：resource_type 可配置，已知取值不告警", () => {
-  for (const value of ["agent", "deepseekharness", "multiagents", "workflow"]) {
+  assert.equal(DEFAULT_RESOURCE_TYPE, "api", "按指标定义 1.1，资源类型缺省为 api（第三方智能体上报）")
+  for (const value of ["api", "agent", "deepseekharness", "multiagents", "workflow"]) {
     const config = validConfig()
     config.otel.resource_type = value
     const issues = validateConfig(config)
     assert.equal(
       issues.some((i) => i.field === "otel.resource_type"),
       false,
-      `${value} 是已知取值，不应告警`
+      `${value} 是已知取值（agent 为旧版默认值，仍可使用），不应告警`
     )
   }
 })

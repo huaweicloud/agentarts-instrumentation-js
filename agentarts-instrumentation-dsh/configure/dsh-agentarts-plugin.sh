@@ -46,7 +46,7 @@ fi
 
 AGENT_ID=""
 AGENT_NAME=""
-# 资源类型：agent（默认）/ deepseekharness / multiagents / workflow
+# 资源类型：api（默认，代表第三方智能体上报）/ agent（旧版默认值）/ deepseekharness / multiagents / workflow
 RESOURCE_TYPE=""
 USER_ID=""
 ENDPOINT=""
@@ -56,9 +56,9 @@ AOM_ACCESS_CODE=""
 AOM_PROMETHEUS_ID=""
 # IAM 项目 ID：AOM 的 projectid 头，也是指标必填公共 Label agentarts_project_id
 PROJECT_ID=""
-# 智能体项目 ID：指标必填公共 Label agentarts_agent_project_id（沙箱已注入 AGENTARTS_AGENT_PROJECT_ID 时可省略）
+# 智能体项目 ID：选填，指标公共 Label agentarts_agent_project_id（沙箱注入的 AGENTARTS_AGENT_PROJECT_ID 优先于此处）
 AGENT_PROJECT_ID=""
-# 开启指标（AOM）上报；需同时提供 AOM 参数与两个项目 ID
+# 开启指标（AOM）上报；需同时提供 AOM 参数、IAM 项目 ID（--project-id）与智能体资源 ID（--agent-id）
 ENABLE_AOM=0
 # 空字符串 = 不修改配置中的现有值
 LINK_SUBAGENT_TRACE=""
@@ -107,17 +107,18 @@ Optional:
   --project-id <id>          IAM project ID (required for AOM; also the
                               agentarts_project_id label on metrics and the
                               gen_ai.project.id span attribute)
-  --agent-project-id <id>    AgentArts agent project ID (required for AOM; also the
+  --agent-project-id <id>    AgentArts agent project ID (optional; also the
                               agentarts_agent_project_id label on metrics and the
-                              agentarts.project.id span attribute). May be omitted
-                              when the sandbox injects AGENTARTS_AGENT_PROJECT_ID,
-                              which the probe prefers over this value.
+                              agentarts.project.id span attribute). The sandbox-injected
+                              AGENTARTS_AGENT_PROJECT_ID, when present, takes
+                              precedence over this value; when neither is set the
+                              label is reported with an empty value.
   --enable-aom               Turn on metrics (AOM) reporting. Requires the AOM
-                              parameters, --project-id, --agent-project-id and --agent-id when config.json is new; when
+                              parameters, --project-id and --agent-id when config.json is new; when
                               merging into an existing config.json, a warning is printed
                               if any of them is still missing afterwards.
   --agent-name <name>        Agent name (gen_ai.agent.name)
-  --resource-type <type>     agent (default) | deepseekharness | multiagents | workflow
+  --resource-type <type>     api (default) | agent | deepseekharness | multiagents | workflow
   --user-id <id>             User identifier (user.id; hostname when empty, so
                              setting it is recommended)
   --link-subagent-trace <true|false>      Link subagent traces to the parent trace
@@ -216,8 +217,7 @@ cmd_configure() {
         [ -n "$AOM_ACCESS_CODE" ] || missing+=(--aom-access-code)
         [ -n "$AOM_PROMETHEUS_ID" ] || missing+=(--aom-prometheus-id)
         [ -n "$PROJECT_ID" ] || missing+=(--project-id)
-        # 智能体项目 ID：沙箱已注入 AGENTARTS_AGENT_PROJECT_ID 时可省略（探针优先取沙箱变量）
-        [ -n "$AGENT_PROJECT_ID" ] || [ -n "${AGENTARTS_AGENT_PROJECT_ID:-}" ] || missing+=(--agent-project-id)
+        # 智能体项目 ID（--agent-project-id）是选填项，不在此要求
         if [ "${#missing[@]}" -gt 0 ]; then
             err "--enable-aom requires: ${missing[*]}"
             exit 1
@@ -318,10 +318,10 @@ console.log('written: ' + configPath + ' (' + (existed ? 'merged' : 'generated')
 // 合并后复查：AOM 已开启但必填项缺失时告警（插件启动时指标通道不会启用）
 const mergedOtel = config.otel
 if (mergedOtel && mergedOtel.agentarts_agentops_otel_agent_aom_enable === true) {
-  // 智能体项目 ID 也可由平台注入沙箱的环境变量 AGENTARTS_AGENT_PROJECT_ID 提供（此时配置项可缺省）
+  // 智能体项目 ID（agentarts_agent_project_id）是选填 Label，不计入必填项
   const missing = ['agentarts_agentops_aom_exporter_endpoint', 'agentarts_agentops_aom_access_code',
-    'agentarts_agentops_aom_prometheus_id', 'agentarts_project_id', 'agentarts_agent_project_id', 'agent_resource_id']
-    .filter((k) => !mergedOtel[k] && !(k === 'agentarts_agent_project_id' && process.env.AGENTARTS_AGENT_PROJECT_ID))
+    'agentarts_agentops_aom_prometheus_id', 'agentarts_project_id', 'agent_resource_id']
+    .filter((k) => !mergedOtel[k])
   if (missing.length) console.log('WARN: AOM (metrics) is enabled but missing: ' + missing.join(', ') +
     '; the metrics channel stays disabled until they are set')
 }

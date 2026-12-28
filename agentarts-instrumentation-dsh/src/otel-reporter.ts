@@ -103,7 +103,7 @@ function initOtel(config: AgentArtsOtelConfig, options: InitOtelOptions = {}): s
     resource_version: detectDshVersion()
   })
   if (apmEnabled) initTracePipeline(config, resource, options)
-  if (aomEnabled) initMetricsPipeline(config, resource, settings, options, apmEnabled)
+  if (aomEnabled) initMetricsPipeline(config, resource, settings, options)
   return token
 }
 
