@@ -1156,9 +1156,12 @@ export class DshTraceCoordinator {
       userId: this.userId,
       durationSeconds: Math.max(0, endTime - state.startTimeMs) / 1e3,
       errorType: failure ? classifyErrorType("LLM", failure.code) : undefined,
-      // 与 span 的 gen_ai.usage.* 同口径：input 含缓存读写 token
+      // 与 span 的 gen_ai.usage.* 同口径：input 含缓存读写 token；其中的缓存读写部分
+      // 另按 usage_type=cache_read / cache_creation 上报（DSH 未给出缓存用量时为 0，不产出这两类数据点）
       inputTokens: Number(responseEvent["gen_ai.usage.input_tokens"]) || 0,
-      outputTokens: Number(responseEvent["gen_ai.usage.output_tokens"]) || 0
+      outputTokens: Number(responseEvent["gen_ai.usage.output_tokens"]) || 0,
+      cacheReadTokens: Number(responseEvent["gen_ai.usage.cache_read.input_tokens"]) || 0,
+      cacheCreationTokens: Number(responseEvent["gen_ai.usage.cache_creation.input_tokens"]) || 0
     }
     if (state.firstTokenMs !== null) {
       event.ttftSeconds = Math.max(0, state.firstTokenMs - state.startTimeMs) / 1e3
@@ -1332,7 +1335,7 @@ export class DshTraceCoordinator {
       // 资源类型可配置（otel.resource_type），未配置时用默认值；
       // 资源版本统一取运行中的 DSH 版本
       "gen_ai.resource.type": otel?.resource_type || DEFAULT_RESOURCE_TYPE,
-      // 智能体项目 ID：指标公共 Label agentarts_project_id 的 span 侧来源
+      // IAM 项目 ID（配置项 otel.agentarts_project_id）：只写入 span 属性，不再作为指标 Label 上报
       "gen_ai.project.id": otel?.agentarts_project_id ?? "",
       "resource_version": detectDshVersion(),
       "gen_ai.call.status": true,

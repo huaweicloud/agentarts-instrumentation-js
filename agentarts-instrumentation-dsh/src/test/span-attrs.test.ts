@@ -62,7 +62,7 @@ test("buildCommonSpanAttrs：保留的公共属性不受影响", () => {
   assert.equal("domain.id" in attrs, false, "domain.id 不再上报")
   assert.equal(attrs["gen_ai.resource.id"], "r1")
   assert.equal(attrs["gen_ai.resource.type"], "deepseekharness")
-  assert.equal(attrs["gen_ai.project.id"], "p1", "gen_ai.project.id 随配置上报（指标 agentarts_project_id 的来源）")
+  assert.equal(attrs["gen_ai.project.id"], "p1", "gen_ai.project.id 随配置上报（IAM 项目 ID 只写入 span，不作为指标 Label）")
   assert.equal(attrs["resource_version"], "1.0.0")
   assert.equal(attrs["probe_version"], PROBE_VERSION)
 })

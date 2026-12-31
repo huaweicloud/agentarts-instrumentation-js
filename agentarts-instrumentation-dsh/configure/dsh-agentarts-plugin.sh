@@ -54,7 +54,7 @@ TOKEN=""
 AOM_ENDPOINT=""
 AOM_ACCESS_CODE=""
 AOM_PROMETHEUS_ID=""
-# IAM 项目 ID：AOM 的 projectid 头，也是指标必填公共 Label agentarts_project_id
+# IAM 项目 ID：AOM 的 projectid 头（不作为指标 Label 上报）
 PROJECT_ID=""
 # 智能体项目 ID：选填，指标公共 Label agentarts_agent_project_id（沙箱注入的 AGENTARTS_AGENT_PROJECT_ID 优先于此处）
 AGENT_PROJECT_ID=""
@@ -105,8 +105,8 @@ Optional:
   --aom-access-code <code>   AOM access code (required for AOM)
   --aom-prometheus-id <id>   AOM Prometheus instance ID (required for AOM)
   --project-id <id>          IAM project ID (required for AOM; also the
-                              agentarts_project_id label on metrics and the
-                              gen_ai.project.id span attribute)
+                              gen_ai.project.id span attribute; not reported
+                              as a metric label)
   --agent-project-id <id>    AgentArts agent project ID (optional; also the
                               agentarts_agent_project_id label on metrics and the
                               agentarts.project.id span attribute). The sandbox-injected

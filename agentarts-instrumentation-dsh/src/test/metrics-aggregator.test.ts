@@ -139,15 +139,22 @@ test("累加器：TTFT 只对 LLM 统计（AGENT / TOOL 不统计），桶与总
 
 test("累加器：Token 用量只对 LLM 累计（AGENT / TOOL 即使事件带有 Token 也不累计）", () => {
   const aggregator = new CallMetricsAggregator()
-  aggregator.record(base({ inputTokens: 10, outputTokens: 5 }))
-  aggregator.record(base({ spanKind: "AGENT", modelName: undefined, inputTokens: 34, outputTokens: 3 }))
-  aggregator.record(base({ spanKind: "TOOL", modelName: undefined, inputTokens: 99, outputTokens: 99 }))
+  aggregator.record(base({ inputTokens: 10, outputTokens: 5, cacheReadTokens: 3, cacheCreationTokens: 2 }))
+  aggregator.record(base({ spanKind: "AGENT", modelName: undefined, inputTokens: 34, outputTokens: 3, cacheReadTokens: 9 }))
+  aggregator.record(base({ spanKind: "TOOL", modelName: undefined, inputTokens: 99, outputTokens: 99, cacheCreationTokens: 9 }))
   const snapshot = aggregator.takeWindow()
-  assert.equal(snapshot.series.find((s) => s.spanKind === "LLM")!.inputTokens, 10)
-  assert.equal(snapshot.series.find((s) => s.spanKind === "LLM")!.outputTokens, 5)
-  assert.equal(snapshot.series.find((s) => s.spanKind === "AGENT")!.inputTokens, 0, "AGENT 不上报 Token")
-  assert.equal(snapshot.series.find((s) => s.spanKind === "AGENT")!.outputTokens, 0)
-  assert.equal(snapshot.series.find((s) => s.spanKind === "TOOL")!.inputTokens, 0)
+  const llm = snapshot.series.find((s) => s.spanKind === "LLM")!
+  assert.equal(llm.inputTokens, 10)
+  assert.equal(llm.outputTokens, 5)
+  assert.equal(llm.cacheReadTokens, 3, "缓存读取 token 只对 LLM 累计")
+  assert.equal(llm.cacheCreationTokens, 2, "缓存写入 token 只对 LLM 累计")
+  const agent = snapshot.series.find((s) => s.spanKind === "AGENT")!
+  assert.equal(agent.inputTokens, 0, "AGENT 不上报 Token")
+  assert.equal(agent.outputTokens, 0)
+  assert.equal(agent.cacheReadTokens, 0)
+  const tool = snapshot.series.find((s) => s.spanKind === "TOOL")!
+  assert.equal(tool.inputTokens, 0)
+  assert.equal(tool.cacheCreationTokens, 0)
 })
 
 test("累加器：非有限或负数按 0 处理，不产生 NaN", () => {

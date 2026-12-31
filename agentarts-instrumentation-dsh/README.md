@@ -92,9 +92,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File <插件目录>\configure\dsh
 | `genai_call_errors_count` | 本周期失败调用次数 | `error_type` |
 | `genai_call_duration_seconds_sum` / `_bucket` | 本周期调用耗时总和 / 分桶 | `le`（桶） |
 | `genai_time_to_first_token_seconds_sum` / `_bucket` | 本周期 TTFT 总和 / 分桶（仅 LLM） | `le` |
-| `genai_token_usage_count` | 本周期 Token 用量（仅 LLM） | `usage_type` |
+| `genai_token_usage_count` | 本周期 Token 用量（仅 LLM） | `usage_type`（`input` / `output` / `cache_read` / `cache_creation`） |
 
-- 公共 Label：`resource_id`、`resource_type`（缺省 `api`）、`user_id`、`conversation_id`、`agentarts_project_id`（IAM 项目 ID）、`agentarts_agent_project_id`（智能体项目 ID，选填）、`probe_version`；调用类另有 `span_kind`（`AGENT` / `LLM` / `TOOL` / `STEP` / `MEMORY`）与 `model_name`
+- 公共 Label：`resource_id`、`resource_type`（缺省 `api`）、`user_id`、`conversation_id`、`agentarts_agent_project_id`（智能体项目 ID，选填）、`probe_version`；调用类另有 `span_kind`（`AGENT` / `LLM` / `TOOL` / `STEP` / `MEMORY`）与 `model_name`（仅 LLM 调用携带）。IAM 项目 ID 只用作 AOM 的 `projectid` 头，不作为指标 Label 上报
 - 空闲周期只为 `genai_call_count` 补值为 0 的心跳序列（区分「无数据」与「调用量为零」）；其余指标只在周期内出现对应调用时上报
 - 不上报 CPU / 内存使用率等状态类指标；探针自身的导出计数只在 `health.json` 与日志摘要中查看
 - `conversation_id` / `user_id` 有基数上限，超限归并为 `other`
@@ -114,7 +114,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File <插件目录>\configure\dsh
 
 - 请求级变量（后 4 个）每轮开始时重新读取，只用于该轮的根 span、各级子 span 与该会话之后的独立 `memory.*` span；本轮缺失的变量不沿用其他轮
 - `agentarts.project.id` 是**智能体项目 ID**：沙箱未注入 `AGENTARTS_AGENT_PROJECT_ID` 时取配置项 `otel.agentarts_agent_project_id`（也是指标选填 Label `agentarts_agent_project_id` 的取值）
-- 配置项 `otel.agentarts_project_id`（**IAM 项目 ID**）写入 span 属性 `gen_ai.project.id`（指标 Label `agentarts_project_id`），与 `agentarts.project.id` 是两个独立属性
+- 配置项 `otel.agentarts_project_id`（**IAM 项目 ID**）是 AOM 的 `projectid` 头并写入 span 属性 `gen_ai.project.id`（不作为指标 Label 上报），与 `agentarts.project.id` 是两个独立属性
 - 未设置的变量不写空属性；日志只记录属性键名与缺失的变量名，不记录取值
 
 ## 运行配置
@@ -162,7 +162,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File <插件目录>\configure\dsh
 | 设备标识 | `user.id` | 未配置时取主机名 |
 | 会话标识 | `gen_ai.session.id` | 会话 ID |
 | 项目维度标识 | `agentarts.user.id`、`agentarts.project.id`、`agentarts.workspace.id`、`agentarts.channel.id` | 来自沙箱环境变量 `AGENTARTS_*`（未设置则不上报；`agentarts.project.id` 在沙箱未注入时取配置项 `otel.agentarts_agent_project_id`） |
-| 指标 Label | `user_id`、`conversation_id`、`agentarts_project_id`、`agentarts_agent_project_id` | 指标（AOM）同样携带用户标识与会话 ID（高基数，设有基数上限），以及 IAM 项目 ID 与智能体项目 ID |
+| 指标 Label | `user_id`、`conversation_id`、`agentarts_agent_project_id` | 指标（AOM）同样携带用户标识与会话 ID（高基数，设有基数上限）与智能体项目 ID；IAM 项目 ID 只用作 AOM 的 `projectid` 头，不作为 Label 上报 |
 
 此外还会上报 span 结构、耗时、token 用量、模型名等运行指标——这些不含内容文本。
 

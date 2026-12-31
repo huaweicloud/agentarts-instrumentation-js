@@ -889,10 +889,11 @@ export function initMetricsPipeline(
       windowIntervalMillis: exportIntervalMillis
     })
     const producer = new GenaiMetricProducer({
+      // IAM 项目 ID（agentarts_project_id）不进 Label：一个 IAM 项目对应一个 Prometheus 实例，
+      // 数据按上面的 gRPC projectid 头归属
       commonLabels: {
         resource_id: config.agent_resource_id ?? "",
         resource_type: config.resource_type || DEFAULT_RESOURCE_TYPE,
-        agentarts_project_id: config.agentarts_project_id ?? "",
         // 智能体项目 ID（选填 Label）：沙箱环境变量 AGENTARTS_AGENT_PROJECT_ID 优先，其次配置项；
         // 与调用链通道写入 span 的 agentarts.project.id 取同一个值，两者都没有时按空值上报
         agentarts_agent_project_id: resolveAgentProjectId(config).value,

@@ -1,5 +1,5 @@
 // 项目 ID span 属性测试：配置项 otel.agentarts_project_id 由协调器写进每条 turn 事件的 gen_ai.project.id，
-// 再由 buildCommonSpanAttrs 复制到 span 上。它是指标公共 Label agentarts_project_id 对应的 span 属性，
+// 再由 buildCommonSpanAttrs 复制到 span 上（它同时是 AOM 的 projectid 头，不作为指标 Label 上报），
 // 与来自沙箱环境变量的项目维度属性 agentarts.project.id 相互独立（见 project-attributes.test.ts）。
 import { test } from "node:test"
 import assert from "node:assert/strict"

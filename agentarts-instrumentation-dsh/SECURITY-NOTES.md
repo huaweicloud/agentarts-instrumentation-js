@@ -134,8 +134,8 @@ bash 版加 `trap ... EXIT`。
     当前用"文件权限收紧"控制访问面。
 6. **TLS 未做证书 pinning**：使用系统根证书校验（grpc-js 默认），未固定证书。
     属常规做法；若部署环境要求 pinning 需另行实现。
-7. **指标通道的必填项**：`agentarts_project_id`（IAM 项目 ID）既是 AOM 的 `projectid` 头，也是指标
-    必填 Label，缺失时指标通道不启用（插件日志提示缺失项）。`agentarts_agent_project_id`（智能体项目 ID，取自沙箱环境变量 `AGENTARTS_AGENT_PROJECT_ID`
+7. **指标通道的必填项**：`agentarts_project_id`（IAM 项目 ID）是 AOM 的 `projectid` 头（不作为指标 Label 上报），
+   缺失时指标通道不启用（插件日志提示缺失项）。`agentarts_agent_project_id`（智能体项目 ID，取自沙箱环境变量 `AGENTARTS_AGENT_PROJECT_ID`
     或配置项）是选填 Label：两者都没有时按空值上报，不影响指标通道启用。
 
 ## 复现本次审查

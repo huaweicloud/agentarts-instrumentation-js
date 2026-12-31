@@ -149,7 +149,7 @@ DSH 宿主进程
 |---|---|---|---|
 | 单元测试覆盖 | P0 | ✅ | 354 个用例（`node --test`）：配置加载与校验（含 AOM 必填项、选填的智能体项目 ID 与 `resource_type` 缺省值）、配置脚本内嵌的合并逻辑（首次生成的默认值与插件一致、合并保留已有取值、ps1 / sh 同步、智能体项目 ID 参数）、环境变量（含沙箱变量 `AGENTARTS_AGENT_PROJECT_ID` 与同名环境变量的大小写精确匹配）、配置文件监听（原子保存后重新建立监听、删除后重建自动恢复、重试用尽上报监听失效、解析错误描述不含配置原文）、导出重试与分批、调用链失败批次内存缓冲与补报、指标失败数据按块补发（保留原始时间范围、后端永久拒绝时丢弃并计数、关闭时补发、关闭时取消在途重试）、上报周期边界对齐 UTC 整分、聚合与基数、producer（含心跳只为 `genai_call_count` 补 0、只产出 7 个 `genai_*` 指标）、协调器口径（含 LLM 重试成功不计步骤 / AGENT 失败、AGENT 不产出 TTFT 与 Token）、项目 ID span 属性（`gen_ai.project.id` 随配置写入事件与 span；`agentarts.project.id` 沙箱变量优先、缺失时回退配置项）、指标数据点携带两个项目 ID Label（智能体项目 ID 未配置时为空值）、映射、脱敏、限频、投影回退、健康计数 |
 | 故障注入测试 | P0 | ✅ | 已覆盖：导出失败 / 重试耗尽 / 重试后成功、导出器同步抛错（照常重试并计入健康计数）、导出器永不回调（不安排重试）、延迟失败（模拟导出超时）、分块导出中同步抛错（未发送的分块进入内存缓冲）、状态指标采样抛错、采集构造失败、畸形事件负载、关闭永不结束（按预算超时）与关闭抛异常（保留原始错误）、黑洞端点下宿主关闭预算（3s 内返回） |
-| 契约测试 | P0 | ✅ | 指标名、公共 Label（含必填的 `agentarts_project_id`、选填的 `agentarts_agent_project_id` 与缺省 `api` 的 `resource_type`）、`le` 边界、`error_type` 受控枚举与失败码映射、span 公共属性都有断言 |
+| 契约测试 | P0 | ✅ | 指标名、公共 Label（含选填的 `agentarts_agent_project_id`、缺省 `api` 的 `resource_type`，以及数据点不携带 `agentarts_project_id`、非 LLM 不带 `model_name`）、`usage_type` 四类取值与缓存 token 拆分、`le` 边界、`error_type` 受控枚举与失败码映射、span 公共属性都有断言 |
 | 安全测试 | P0 | ✅ | 断言 token / access code 不出现在日志文件、告警不回显凭据、CR / LF 被清理、端点 userinfo 脱敏 |
 | 端到端测试 | P0 | ✅ | `npm run e2e` 在纯净子进程中经真实 gRPC 验证 trace + metrics 双通道的导出内容，以及沙箱环境变量 → 项目维度属性的正反两个场景（见 G4）；对真实 AgentArts 平台的入库验证与真实沙箱的验证仍为手工步骤 |
 | 混沌 / 长稳 | P1 | ❌ | 没有断网、DNS 抖动、5xx、token 过期、SIGKILL 与内存 soak 测试 |
