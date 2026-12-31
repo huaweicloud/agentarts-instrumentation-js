@@ -95,7 +95,7 @@ export const KNOWN_OTEL_KEYS = [
   "agentarts_agentops_otel_agent_apm_enable",
   "agentarts_agentops_otel_agent_aom_enable",
   "agent_domain_id",
-  // IAM 项目 ID：AOM 的 gRPC projectid 头、指标公共 Label agentarts_project_id、span 属性 gen_ai.project.id
+  // IAM 项目 ID：AOM 的 gRPC projectid 头、span 属性 gen_ai.project.id（不作为指标 Label 上报）
   "agentarts_project_id",
   // 智能体项目 ID：指标公共 Label agentarts_agent_project_id、span 属性 agentarts.project.id
   //（沙箱环境变量 AGENTARTS_AGENT_PROJECT_ID 优先，见 resolveAgentProjectId）
@@ -605,8 +605,8 @@ export function resolveReportingState(config: Record<string, any> | undefined): 
 
   const aomWanted = otel.agentarts_agentops_otel_agent_aom_enable === true
   // 开启 AOM 时，除端点与凭证外还有两项必填：
-  // - agentarts_project_id 既是 AOM 的 gRPC projectid 头，也是指标的必填公共 Label
-  //   （agentarts_project_id），缺失时数据无法归属项目；
+  // - agentarts_project_id 是 AOM 的 gRPC projectid 头，缺失时数据无法归属项目
+  //   （它不作为指标 Label 上报：一个 IAM 项目对应一个 Prometheus 实例）；
   // - agent_resource_id 是指标的必填公共 Label resource_id，缺失时数据无法按智能体资源聚合。
   // 智能体项目 ID（agentarts_agent_project_id）是选填公共 Label，取自沙箱环境变量
   // AGENTARTS_AGENT_PROJECT_ID 或配置项，缺失时按空值上报，不影响指标通道启用。

@@ -39,7 +39,7 @@ import type { ChannelName, ProbeHealth } from "../health.js"
 export interface AgentArtsOtelConfig {
   agentarts_agentops_otel_agent_apm_enable?: boolean
   agentarts_agentops_otel_agent_aom_enable?: boolean
-  /** IAM 项目 ID：AOM 的 projectid 头、指标公共 Label agentarts_project_id */
+  /** IAM 项目 ID：AOM 的 projectid 头、span 属性 gen_ai.project.id（不作为指标 Label 上报） */
   agentarts_project_id?: string
   /** 智能体项目 ID：指标公共 Label agentarts_agent_project_id（沙箱环境变量 AGENTARTS_AGENT_PROJECT_ID 优先） */
   agentarts_agent_project_id?: string

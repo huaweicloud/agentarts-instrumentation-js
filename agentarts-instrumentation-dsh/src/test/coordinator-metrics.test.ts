@@ -76,6 +76,8 @@ test("成功的一轮：四个结束点各产出一条事件，耗时与事件�
   assert.ok(llm.ttftSeconds !== undefined && llm.ttftSeconds >= 0, "流式调用观测到首 token")
   assert.equal(llm.inputTokens, 15, "input 含缓存读 token，与 span 的 gen_ai.usage.input_tokens 同口径")
   assert.equal(llm.outputTokens, 7)
+  assert.equal(llm.cacheReadTokens, 3, "缓存读取 token 是 input 的拆分，与 span 的 gen_ai.usage.cache_read.input_tokens 一致")
+  assert.equal(llm.cacheCreationTokens, 0, "DSH 未给出缓存写入用量时为 0（指标侧不产出 cache_creation 数据点）")
 
   assert.equal(tool.durationSeconds, 0.5, "工具耗时 = tool/result - tool/call")
   assert.equal(tool.modelName, undefined)
@@ -83,6 +85,31 @@ test("成功的一轮：四个结束点各产出一条事件，耗时与事件�
   assert.equal(agent.durationSeconds, 2, "AGENT 耗时 = turn/end - turn/start")
   assert.equal(agent.ttftSeconds, undefined, "按指标定义 AGENT 不产出 TTFT，即使回合内观测到首 token")
   assert.equal(agent.modelName, undefined)
+})
+
+test("LLM 事件携带缓存读写 token：input 口径不变，cache_read / cache_creation 分别等于 span 的对应属性", async () => {
+  const reported: TurnEventRecord[][] = []
+  const { coordinator, session, events } = setup()
+  coordinator.onTurnComplete = (turnEvents) => {
+    reported.push(turnEvents)
+    return undefined
+  }
+  coordinator.onSessionEvent(session, { type: "turn/start", time: 1000, data: { turn: 1 } })
+  coordinator.onSessionEvent(session, { type: "step/start", time: 1100, data: { turn: 1, step: 1 } })
+  await runLlm(coordinator, session, [
+    { type: "text-delta", text: "h" },
+    { type: "usage", usage: { inputTokens: 10, outputTokens: 4, cacheReadTokens: 3, cacheWriteTokens: 2 } },
+    { type: "finish", reason: { kind: "stop" } }
+  ])
+  coordinator.onSessionEvent(session, { type: "turn/end", time: 1400, data: { turn: 1, reason: { kind: "stop" } } })
+  const llm = events.find((e) => e.spanKind === "LLM")!
+  assert.equal(llm.inputTokens, 15, "input 仍含缓存读写 token，口径不变")
+  assert.equal(llm.outputTokens, 4)
+  assert.equal(llm.cacheReadTokens, 3)
+  assert.equal(llm.cacheCreationTokens, 2, "cache_creation 对应 DSH 的 cacheWriteTokens（span 的 gen_ai.usage.cache_creation.input_tokens）")
+  const response = reported[0].find((e) => e["event.name"] === "llm.response")!
+  assert.equal(response["gen_ai.usage.cache_read.input_tokens"], 3)
+  assert.equal(response["gen_ai.usage.cache_creation.input_tokens"], 2)
 })
 
 test("AGENT 不上报 Token：回合内多次 LLM 调用时只有 LLM 事件各计本次用量，AGENT 事件不携带 Token", async () => {

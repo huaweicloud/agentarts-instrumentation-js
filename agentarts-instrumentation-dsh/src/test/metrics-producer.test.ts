@@ -19,15 +19,15 @@ import {
   LABELS,
   METRIC_NAMES,
   TTFT_BUCKET_BOUNDARIES,
+  USAGE_TYPES,
   formatLe
 } from "../metrics/types.js"
-import type { CallMetricEvent, CommonLabels } from "../metrics/types.js"
+import type { CallMetricEvent, CommonLabels, UsageType } from "../metrics/types.js"
 import { countDataPoints, splitResourceMetricsByDataPoints } from "../otel-reporter.js"
 
 const common: CommonLabels = {
   resource_id: "r1",
   resource_type: "agent",
-  agentarts_project_id: "p1",
   agentarts_agent_project_id: "ap1",
   probe_version: "1.0.2"
 }
@@ -81,14 +81,13 @@ test("buildWindowMetrics：活动序列产出 7 个调用指标，Label 为 Span
     assert.equal(metric.dataPointType, DataPointType.GAUGE, "周期增量指标是 Gauge，不是累计 Counter")
   }
   const active = { conversation_id: "conv-1" }
-  // 公共 7 个 Label + span_kind + model_name
+  // 公共 6 个 Label + span_kind + model_name（LLM）
   const callPoint = points(metrics, METRIC_NAMES.callCount, active)[0]
   assert.deepEqual(callPoint.attributes, {
     [LABELS.resourceId]: "r1",
     [LABELS.resourceType]: "agent",
     [LABELS.userId]: "u1",
     [LABELS.conversationId]: "conv-1",
-    [LABELS.projectId]: "p1",
     [LABELS.agentProjectId]: "ap1",
     [LABELS.probeVersion]: "1.0.2",
     [LABELS.spanKind]: "LLM",
@@ -112,6 +111,45 @@ test("buildWindowMetrics：活动序列产出 7 个调用指标，Label 为 Span
   )
 })
 
+test("buildWindowMetrics：任何数据点都不携带 agentarts_project_id（IAM 项目 ID 只走 gRPC projectid 头，不作为 Label 上报）", () => {
+  const aggregator = new CallMetricsAggregator({}, millisToHrTime(0))
+  aggregator.record(llmEvent())
+  aggregator.record(llmEvent({ spanKind: "TOOL", modelName: undefined, conversationId: "" }))
+  const metrics = buildWindowMetrics(aggregator.takeWindow(millisToHrTime(60_000)), common, "hb")
+  let checked = 0
+  for (const metric of metrics) {
+    for (const dp of metric.dataPoints as DataPoint<number>[]) {
+      assert.equal("agentarts_project_id" in dp.attributes, false, `${metric.descriptor.name} 不应携带 IAM 项目 ID Label`)
+      checked += 1
+    }
+  }
+  assert.ok(checked > 0, "应有数据点可供检查")
+})
+
+test("buildWindowMetrics：model_name 只在 LLM 调用的数据点上上报，AGENT / TOOL / STEP / MEMORY（含心跳）不携带该 Label", () => {
+  const aggregator = new CallMetricsAggregator({}, millisToHrTime(0))
+  aggregator.record(llmEvent())
+  for (const spanKind of ["AGENT", "TOOL", "STEP", "MEMORY"] as const) {
+    aggregator.record(llmEvent({ spanKind, modelName: "ignored" }))
+  }
+  const metrics = buildWindowMetrics(aggregator.takeWindow(millisToHrTime(60_000)), common, "hb")
+  const seen = new Set<string>()
+  for (const metric of metrics) {
+    for (const dp of metric.dataPoints as DataPoint<number>[]) {
+      const spanKind = String(dp.attributes[LABELS.spanKind])
+      seen.add(spanKind)
+      const isLlm = spanKind === "LLM"
+      assert.equal(
+        LABELS.modelName in dp.attributes,
+        isLlm,
+        `${metric.descriptor.name} span_kind=${spanKind}：${isLlm ? "LLM 必须带 model_name" : "非 LLM 不携带 model_name"}`
+      )
+      if (isLlm) assert.equal(dp.attributes[LABELS.modelName], "deepseek-v4")
+    }
+  }
+  assert.deepEqual([...seen].sort(), ["AGENT", "LLM", "MEMORY", "STEP", "TOOL"], "覆盖全部调用类型（含心跳）")
+})
+
 test("buildWindowMetrics：专用 Label 只出现在对应指标上", () => {
   const aggregator = new CallMetricsAggregator({}, millisToHrTime(0))
   aggregator.record(llmEvent({ errorType: "timeout" }))
@@ -122,7 +160,10 @@ test("buildWindowMetrics：专用 Label 只出现在对应指标上", () => {
       if (metric.descriptor.name.endsWith("_bucket")) assert.ok(attrs[LABELS.le] !== undefined, "桶指标必须带 le")
       else assert.equal(LABELS.le in attrs, false, `${metric.descriptor.name} 不应带 le`)
       if (metric.descriptor.name === METRIC_NAMES.tokenUsage) {
-        assert.ok(["input", "output"].includes(String(attrs[LABELS.usageType])))
+        assert.ok(
+          (USAGE_TYPES as readonly string[]).includes(String(attrs[LABELS.usageType])),
+          `非法 usage_type：${attrs[LABELS.usageType]}`
+        )
       } else {
         assert.equal(LABELS.usageType in attrs, false, `${metric.descriptor.name} 不应带 usage_type`)
       }
@@ -152,7 +193,7 @@ test("buildWindowMetrics：桶指标覆盖全部上界并包含 +Inf，桶值随
   assert.equal(value(metrics, METRIC_NAMES.ttftBucket, { ...active, le: "5" }), 2)
 })
 
-test("buildWindowMetrics：非 LLM 调用的 model_name 为空，TOOL / STEP 不产出 TTFT 与 Token 指标", () => {
+test("buildWindowMetrics：非 LLM 调用不上报 model_name，TOOL / STEP 不产出 TTFT 与 Token 指标", () => {
   const aggregator = new CallMetricsAggregator({}, millisToHrTime(0))
   aggregator.record(llmEvent({ spanKind: "TOOL", modelName: "ignored", ttftSeconds: 1, inputTokens: 1 }))
   aggregator.record(llmEvent({ spanKind: "STEP", modelName: "ignored" }))
@@ -165,7 +206,7 @@ test("buildWindowMetrics：非 LLM 调用的 model_name 为空，TOOL / STEP 不
   assert.equal(value(metrics, METRIC_NAMES.callCount, { span_kind: "TOOL", conversation_id: "conv-1" }), 1)
   assert.equal(value(metrics, METRIC_NAMES.callCount, { span_kind: "STEP", conversation_id: "conv-1" }), 1)
   const tool = points(metrics, METRIC_NAMES.callCount, { span_kind: "TOOL", conversation_id: "conv-1" })[0]
-  assert.equal(tool.attributes[LABELS.modelName], "", "非 LLM 调用按空模型名聚合")
+  assert.equal(LABELS.modelName in tool.attributes, false, "非 LLM 调用不携带 model_name Label")
 })
 
 test("buildWindowMetrics：AGENT 不产出 Token 与 TTFT，只上报调用量、错误量与耗时", () => {
@@ -181,7 +222,32 @@ test("buildWindowMetrics：AGENT 不产出 Token 与 TTFT，只上报调用量�
   assert.equal(value(metrics, METRIC_NAMES.callCount, active), 1)
   assert.equal(value(metrics, METRIC_NAMES.durationSum, active), 0.03)
   const callPoint = points(metrics, METRIC_NAMES.callCount, active)[0]
-  assert.equal(callPoint.attributes[LABELS.modelName], "", "非 LLM 调用按空模型名聚合")
+  assert.equal(LABELS.modelName in callPoint.attributes, false, "非 LLM 调用不携带 model_name Label")
+})
+
+test("Token 用量：cache_read / cache_creation 作为 input 中缓存部分的拆分上报，input 口径不变（仍含缓存 token）", () => {
+  const aggregator = new CallMetricsAggregator({}, millisToHrTime(0))
+  // 两次调用：第一次用到缓存读取，第二次用到缓存写入
+  aggregator.record(llmEvent({ inputTokens: 15, outputTokens: 5, cacheReadTokens: 3 }))
+  aggregator.record(llmEvent({ inputTokens: 12, outputTokens: 7, cacheCreationTokens: 2 }))
+  const metrics = buildWindowMetrics(aggregator.takeWindow(millisToHrTime(60_000)), common, "hb")
+  const active = { conversation_id: "conv-1" }
+  assert.equal(value(metrics, METRIC_NAMES.tokenUsage, { ...active, usage_type: "input" }), 27, "input 仍与 span 的 gen_ai.usage.input_tokens 同口径，包含缓存读写 token")
+  assert.equal(value(metrics, METRIC_NAMES.tokenUsage, { ...active, usage_type: "output" }), 12)
+  assert.equal(value(metrics, METRIC_NAMES.tokenUsage, { ...active, usage_type: "cache_read" }), 3)
+  assert.equal(value(metrics, METRIC_NAMES.tokenUsage, { ...active, usage_type: "cache_creation" }), 2)
+  const usageTypes = points(metrics, METRIC_NAMES.tokenUsage, active).map((dp) => dp.attributes[LABELS.usageType])
+  assert.deepEqual(usageTypes.sort(), ["cache_creation", "cache_read", "input", "output"], "本周期 4 类 usage_type 各一个数据点")
+})
+
+test("Token 用量：没有缓存用量的周期不产出 cache_read / cache_creation 数据点（不补 0）；非 LLM 即使事件带有缓存 token 也不产出", () => {
+  const aggregator = new CallMetricsAggregator({}, millisToHrTime(0))
+  aggregator.record(llmEvent({ inputTokens: 10, outputTokens: 5 }))
+  aggregator.record(llmEvent({ spanKind: "AGENT", modelName: undefined, inputTokens: 34, cacheReadTokens: 9, cacheCreationTokens: 9 }))
+  const metrics = buildWindowMetrics(aggregator.takeWindow(millisToHrTime(60_000)), common, "hb")
+  const usageTypes = points(metrics, METRIC_NAMES.tokenUsage, { conversation_id: "conv-1" }).map((dp) => dp.attributes[LABELS.usageType])
+  assert.deepEqual(usageTypes.sort(), ["input", "output"], "没有缓存用量时只有 input / output")
+  assert.equal(value(metrics, METRIC_NAMES.tokenUsage, { conversation_id: "conv-1", usage_type: "input" }), 10)
 })
 
 test("buildWindowMetrics：心跳只上报一条值为 0 的 genai_call_count，不为错误数 / 耗时 / TTFT / Token 补 0", () => {
@@ -208,9 +274,9 @@ test("buildWindowMetrics：心跳只上报一条值为 0 的 genai_call_count，
     assert.equal(heartbeat.attributes[LABELS.agentProjectId], "ap1", "心跳序列同样携带智能体项目 ID")
   }
   assert.equal(
-    points(idle, METRIC_NAMES.callCount, { span_kind: "MEMORY", conversation_id: "" })[0].attributes[LABELS.modelName],
-    "",
-    "MEMORY 心跳按空模型名聚合"
+    LABELS.modelName in points(idle, METRIC_NAMES.callCount, { span_kind: "MEMORY", conversation_id: "" })[0].attributes,
+    false,
+    "MEMORY 心跳不携带 model_name"
   )
   // 空闲周期只有 genai_call_count：没有调用就没有失败次数、耗时、TTFT 与 Token，不补 0
   assert.deepEqual(

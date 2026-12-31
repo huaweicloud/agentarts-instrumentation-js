@@ -97,7 +97,6 @@ test("producer：边界之前采集不导出调用类指标，边界之后导出
     commonLabels: {
       resource_id: "r1",
       resource_type: "agent",
-      agentarts_project_id: "p1",
       agentarts_agent_project_id: "ap1",
       probe_version: "t"
     },
@@ -143,7 +142,6 @@ test("AlignedPeriodicMetricReader：在每个边界之后采集，导出的窗�
     commonLabels: {
       resource_id: "r1",
       resource_type: "agent",
-      agentarts_project_id: "p1",
       agentarts_agent_project_id: "ap1",
       probe_version: "t"
     },

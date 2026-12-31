@@ -89,7 +89,8 @@ const memoryCallViaRequest = async (label, urlPath, init) => {
 }
 
 // ── 模拟一轮对话：turn → step → LLM 流式调用 → 工具调用 → 结束 ─────────────
-const session = { id: "e2e-session", header: { cwd: "/tmp/e2e" } }
+// 会话 ID 默认 e2e-session；e2e-live.mjs 通过 E2E_LIVE_SESSION_ID 传入带时间戳的唯一值，便于在平台上精确定位这次调用
+const session = { id: process.env.E2E_LIVE_SESSION_ID || "e2e-session", header: { cwd: "/tmp/e2e" } }
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const now = () => Date.now()
 

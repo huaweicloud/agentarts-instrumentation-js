@@ -2,7 +2,7 @@
 //（沙箱环境变量 AGENTARTS_AGENT_PROJECT_ID 优先，其次配置项 otel.agentarts_agent_project_id），
 // 以及它作为选填公共 Label 出现在每一个导出的数据点上（调用类指标与探针自监控指标）；
 // 未配置时数据点仍带该 Label，取值为空串。
-// IAM 项目 ID（agentarts_project_id）的 Label 同时保留，两个项目 ID 互不覆盖。
+// IAM 项目 ID（agentarts_project_id）不再作为 Label 上报（只走 AOM 的 gRPC projectid 头），数据点上不出现。
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { AggregationTemporality, InMemoryMetricExporter } from "@opentelemetry/sdk-metrics"
@@ -79,11 +79,11 @@ async function exportOneCall(
   )
 }
 
-test("指标通道：agentarts_agent_project_id 取自配置项，与 agentarts_project_id 一起出现在每一个数据点上", async () => {
+test("指标通道：agentarts_agent_project_id 取自配置项并出现在每一个数据点上；IAM 项目 ID 不作为 Label 上报", async () => {
   const attributes = await exportOneCall({ AGENTARTS_AGENT_PROJECT_ID: undefined })
   assert.ok(attributes.length > 0, "应有导出的数据点")
   for (const attrs of attributes) {
-    assert.equal(attrs[LABELS.projectId], "iam-project", "IAM 项目 ID 保持不变")
+    assert.equal("agentarts_project_id" in attrs, false, "IAM 项目 ID 不再作为指标 Label 上报（一个项目对应一个 Prometheus 实例）")
     assert.equal(attrs[LABELS.agentProjectId], "agent-project-from-config", "智能体项目 ID 来自配置项")
   }
 })
@@ -92,7 +92,7 @@ test("指标通道：沙箱注入 AGENTARTS_AGENT_PROJECT_ID 时，Label 取沙�
   const attributes = await exportOneCall({ AGENTARTS_AGENT_PROJECT_ID: " sandbox-agent-project " })
   assert.ok(attributes.length > 0, "应有导出的数据点")
   for (const attrs of attributes) {
-    assert.equal(attrs[LABELS.projectId], "iam-project", "IAM 项目 ID 不受沙箱变量影响")
+    assert.equal("agentarts_project_id" in attrs, false, "IAM 项目 ID 不作为 Label 上报")
     assert.equal(attrs[LABELS.agentProjectId], "sandbox-agent-project", "智能体项目 ID 以沙箱变量为准（去除首尾空白）")
   }
 })
@@ -102,7 +102,7 @@ test("指标通道：智能体项目 ID 是选填 Label，配置项与沙箱变�
   const attributes = await exportOneCall({ AGENTARTS_AGENT_PROJECT_ID: undefined }, withoutAgentProject)
   assert.ok(attributes.length > 0, "缺少智能体项目 ID 时指标通道仍启用并有数据点")
   for (const attrs of attributes) {
-    assert.equal(attrs[LABELS.projectId], "iam-project", "IAM 项目 ID（必填）不受影响")
+    assert.equal("agentarts_project_id" in attrs, false, "IAM 项目 ID 不作为 Label 上报")
     assert.equal(LABELS.agentProjectId in attrs, true, "选填 Label 仍出现在数据点上")
     assert.equal(attrs[LABELS.agentProjectId], "", "未配置时按空值上报")
   }

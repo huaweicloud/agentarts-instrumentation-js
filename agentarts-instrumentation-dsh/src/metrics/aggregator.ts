@@ -118,7 +118,7 @@ export class CardinalityLimiter {
 /** 一条时间序列的身份：进程内恒定的公共 Label 之外的维度 */
 export interface SeriesIdentity {
   spanKind: SpanKind
-  /** 仅 LLM 有值，其余为空串 */
+  /** 仅 LLM 有值，其余为空串（只用于进程内的序列归并；非 LLM 的数据点不携带 model_name Label，见 producer.ts） */
   modelName: string
   conversationId: string
   userId: string
@@ -142,6 +142,9 @@ export interface SeriesAccumulator extends SeriesIdentity {
   /** 仅 LLM：本周期 Token 用量 */
   inputTokens: number
   outputTokens: number
+  /** 仅 LLM：inputTokens 中缓存读取 / 缓存写入（cache_creation）的部分 */
+  cacheReadTokens: number
+  cacheCreationTokens: number
 }
 
 /**
@@ -235,7 +238,9 @@ function newSeries(identity: SeriesIdentity): SeriesAccumulator {
     ttftSum: 0,
     ttftBuckets: new Array<number>(TTFT_BUCKET_BOUNDARIES.length + 1).fill(0),
     inputTokens: 0,
-    outputTokens: 0
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheCreationTokens: 0
   }
 }
 
@@ -342,6 +347,8 @@ export class CallMetricsAggregator {
     if (hasTokenUsage(spanKind)) {
       series.inputTokens += Math.round(safeNumber(event.inputTokens))
       series.outputTokens += Math.round(safeNumber(event.outputTokens))
+      series.cacheReadTokens += Math.round(safeNumber(event.cacheReadTokens))
+      series.cacheCreationTokens += Math.round(safeNumber(event.cacheCreationTokens))
     }
     this.registerBaseLabelSet(spanKind, modelName)
   }

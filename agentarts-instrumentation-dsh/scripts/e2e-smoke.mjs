@@ -13,8 +13,9 @@
 //      环境变量（AGENT_VERSION、AGENTARTS_*），断言每一个导出的 span 都带 agentarts.* 属性、
 //      取值与环境变量一致、日志不记录变量值；第一轮不注入这些变量，断言 span 上只出现由配置项
 //      回填的 agentarts.project.id（智能体项目 ID），其余 agentarts.* 属性不出现。
-//      两轮都断言每个指标数据点同时带两个公共 Label：agentarts_project_id（IAM 项目 ID，必填，来自配置项）
-//      与 agentarts_agent_project_id（智能体项目 ID：沙箱变量优先，其次配置项）。
+//      两轮都断言每个指标数据点都带公共 Label agentarts_agent_project_id（智能体项目 ID：沙箱变量优先，其次配置项），
+//      且不携带 agentarts_project_id（IAM 项目 ID 只走 AOM 的 projectid 头，不作为 Label 上报）；
+//      同时断言 model_name 只出现在 span_kind=LLM 的数据点上、usage_type 的取值与缓存 token 拆分符合指标契约。
 //      这是「沙箱环境变量 → 项目维度属性」在构建产物级（真实 gRPC 导出）上的验证；
 //      对真实沙箱与平台入库的验证仍需按接入指导手工完成一次。
 //
@@ -555,10 +556,33 @@ function main() {
       )
     const tokensBy = (spanKind) => Object.fromEntries(tokenPoints(spanKind).map((point) => [point.attributes.usage_type, point.value]))
     const llmTokens = tokensBy("LLM")
-    if (llmTokens.input === 15 && llmTokens.output === 7) ok("genai_token_usage_count{span_kind=LLM}：input 15、output 7")
+    // input 仍含缓存读 token（12 + 3）；cache_read 是其中缓存读取部分的拆分，没有缓存写入所以没有 cache_creation 数据点
+    if (llmTokens.input === 15 && llmTokens.output === 7 && llmTokens.cache_read === 3 && llmTokens.cache_creation === undefined)
+      ok("genai_token_usage_count{span_kind=LLM}：input 15（含缓存读 3）、output 7、cache_read 3，无 cache_creation")
     else fail(`genai_token_usage_count{span_kind=LLM} 不符：${JSON.stringify(llmTokens)}`)
     if (tokenPoints("AGENT").length === 0) ok("AGENT 不上报 Token（genai_token_usage_count 只有 span_kind=LLM）")
     else fail(`AGENT 不应产出 Token 数据点，实际有 ${tokenPoints("AGENT").length} 个`)
+    // model_name 只在 LLM 调用的数据点上上报；AGENT / TOOL / STEP / MEMORY（含心跳）不携带该 Label
+    const misplacedModelName = points.filter(
+      (point) => ("model_name" in point.attributes) !== (point.attributes.span_kind === "LLM")
+    )
+    if (misplacedModelName.length === 0) ok("model_name 只出现在 span_kind=LLM 的数据点上（非 LLM 与心跳不携带）")
+    else
+      fail(
+        `${misplacedModelName.length} 个数据点的 model_name 携带情况不符，例如 ${JSON.stringify(
+          misplacedModelName[0].attributes
+        )}`
+      )
+    // usage_type 只出现在 genai_token_usage_count 上，且为受控的 4 类取值
+    const USAGE_TYPES = ["input", "output", "cache_read", "cache_creation"]
+    const badUsageType = points.filter((point) =>
+      point.name === "genai_token_usage_count"
+        ? !USAGE_TYPES.includes(point.attributes.usage_type)
+        : "usage_type" in point.attributes
+    )
+    if (badUsageType.length === 0)
+      ok("usage_type 只出现在 genai_token_usage_count 上，取值限于 input / output / cache_read / cache_creation")
+    else fail(`usage_type 不符，例如 ${JSON.stringify(badUsageType[0].attributes)}`)
     // 按指标定义 AGENT 不产出 TTFT
     const agentTtft = points.filter(
       (point) => point.name.startsWith("genai_time_to_first_token") && point.attributes.span_kind === "AGENT"
@@ -574,7 +598,8 @@ function main() {
     )
       ok("指标请求携带 authorization / projectid / promid metadata")
     else fail(`指标请求的 metadata 不符：${JSON.stringify(metricMeta)}`)
-    // IAM 项目 ID（必填）与智能体项目 ID（选填，此处由配置项提供）都是公共 Label：每一个数据点都要携带
+    // 智能体项目 ID（选填，此处由配置项提供）是公共 Label，每一个数据点都要携带；
+    // IAM 项目 ID 只走 AOM 的 projectid 头（上面已断言），不作为 Label 上报
     assertProjectIdLabels(points, "project-e2e", "agent-project-e2e", "配置项提供")
 
     // health.json
@@ -689,15 +714,20 @@ function main() {
     else fail(`沙箱场景的智能体项目 ID 来源不符：${attributeLine ?? "(没有 project span attributes 行)"}`)
   }
 
-  /** 断言每个指标数据点都带两个公共 Label：agentarts_project_id（IAM 项目 ID，必填）与 agentarts_agent_project_id（智能体项目 ID，选填） */
+  /**
+   * 断言每个指标数据点都带公共 Label agentarts_agent_project_id（智能体项目 ID），
+   * 且不携带 agentarts_project_id：IAM 项目 ID 只走 AOM 的 gRPC projectid 头（一个项目对应一个 Prometheus 实例）。
+   */
   function assertProjectIdLabels(points, iamProjectId, agentProjectId, scenario) {
     const wrong = points.filter(
       (point) =>
-        point.attributes.agentarts_project_id !== iamProjectId ||
+        "agentarts_project_id" in point.attributes ||
         point.attributes.agentarts_agent_project_id !== agentProjectId
     )
     if (points.length > 0 && wrong.length === 0)
-      ok(`${scenario}：每个指标数据点都带 agentarts_project_id=${iamProjectId} 与 agentarts_agent_project_id=${agentProjectId}`)
+      ok(
+        `${scenario}：每个指标数据点都带 agentarts_agent_project_id=${agentProjectId}，且不携带 agentarts_project_id（IAM 项目 ID ${iamProjectId} 只走 projectid 头）`
+      )
     else
       fail(
         `${scenario}：${wrong.length}/${points.length} 个数据点的项目 ID Label 不符，例如 ${JSON.stringify(

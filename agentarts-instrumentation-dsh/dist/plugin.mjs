@@ -41770,7 +41770,7 @@ var KNOWN_OTEL_KEYS = [
   "agentarts_agentops_otel_agent_apm_enable",
   "agentarts_agentops_otel_agent_aom_enable",
   "agent_domain_id",
-  // IAM 项目 ID：AOM 的 gRPC projectid 头、指标公共 Label agentarts_project_id、span 属性 gen_ai.project.id
+  // IAM 项目 ID：AOM 的 gRPC projectid 头、span 属性 gen_ai.project.id（不作为指标 Label 上报）
   "agentarts_project_id",
   // 智能体项目 ID：指标公共 Label agentarts_agent_project_id、span 属性 agentarts.project.id
   //（沙箱环境变量 AGENTARTS_AGENT_PROJECT_ID 优先，见 resolveAgentProjectId）
@@ -43950,9 +43950,12 @@ var DshTraceCoordinator = class {
       userId: this.userId,
       durationSeconds: Math.max(0, endTime - state2.startTimeMs) / 1e3,
       errorType: failure ? classifyErrorType("LLM", failure.code) : void 0,
-      // 与 span 的 gen_ai.usage.* 同口径：input 含缓存读写 token
+      // 与 span 的 gen_ai.usage.* 同口径：input 含缓存读写 token；其中的缓存读写部分
+      // 另按 usage_type=cache_read / cache_creation 上报（DSH 未给出缓存用量时为 0，不产出这两类数据点）
       inputTokens: Number(responseEvent["gen_ai.usage.input_tokens"]) || 0,
-      outputTokens: Number(responseEvent["gen_ai.usage.output_tokens"]) || 0
+      outputTokens: Number(responseEvent["gen_ai.usage.output_tokens"]) || 0,
+      cacheReadTokens: Number(responseEvent["gen_ai.usage.cache_read.input_tokens"]) || 0,
+      cacheCreationTokens: Number(responseEvent["gen_ai.usage.cache_creation.input_tokens"]) || 0
     };
     if (state2.firstTokenMs !== null) {
       event.ttftSeconds = Math.max(0, state2.firstTokenMs - state2.startTimeMs) / 1e3;
@@ -44107,7 +44110,7 @@ var DshTraceCoordinator = class {
       // 资源类型可配置（otel.resource_type），未配置时用默认值；
       // 资源版本统一取运行中的 DSH 版本
       "gen_ai.resource.type": otel?.resource_type || DEFAULT_RESOURCE_TYPE,
-      // 智能体项目 ID：指标公共 Label agentarts_project_id 的 span 侧来源
+      // IAM 项目 ID（配置项 otel.agentarts_project_id）：只写入 span 属性，不再作为指标 Label 上报
       "gen_ai.project.id": otel?.agentarts_project_id ?? "",
       "resource_version": detectDshVersion(),
       "gen_ai.call.status": true,
@@ -45066,8 +45069,6 @@ var LABELS = {
   resourceType: "resource_type",
   userId: "user_id",
   conversationId: "conversation_id",
-  // IAM 项目 ID（AOM 的 projectid 头）
-  projectId: "agentarts_project_id",
   // 智能体项目 ID（span 属性 agentarts.project.id）
   agentProjectId: "agentarts_agent_project_id",
   probeVersion: "probe_version",
@@ -45190,7 +45191,9 @@ function newSeries(identity) {
     ttftSum: 0,
     ttftBuckets: new Array(TTFT_BUCKET_BOUNDARIES.length + 1).fill(0),
     inputTokens: 0,
-    outputTokens: 0
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheCreationTokens: 0
   };
 }
 function safeNumber(value) {
@@ -45282,6 +45285,8 @@ var CallMetricsAggregator = class {
     if (hasTokenUsage(spanKind)) {
       series.inputTokens += Math.round(safeNumber(event.inputTokens));
       series.outputTokens += Math.round(safeNumber(event.outputTokens));
+      series.cacheReadTokens += Math.round(safeNumber(event.cacheReadTokens));
+      series.cacheCreationTokens += Math.round(safeNumber(event.cacheCreationTokens));
     }
     this.registerBaseLabelSet(spanKind, modelName);
   }
@@ -45360,18 +45365,17 @@ var import_resources = __toESM(require_src2(), 1);
 var INT = ValueType.INT;
 var DOUBLE = ValueType.DOUBLE;
 function seriesAttributes(common, identity) {
-  return {
+  const attrs = {
     [LABELS.resourceId]: common.resource_id,
     [LABELS.resourceType]: common.resource_type,
     [LABELS.userId]: identity.userId,
     [LABELS.conversationId]: identity.conversationId,
-    [LABELS.projectId]: common.agentarts_project_id,
     [LABELS.agentProjectId]: common.agentarts_agent_project_id,
     [LABELS.probeVersion]: common.probe_version,
-    [LABELS.spanKind]: identity.spanKind,
-    // model_name 只对 LLM 有值；其余类型按空值聚合
-    [LABELS.modelName]: identity.modelName
+    [LABELS.spanKind]: identity.spanKind
   };
+  if (identity.spanKind === "LLM") attrs[LABELS.modelName] = identity.modelName;
+  return attrs;
 }
 function pushSeriesPoints(points, common, identity, values) {
   const attrs = seriesAttributes(common, identity);
@@ -45430,6 +45434,22 @@ function pushSeriesPoints(points, common, identity, values) {
       attributes: { ...attrs, [LABELS.usageType]: "output" },
       valueType: INT
     });
+    if (values.cacheReadTokens > 0) {
+      points.push({
+        name: METRIC_NAMES.tokenUsage,
+        value: values.cacheReadTokens,
+        attributes: { ...attrs, [LABELS.usageType]: "cache_read" },
+        valueType: INT
+      });
+    }
+    if (values.cacheCreationTokens > 0) {
+      points.push({
+        name: METRIC_NAMES.tokenUsage,
+        value: values.cacheCreationTokens,
+        attributes: { ...attrs, [LABELS.usageType]: "cache_creation" },
+        valueType: INT
+      });
+    }
   }
 }
 function accumulatorValues(series) {
@@ -45441,7 +45461,9 @@ function accumulatorValues(series) {
     ttftSum: series.ttftSum,
     ttftBuckets: series.ttftBuckets,
     inputTokens: series.inputTokens,
-    outputTokens: series.outputTokens
+    outputTokens: series.outputTokens,
+    cacheReadTokens: series.cacheReadTokens,
+    cacheCreationTokens: series.cacheCreationTokens
   };
 }
 function identityKey(identity) {
@@ -46364,10 +46386,11 @@ function initMetricsPipeline(config, resource, settings, options) {
       windowIntervalMillis: exportIntervalMillis
     });
     const producer = new GenaiMetricProducer({
+      // IAM 项目 ID（agentarts_project_id）不进 Label：一个 IAM 项目对应一个 Prometheus 实例，
+      // 数据按上面的 gRPC projectid 头归属
       commonLabels: {
         resource_id: config.agent_resource_id ?? "",
         resource_type: config.resource_type || DEFAULT_RESOURCE_TYPE,
-        agentarts_project_id: config.agentarts_project_id ?? "",
         // 智能体项目 ID（选填 Label）：沙箱环境变量 AGENTARTS_AGENT_PROJECT_ID 优先，其次配置项；
         // 与调用链通道写入 span 的 agentarts.project.id 取同一个值，两者都没有时按空值上报
         agentarts_agent_project_id: resolveAgentProjectId(config).value,

@@ -14,7 +14,7 @@ const completeAom = {
   agentarts_agentops_aom_exporter_endpoint: "https://aom.example",
   agentarts_agentops_aom_access_code: "c",
   agentarts_agentops_aom_prometheus_id: "p",
-  // 既是 AOM 的 projectid 头，也是指标必填公共 Label agentarts_project_id
+  // AOM 的 projectid 头（不作为指标 Label 上报）
   agentarts_project_id: "proj-1",
   // 智能体项目 ID：选填公共 Label agentarts_agent_project_id（沙箱变量 AGENTARTS_AGENT_PROJECT_ID 或配置项）
   agentarts_agent_project_id: "aproj-1",
@@ -65,7 +65,7 @@ test("resolveReportingState：AOM 缺少 prometheus id 时不就绪", () => {
   assert.match(state.missing[0], /AOM/)
 })
 
-test("resolveReportingState：AOM 缺少项目 ID 时不就绪（agentarts_project_id 是指标必填 Label）", () => {
+test("resolveReportingState：AOM 缺少项目 ID 时不就绪（agentarts_project_id 是 gRPC projectid 头的来源）", () => {
   const { agentarts_project_id: _omitted, ...withoutProject } = completeAom
   const state = resolveReportingState({ enabled: true, otel: { ...withoutProject } })
   assert.equal(state.ready, false)

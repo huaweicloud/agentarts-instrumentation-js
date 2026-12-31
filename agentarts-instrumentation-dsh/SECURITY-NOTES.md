@@ -134,9 +134,15 @@ bash 版加 `trap ... EXIT`。
     当前用"文件权限收紧"控制访问面。
 6. **TLS 未做证书 pinning**：使用系统根证书校验（grpc-js 默认），未固定证书。
     属常规做法；若部署环境要求 pinning 需另行实现。
-7. **指标通道的必填项**：`agentarts_project_id`（IAM 项目 ID）既是 AOM 的 `projectid` 头，也是指标
-    必填 Label，缺失时指标通道不启用（插件日志提示缺失项）。`agentarts_agent_project_id`（智能体项目 ID，取自沙箱环境变量 `AGENTARTS_AGENT_PROJECT_ID`
+7. **指标通道的必填项**：`agentarts_project_id`（IAM 项目 ID）是 AOM 的 `projectid` 头（不作为指标 Label 上报），
+   缺失时指标通道不启用（插件日志提示缺失项）。`agentarts_agent_project_id`（智能体项目 ID，取自沙箱环境变量 `AGENTARTS_AGENT_PROJECT_ID`
     或配置项）是选填 Label：两者都没有时按空值上报，不影响指标通道启用。
+
+8. **测试脚本使用账号 AK/SK**：`scripts/e2e-live.mjs`（`npm run e2e:live`）用账号访问密钥调 AgentArts 观测接口
+     回查调用链。AK/SK 只从环境变量 `HUAWEICLOUD_SDK_AK` / `HUAWEICLOUD_SDK_SK` 读取，不进入 `config.json`、
+     仓库、日志与构建产物（相关 SDK 只在 devDependencies 中，不打进 `dist/plugin.mjs`）；脚本不打印 AK/SK、
+     探针上报凭证与对话内容，结果文件只含 span 类型、名称、耗时与属性键名。它是开发期的测试基础设施，
+     不是探针运行时的一部分；没有 AK/SK 的环境里脚本自动跳过。
 
 ## 复现本次审查
 

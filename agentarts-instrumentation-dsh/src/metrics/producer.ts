@@ -56,6 +56,8 @@ export interface SeriesValues {
   ttftBuckets: readonly number[]
   inputTokens: number
   outputTokens: number
+  cacheReadTokens: number
+  cacheCreationTokens: number
 }
 
 export interface GenaiMetricProducerOptions {
@@ -79,18 +81,18 @@ const INT = ValueType.INT
 const DOUBLE = ValueType.DOUBLE
 
 function seriesAttributes(common: CommonLabels, identity: SeriesIdentity): Attributes {
-  return {
+  const attrs: Attributes = {
     [LABELS.resourceId]: common.resource_id,
     [LABELS.resourceType]: common.resource_type,
     [LABELS.userId]: identity.userId,
     [LABELS.conversationId]: identity.conversationId,
-    [LABELS.projectId]: common.agentarts_project_id,
     [LABELS.agentProjectId]: common.agentarts_agent_project_id,
     [LABELS.probeVersion]: common.probe_version,
-    [LABELS.spanKind]: identity.spanKind,
-    // model_name 只对 LLM 有值；其余类型按空值聚合
-    [LABELS.modelName]: identity.modelName
+    [LABELS.spanKind]: identity.spanKind
   }
+  // model_name 只对 LLM 调用上报；AGENT / TOOL / STEP / MEMORY 不携带该 Label（此前按空串上报）
+  if (identity.spanKind === "LLM") attrs[LABELS.modelName] = identity.modelName
+  return attrs
 }
 
 /** 追加一条序列的全部调用类指标数据点 */
@@ -144,7 +146,8 @@ function pushSeriesPoints(
       valueType: INT
     })
   }
-  // Token 指标：只有 LLM（本次调用的用量）
+  // Token 指标：只有 LLM（本次调用的用量）。input 含缓存读写 token，cache_read / cache_creation
+  // 是其中缓存部分的拆分，不能与 input 相加；本周期没有用到缓存时不产出这两类数据点（不补 0）
   if (hasTokenUsage(identity.spanKind)) {
     points.push({
       name: METRIC_NAMES.tokenUsage,
@@ -158,6 +161,22 @@ function pushSeriesPoints(
       attributes: { ...attrs, [LABELS.usageType]: "output" },
       valueType: INT
     })
+    if (values.cacheReadTokens > 0) {
+      points.push({
+        name: METRIC_NAMES.tokenUsage,
+        value: values.cacheReadTokens,
+        attributes: { ...attrs, [LABELS.usageType]: "cache_read" },
+        valueType: INT
+      })
+    }
+    if (values.cacheCreationTokens > 0) {
+      points.push({
+        name: METRIC_NAMES.tokenUsage,
+        value: values.cacheCreationTokens,
+        attributes: { ...attrs, [LABELS.usageType]: "cache_creation" },
+        valueType: INT
+      })
+    }
   }
 }
 
@@ -170,7 +189,9 @@ function accumulatorValues(series: SeriesAccumulator): SeriesValues {
     ttftSum: series.ttftSum,
     ttftBuckets: series.ttftBuckets,
     inputTokens: series.inputTokens,
-    outputTokens: series.outputTokens
+    outputTokens: series.outputTokens,
+    cacheReadTokens: series.cacheReadTokens,
+    cacheCreationTokens: series.cacheCreationTokens
   }
 }
 

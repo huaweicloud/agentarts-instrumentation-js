@@ -20,8 +20,11 @@ export const ERROR_TYPES = [
 ] as const
 export type ErrorType = (typeof ERROR_TYPES)[number]
 
-/** Token 消耗种类：只保留 input / output，total 由两者相加得到 */
-export const USAGE_TYPES = ["input", "output"] as const
+/**
+ * Token 消耗种类。input / output 是主分类（总量由两者相加得到，不单独上报 total）；
+ * cache_read / cache_creation 是 input 中缓存读写部分的拆分，不能与 input 相加。
+ */
+export const USAGE_TYPES = ["input", "output", "cache_read", "cache_creation"] as const
 export type UsageType = (typeof USAGE_TYPES)[number]
 
 /** 指标名原样落库，不做任何后缀处理（指标定义 2.1 的 7 个智能体观测指标；探针自身不再上报任何指标） */
@@ -71,8 +74,6 @@ export const LABELS = {
   resourceType: "resource_type",
   userId: "user_id",
   conversationId: "conversation_id",
-  // IAM 项目 ID（AOM 的 projectid 头）
-  projectId: "agentarts_project_id",
   // 智能体项目 ID（span 属性 agentarts.project.id）
   agentProjectId: "agentarts_agent_project_id",
   probeVersion: "probe_version",
@@ -84,16 +85,17 @@ export const LABELS = {
 } as const
 
 /**
- * 公共 Label（7 个），对所有调用指标默认添加。
- * 其中 probe_version 是探针的扩展 Label，指标定义 1.1 的公共 Label 为其余 6 个。
- * resource_id / resource_type / agentarts_project_id / agentarts_agent_project_id / probe_version
- * 在进程内恒定，user_id / conversation_id 随调用变化，由事件携带。
+ * 公共 Label（6 个），对所有调用指标默认添加。
+ * 其中 probe_version 是探针的扩展 Label，指标定义 1.1 的公共 Label 为其余 5 个。
+ * resource_id / resource_type / agentarts_agent_project_id / probe_version 在进程内恒定，
+ * user_id / conversation_id 随调用变化，由事件携带。
+ *
+ * IAM 项目 ID（配置项 otel.agentarts_project_id）不作为 Label 上报：一个 IAM 项目对应一个
+ * Prometheus 实例，数据按 gRPC 的 projectid 头归属，每个数据点再重复携带没有意义。
  */
 export interface CommonLabels {
   resource_id: string
   resource_type: string
-  /** IAM 项目 ID */
-  agentarts_project_id: string
   /** 智能体项目 ID（指标定义中的选填公共 Label；未配置时按空值上报） */
   agentarts_agent_project_id: string
   probe_version: string
@@ -116,9 +118,16 @@ export interface CallMetricEvent {
   ttftSeconds?: number
   /** 失败分类；有值表示这是一次失败调用 */
   errorType?: ErrorType
-  /** Token 用量：仅 LLM 调用携带本次调用的用量（input 含缓存读写 token，与 span 的 gen_ai.usage.* 同口径）；其余类型不携带 */
+  /**
+   * Token 用量：仅 LLM 调用携带本次调用的用量，其余类型不携带。
+   * inputTokens 含缓存读写 token，与 span 的 gen_ai.usage.input_tokens 同口径；
+   * cacheReadTokens / cacheCreationTokens 是其中缓存部分的拆分，
+   * 分别等于 span 的 gen_ai.usage.cache_read.input_tokens / gen_ai.usage.cache_creation.input_tokens。
+   */
   inputTokens?: number
   outputTokens?: number
+  cacheReadTokens?: number
+  cacheCreationTokens?: number
 }
 
 /** 桶上界转 le 字符串：0.01 → "0.01"，1 → "1"，2.5 → "2.5" */

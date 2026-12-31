@@ -20,8 +20,8 @@
 ### 新增
 
 - **智能体项目 ID 上报（`agentarts_agent_project_id`，选填）**：按最新版指标定义，公共 Label 新增选填的
-  `agentarts_agent_project_id`（智能体项目 ID），`agentarts_project_id` 的含义明确为 IAM 项目 ID，探针同时上报二者：
-  每个指标数据点都带这两个 Label。智能体项目 ID 的取值优先取平台注入沙箱的环境变量 `AGENTARTS_AGENT_PROJECT_ID`，
+  `agentarts_agent_project_id`（智能体项目 ID），每个指标数据点都带该 Label；`agentarts_project_id` 的含义明确为 IAM 项目 ID，
+  它不再作为指标 Label 上报（见「指标契约」）。智能体项目 ID 的取值优先取平台注入沙箱的环境变量 `AGENTARTS_AGENT_PROJECT_ID`，
   沙箱未注入时取配置项 `otel.agentarts_agent_project_id`（支持同名环境变量覆盖）；两者都没有时该 Label 按空值上报，
   不影响指标通道启用。调用链 span 上的 `agentarts.project.id` 在沙箱未注入时也由该配置项回填，与指标 Label 取同一个值。
   配置脚本新增 `-AgentProjectId` / `--agent-project-id`（选填），`status` 分别显示 IAM 项目 ID 与智能体项目 ID。
@@ -66,7 +66,8 @@
 ### 变更
 
 - **升级注意（已开启指标上报的用户，需要补配置）**：
-  1. `agentarts_project_id` 改为开启 AOM 的必填项（它是 IAM 项目 ID，同时用作 AOM 的 `projectid` 请求头、指标公共 Label 与 span 属性 `gen_ai.project.id`）；
+  1. `agentarts_project_id` 改为开启 AOM 的必填项（它是 IAM 项目 ID，同时用作 AOM 的 `projectid` 请求头与 span 属性 `gen_ai.project.id`；
+     不作为指标 Label 上报）；
      未配置时指标通道不启用，DSH 主日志会提示缺失项。
   2. `agent_resource_id` 改为开启 AOM 的必填项（指标公共 Label `resource_id` 的来源）；未配置时指标通道不启用，
      DSH 主日志会提示缺失项。
@@ -86,6 +87,13 @@
   5. 智能体项目 ID `agentarts_agent_project_id` 为选填公共 Label：未配置（沙箱也未注入 `AGENTARTS_AGENT_PROJECT_ID`）时该 Label
      按空值上报，不影响指标通道启用；需要按智能体项目聚合时再配置（配置脚本 `-AgentProjectId` / `--agent-project-id`，或
      `config.json` 的 `otel` 段）。
+  6. 指标不再上报 `agentarts_project_id`（IAM 项目 ID）Label：一个 IAM 项目对应一个 AOM Prometheus 实例，数据按 gRPC 请求头
+     `projectid` 归属，每个数据点重复携带没有意义。配置项 `otel.agentarts_project_id` 仍是开启 AOM 的必填项（`projectid` 头与
+     span 属性 `gen_ai.project.id` 的来源）。按 `agentarts_project_id` 过滤或分组的看板请去掉该条件。
+  7. `model_name` 只在 `span_kind=LLM` 的数据点上上报：`AGENT` / `TOOL` / `STEP` / `MEMORY`（含其空闲心跳）不再携带空串的
+     `model_name`。此前用 `model_name=""` 过滤非 LLM 调用的查询请改为按 `span_kind` 过滤。
+  8. `genai_token_usage_count` 的 `usage_type` 新增 `cache_read` / `cache_creation`（`input` 中缓存读写部分的拆分，见「指标契约」）。
+     `input` / `output` 的口径不变，按 `usage_type=~"input|output"` 过滤的现有查询不受影响。
 - `AGENT` 与 `STEP` 的失败判定改为以最终结果为准，与其 span 状态一致：LLM 调用失败（如限流）后同一步骤内重试成功的，
   失败的 attempt 仍计入 `LLM` 的失败次数，但所在的步骤与整轮不再记为失败（此前只要有失败的子调用就记为失败）。
   step span 与根 span 的状态同步调整：失败的 attempt 自己的 `chat` span 仍为 ERROR，step span 与根 span 为 OK。
@@ -163,7 +171,7 @@
 - `genai_token_usage_count` 仍只有 `span_kind=LLM` 的数据点：指标定义表 4 把 `span_kind` 写为「LLM，AGENT」，经确认探针不对 `AGENT`
   上报回合累计的 Token，避免 LLM 与 AGENT 的 Token 相加时重复计算。
 - 公共 Label 中 `resource_type` 缺省为 `api`（指标定义 1.1：代表第三方智能体上报），`agentarts_agent_project_id` 为选填
-  （未配置时按空值上报），`agentarts_project_id` 为 IAM 项目 ID。
+  （未配置时按空值上报）。
 - 不上报任何状态类指标：CPU 与内存使用率为与 openjiuwen 保持一致而去掉；`agent_active_sessions`、`agent_instances`、
   `agent_network_io_bytes_interval` 与 `knowledge_base_remaining_capacity_bytes` 不在规范内。
 - 空闲周期的心跳只为 `genai_call_count` 补 0：`genai_call_errors_count`、`genai_call_duration_seconds_{sum,bucket}`、
@@ -173,9 +181,16 @@
 - `genai_call_errors_count` 中 `span_kind=STEP` / `AGENT` 的数据点只在步骤 / 整轮最终失败时出现：LLM 失败后重试成功的不算，
   失败的 attempt 只计入 `span_kind=LLM`。
 - 周期增量指标的时间戳为 UTC，窗口边界与整分对齐（周期为 60 秒的整数倍时对齐到相应的整分时刻）。
-- 公共 Label（7 个）：`resource_id`、`resource_type`、`user_id`、`conversation_id`、`agentarts_project_id`（IAM 项目 ID）、
-  `agentarts_agent_project_id`（智能体项目 ID）、`probe_version`，
-  调用类指标另带 `span_kind`（`AGENT` / `LLM` / `TOOL` / `STEP` / `MEMORY`）。
+- 公共 Label（6 个）：`resource_id`、`resource_type`、`user_id`、`conversation_id`、`agentarts_agent_project_id`（智能体项目 ID）、
+  `probe_version`，调用类指标另带 `span_kind`（`AGENT` / `LLM` / `TOOL` / `STEP` / `MEMORY`）。
+  IAM 项目 ID（配置项 `otel.agentarts_project_id`）不作为 Label 上报：一个 IAM 项目对应一个 AOM Prometheus 实例，数据按 gRPC
+  请求头 `projectid` 归属；该配置项仍是开启 AOM 的必填项，并写入 span 属性 `gen_ai.project.id`。
+- `model_name` 只在 `span_kind=LLM` 的数据点上上报；`AGENT` / `TOOL` / `STEP` / `MEMORY`（含空闲心跳）不携带该 Label
+  （1.1.0 候选版曾按空串上报）。
+- `genai_token_usage_count` 的 `usage_type` 取值为 `input` / `output` / `cache_read` / `cache_creation`：`input` 仍与 span 的
+  `gen_ai.usage.input_tokens` 同口径（包含缓存读写 token），`cache_read` / `cache_creation` 分别等于 span 的
+  `gen_ai.usage.cache_read.input_tokens` / `gen_ai.usage.cache_creation.input_tokens`，是 `input` 中缓存读取 / 缓存写入部分的拆分，
+  **不能与 `input` 相加**（Token 总量仍为 `input` + `output`）。本周期没有缓存用量时不产出这两类数据点（不补 0）。
 - `span_kind=MEMORY`：记忆插件发往 AgentArts memory 数据面的每次调用计一次，`conversation_id` 取发起调用的 DSH 会话 ID；
   失败归 `memory_error`（HTTP 非 2xx、网络错误、超时），调用方主动取消不计入错误。`MEMORY` 与 `AGENT` / `TOOL` / `STEP` 一样
   在启动时登记心跳（空闲周期 `genai_call_count{span_kind="MEMORY"}` 为 0）；未安装记忆插件时不会出现活动序列。

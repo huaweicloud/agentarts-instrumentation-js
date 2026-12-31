@@ -92,9 +92,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File <插件目录>\configure\dsh
 | `genai_call_errors_count` | 本周期失败调用次数 | `error_type` |
 | `genai_call_duration_seconds_sum` / `_bucket` | 本周期调用耗时总和 / 分桶 | `le`（桶） |
 | `genai_time_to_first_token_seconds_sum` / `_bucket` | 本周期 TTFT 总和 / 分桶（仅 LLM） | `le` |
-| `genai_token_usage_count` | 本周期 Token 用量（仅 LLM） | `usage_type` |
+| `genai_token_usage_count` | 本周期 Token 用量（仅 LLM） | `usage_type`（`input` / `output` / `cache_read` / `cache_creation`） |
 
-- 公共 Label：`resource_id`、`resource_type`（缺省 `api`）、`user_id`、`conversation_id`、`agentarts_project_id`（IAM 项目 ID）、`agentarts_agent_project_id`（智能体项目 ID，选填）、`probe_version`；调用类另有 `span_kind`（`AGENT` / `LLM` / `TOOL` / `STEP` / `MEMORY`）与 `model_name`
+- 公共 Label：`resource_id`、`resource_type`（缺省 `api`）、`user_id`、`conversation_id`、`agentarts_agent_project_id`（智能体项目 ID，选填）、`probe_version`；调用类另有 `span_kind`（`AGENT` / `LLM` / `TOOL` / `STEP` / `MEMORY`）与 `model_name`（仅 LLM 调用携带）。IAM 项目 ID 只用作 AOM 的 `projectid` 头，不作为指标 Label 上报
 - 空闲周期只为 `genai_call_count` 补值为 0 的心跳序列（区分「无数据」与「调用量为零」）；其余指标只在周期内出现对应调用时上报
 - 不上报 CPU / 内存使用率等状态类指标；探针自身的导出计数只在 `health.json` 与日志摘要中查看
 - `conversation_id` / `user_id` 有基数上限，超限归并为 `other`
@@ -114,7 +114,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File <插件目录>\configure\dsh
 
 - 请求级变量（后 4 个）每轮开始时重新读取，只用于该轮的根 span、各级子 span 与该会话之后的独立 `memory.*` span；本轮缺失的变量不沿用其他轮
 - `agentarts.project.id` 是**智能体项目 ID**：沙箱未注入 `AGENTARTS_AGENT_PROJECT_ID` 时取配置项 `otel.agentarts_agent_project_id`（也是指标选填 Label `agentarts_agent_project_id` 的取值）
-- 配置项 `otel.agentarts_project_id`（**IAM 项目 ID**）写入 span 属性 `gen_ai.project.id`（指标 Label `agentarts_project_id`），与 `agentarts.project.id` 是两个独立属性
+- 配置项 `otel.agentarts_project_id`（**IAM 项目 ID**）是 AOM 的 `projectid` 头并写入 span 属性 `gen_ai.project.id`（不作为指标 Label 上报），与 `agentarts.project.id` 是两个独立属性
 - 未设置的变量不写空属性；日志只记录属性键名与缺失的变量名，不记录取值
 
 ## 运行配置
@@ -162,7 +162,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File <插件目录>\configure\dsh
 | 设备标识 | `user.id` | 未配置时取主机名 |
 | 会话标识 | `gen_ai.session.id` | 会话 ID |
 | 项目维度标识 | `agentarts.user.id`、`agentarts.project.id`、`agentarts.workspace.id`、`agentarts.channel.id` | 来自沙箱环境变量 `AGENTARTS_*`（未设置则不上报；`agentarts.project.id` 在沙箱未注入时取配置项 `otel.agentarts_agent_project_id`） |
-| 指标 Label | `user_id`、`conversation_id`、`agentarts_project_id`、`agentarts_agent_project_id` | 指标（AOM）同样携带用户标识与会话 ID（高基数，设有基数上限），以及 IAM 项目 ID 与智能体项目 ID |
+| 指标 Label | `user_id`、`conversation_id`、`agentarts_agent_project_id` | 指标（AOM）同样携带用户标识与会话 ID（高基数，设有基数上限）与智能体项目 ID；IAM 项目 ID 只用作 AOM 的 `projectid` 头，不作为 Label 上报 |
 
 此外还会上报 span 结构、耗时、token 用量、模型名等运行指标——这些不含内容文本。
 
@@ -235,8 +235,11 @@ npm install        # 安装开发依赖（运行时依赖全部内联进 dist/pl
 npm run build      # tsc + esbuild：编译测试并重新生成 dist/plugin.mjs（入库的分发产物，改了 src 必须重新构建）
 npm test           # 单元测试（node --test）
 npm run e2e        # 端到端冒烟：本地 OTLP gRPC 接收端 + 隔离 HOME 的子进程
+npm run e2e:live   # 平台侧回查：用账号 AK/SK 调 AgentArts 观测接口确认调用链已入库（需凭据，缺失时自动跳过）
 ```
 
-`npm run e2e` 不需要任何凭据，也不访问真实网络：它启动一个本地 OTLP gRPC 接收端，在临时目录作为 HOME 的子进程里加载 `dist/plugin.mjs`，把 APM / AOM 指向本地接收端，模拟一轮对话（LLM 流式调用 + 工具调用，期间向本地「记忆数据面」发起 memory 调用）后卸载插件，断言调用链层级、span 属性、指标名与取值、鉴权 metadata、`health.json` 计数、卸载后 `globalThis.fetch` 已还原，以及日志里没有凭据。它验证「数据按 OTLP 协议发出且结构正确」；真实平台的入库仍需按接入指导手工验证。
+`npm run e2e` 不需要任何凭据，也不访问真实网络：它启动一个本地 OTLP gRPC 接收端，在临时目录作为 HOME 的子进程里加载 `dist/plugin.mjs`，把 APM / AOM 指向本地接收端，模拟一轮对话（LLM 流式调用 + 工具调用，期间向本地「记忆数据面」发起 memory 调用）后卸载插件，断言调用链层级、span 属性、指标名与取值、鉴权 metadata、`health.json` 计数、卸载后 `globalThis.fetch` 已还原，以及日志里没有凭据。它验证「数据按 OTLP 协议发出且结构正确」；真实平台的入库由 `npm run e2e:live` 回查（见下）。
+
+`npm run e2e:live` 用账号 AK/SK 回查真实平台，替代「到观测页打开 span 详情逐个核对属性、到 AOM 控制台确认指标」的手工步骤。默认 verify 模式只回查：在真实 DSH 里完成一轮对话后，把该会话 ID 传进去（`npm run e2e:live -- --session=<会话ID>`），脚本先调 AgentArts 观测接口（`ListOpsTrace` / `ShowOpsTrace`）找到这次会话的根 span、拉整棵调用链，断言 span 类型、`invoke_agent` 根 span、`gen_ai.conversation.id` 等属性与层级完整性；再以会话 ID 过滤 AOM Prometheus 实例里的 `genai_call_count` / `genai_token_usage_count`，断言 `span_kind` 集合、`resource_id` Label、`model_name` 只出现在 LLM 序列上、Token 指标只出现在 LLM 上且 `usage_type` 限于 `input` / `output` / `cache_read` / `cache_creation`；最后写出 `e2e-live-result.json` 供联调报告引用。`--mode=harness` 先用 `e2e-harness.mjs` 向真实网关发一轮模拟对话再回查，验证「探针 → 平台 → 回查」闭环：数据来自当前构建的探针，所以仍携带 `agentarts_project_id` Label 即判失败，并逐项核对 Token 取值与模拟用量一致（verify 模式回查的会话来自真实宿主里安装的探针，旧版本仍携带该 Label 时只提示）。AK/SK 只从环境变量 `HUAWEICLOUD_SDK_AK` / `HUAWEICLOUD_SDK_SK` 读取，与探针的上报凭证无关；AOM 查询以账号在该区域的 IAM 项目为准，脚本通过 IAM 自动解析；缺少凭据或未安装 SDK 时打印 skip 并以 0 退出，普通 CI 不受影响。
 
 `npm run release` 走发布流水线：构建 → 产物漂移校验 → 测试 → 打包清单校验 → 生成插件市场索引。

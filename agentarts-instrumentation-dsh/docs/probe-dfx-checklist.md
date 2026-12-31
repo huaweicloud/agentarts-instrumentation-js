@@ -149,9 +149,9 @@ DSH 宿主进程
 |---|---|---|---|
 | 单元测试覆盖 | P0 | ✅ | 354 个用例（`node --test`）：配置加载与校验（含 AOM 必填项、选填的智能体项目 ID 与 `resource_type` 缺省值）、配置脚本内嵌的合并逻辑（首次生成的默认值与插件一致、合并保留已有取值、ps1 / sh 同步、智能体项目 ID 参数）、环境变量（含沙箱变量 `AGENTARTS_AGENT_PROJECT_ID` 与同名环境变量的大小写精确匹配）、配置文件监听（原子保存后重新建立监听、删除后重建自动恢复、重试用尽上报监听失效、解析错误描述不含配置原文）、导出重试与分批、调用链失败批次内存缓冲与补报、指标失败数据按块补发（保留原始时间范围、后端永久拒绝时丢弃并计数、关闭时补发、关闭时取消在途重试）、上报周期边界对齐 UTC 整分、聚合与基数、producer（含心跳只为 `genai_call_count` 补 0、只产出 7 个 `genai_*` 指标）、协调器口径（含 LLM 重试成功不计步骤 / AGENT 失败、AGENT 不产出 TTFT 与 Token）、项目 ID span 属性（`gen_ai.project.id` 随配置写入事件与 span；`agentarts.project.id` 沙箱变量优先、缺失时回退配置项）、指标数据点携带两个项目 ID Label（智能体项目 ID 未配置时为空值）、映射、脱敏、限频、投影回退、健康计数 |
 | 故障注入测试 | P0 | ✅ | 已覆盖：导出失败 / 重试耗尽 / 重试后成功、导出器同步抛错（照常重试并计入健康计数）、导出器永不回调（不安排重试）、延迟失败（模拟导出超时）、分块导出中同步抛错（未发送的分块进入内存缓冲）、状态指标采样抛错、采集构造失败、畸形事件负载、关闭永不结束（按预算超时）与关闭抛异常（保留原始错误）、黑洞端点下宿主关闭预算（3s 内返回） |
-| 契约测试 | P0 | ✅ | 指标名、公共 Label（含必填的 `agentarts_project_id`、选填的 `agentarts_agent_project_id` 与缺省 `api` 的 `resource_type`）、`le` 边界、`error_type` 受控枚举与失败码映射、span 公共属性都有断言 |
+| 契约测试 | P0 | ✅ | 指标名、公共 Label（含选填的 `agentarts_agent_project_id`、缺省 `api` 的 `resource_type`，以及数据点不携带 `agentarts_project_id`、非 LLM 不带 `model_name`）、`usage_type` 四类取值与缓存 token 拆分、`le` 边界、`error_type` 受控枚举与失败码映射、span 公共属性都有断言 |
 | 安全测试 | P0 | ✅ | 断言 token / access code 不出现在日志文件、告警不回显凭据、CR / LF 被清理、端点 userinfo 脱敏 |
-| 端到端测试 | P0 | ✅ | `npm run e2e` 在纯净子进程中经真实 gRPC 验证 trace + metrics 双通道的导出内容，以及沙箱环境变量 → 项目维度属性的正反两个场景（见 G4）；对真实 AgentArts 平台的入库验证与真实沙箱的验证仍为手工步骤 |
+| 端到端测试 | P0 | ✅ | `npm run e2e` 在纯净子进程中经真实 gRPC 验证 trace + metrics 双通道的导出内容，以及沙箱环境变量 → 项目维度属性的正反两个场景（见 G4）；`npm run e2e:live` 用账号 AK/SK 回查真实平台上已入库的调用链（AgentArts 观测接口）与指标（AOM Prometheus 查询接口）并断言（缺凭据自动跳过）；真实沙箱的验证仍为手工步骤 |
 | 混沌 / 长稳 | P1 | ❌ | 没有断网、DNS 抖动、5xx、token 过期、SIGKILL 与内存 soak 测试 |
 | 多版本 CI 矩阵 | P1 | ❌ | CI 为占位脚本 |
 
@@ -190,7 +190,7 @@ DSH 宿主进程
 | 7 | 配置错误是否构造期直接报错？ | 以告警形式在加载时集中输出（拼错键给建议、缺必填项、越界、凭据含控制字符）；缺必填项的通道不启用并说明原因；非法数值回退默认值 |
 | 8 | token / header / PII 是否确认不进入日志？敏感字段是否可裁剪？ | token / access code 不进入日志且有强制脱敏与测试；内容采集可整体关闭；字段级裁剪尚未提供 |
 | 9 | 高基数 / 超长 label 场景内存是否封顶并有丢弃计数？ | 是：基数上限、单窗口序列上限、Label 字节上限，`foldedOther / seriesCapFolded / labelsTruncated` 计数 |
-| 10 | 是否在纯净 Docker / 临时进程中完成过 trace + metrics 双通道平台入库验证？ | `npm run e2e` 在纯净子进程中完成了对本地 OTLP 接收端的双通道验证；对真实平台的入库按接入指导手工验证过，尚未自动化（需要真实凭据） |
+| 10 | 是否在纯净 Docker / 临时进程中完成过 trace + metrics 双通道平台入库验证？ | `npm run e2e` 在纯净子进程中完成了对本地 OTLP 接收端的双通道验证；对真实平台的入库由 `npm run e2e:live` 用账号 AK/SK 回查并断言——调用链走 AgentArts 观测接口，指标走 AOM 的 Prometheus 查询接口（verify 模式回查指定会话，harness 模式自发一轮对话再回查） |
 
 ## 6. 常见反模式对照
 
@@ -236,7 +236,7 @@ DSH 宿主进程
 3. **混沌与长稳**：断网、DNS 抖动、5xx、token 过期、SIGKILL 与内存 soak。
 4. **过载降级**：按优先级丢弃（例如先丢低价值 span）或采样开关。
 5. **字段级 PII 策略**：在总开关与长度截断之外，提供按字段的 drop / redact 规则。
-6. **平台侧入库自动化**：端到端冒烟验证的是「数据按 OTLP 协议发出且结构正确」；对真实 AgentArts 平台的入库验证仍需凭据，目前是手工步骤。
+6. **平台侧入库自动化**：端到端冒烟验证的是「数据按 OTLP 协议发出且结构正确」；对真实平台的入库已由 `scripts/e2e-live.mjs`（`npm run e2e:live`）用账号 AK/SK 回查并断言——调用链经 AgentArts `ListOpsTrace` / `ShowOpsTrace`，指标经 AOM 的 Prometheus `query_range`（按会话 ID 过滤 `genai_*`），缺少凭据时自动跳过。注意 AOM 以账号在该区域的 IAM 项目为准，脚本通过 IAM 自动解析项目 ID，不依赖探针配置里的 `agentarts_project_id`。
 7. **制品签名 / SBOM、指标定义文档的版本标注**（CHANGELOG 与按版本记录的指标契约变化已补齐）。
 
 ## 9. 本次改动与验证

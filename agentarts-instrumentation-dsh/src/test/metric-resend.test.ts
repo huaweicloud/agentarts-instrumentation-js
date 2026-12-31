@@ -43,7 +43,6 @@ function setup(maxExportDataPoints: number) {
   const common: CommonLabels = {
     resource_id: "r1",
     resource_type: "agent",
-    agentarts_project_id: "p1",
     agentarts_agent_project_id: "ap1",
     probe_version: "1.0.2"
   }
@@ -225,7 +224,6 @@ test("无法重建的保留快照只丢弃自身：其余单元照常补发，�
     commonLabels: {
       resource_id: "r1",
       resource_type: "agent",
-      agentarts_project_id: "p1",
       agentarts_agent_project_id: "ap1",
       probe_version: "1.0.2"
     },
