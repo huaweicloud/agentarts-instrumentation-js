@@ -235,8 +235,11 @@ npm install        # 安装开发依赖（运行时依赖全部内联进 dist/pl
 npm run build      # tsc + esbuild：编译测试并重新生成 dist/plugin.mjs（入库的分发产物，改了 src 必须重新构建）
 npm test           # 单元测试（node --test）
 npm run e2e        # 端到端冒烟：本地 OTLP gRPC 接收端 + 隔离 HOME 的子进程
+npm run e2e:live   # 平台侧回查：用账号 AK/SK 调 AgentArts 观测接口确认调用链已入库（需凭据，缺失时自动跳过）
 ```
 
-`npm run e2e` 不需要任何凭据，也不访问真实网络：它启动一个本地 OTLP gRPC 接收端，在临时目录作为 HOME 的子进程里加载 `dist/plugin.mjs`，把 APM / AOM 指向本地接收端，模拟一轮对话（LLM 流式调用 + 工具调用，期间向本地「记忆数据面」发起 memory 调用）后卸载插件，断言调用链层级、span 属性、指标名与取值、鉴权 metadata、`health.json` 计数、卸载后 `globalThis.fetch` 已还原，以及日志里没有凭据。它验证「数据按 OTLP 协议发出且结构正确」；真实平台的入库仍需按接入指导手工验证。
+`npm run e2e` 不需要任何凭据，也不访问真实网络：它启动一个本地 OTLP gRPC 接收端，在临时目录作为 HOME 的子进程里加载 `dist/plugin.mjs`，把 APM / AOM 指向本地接收端，模拟一轮对话（LLM 流式调用 + 工具调用，期间向本地「记忆数据面」发起 memory 调用）后卸载插件，断言调用链层级、span 属性、指标名与取值、鉴权 metadata、`health.json` 计数、卸载后 `globalThis.fetch` 已还原，以及日志里没有凭据。它验证「数据按 OTLP 协议发出且结构正确」；真实平台的入库由 `npm run e2e:live` 回查（见下）。
+
+`npm run e2e:live` 用账号 AK/SK 回查真实平台，替代「到观测页打开 span 详情逐个核对属性、到 AOM 控制台确认指标」的手工步骤。默认 verify 模式只回查：在真实 DSH 里完成一轮对话后，把该会话 ID 传进去（`npm run e2e:live -- --session=<会话ID>`），脚本先调 AgentArts 观测接口（`ListOpsTrace` / `ShowOpsTrace`）找到这次会话的根 span、拉整棵调用链，断言 span 类型、`invoke_agent` 根 span、`gen_ai.conversation.id` 等属性与层级完整性；再以会话 ID 过滤 AOM Prometheus 实例里的 `genai_call_count` / `genai_token_usage_count`，断言 `span_kind` 集合、`resource_id` Label、`model_name` 只出现在 LLM 序列上、Token 指标只出现在 LLM 上且 `usage_type` 限于 `input` / `output` / `cache_read` / `cache_creation`；最后写出 `e2e-live-result.json` 供联调报告引用。`--mode=harness` 先用 `e2e-harness.mjs` 向真实网关发一轮模拟对话再回查，验证「探针 → 平台 → 回查」闭环：数据来自当前构建的探针，所以仍携带 `agentarts_project_id` Label 即判失败，并逐项核对 Token 取值与模拟用量一致（verify 模式回查的会话来自真实宿主里安装的探针，旧版本仍携带该 Label 时只提示）。AK/SK 只从环境变量 `HUAWEICLOUD_SDK_AK` / `HUAWEICLOUD_SDK_SK` 读取，与探针的上报凭证无关；AOM 查询以账号在该区域的 IAM 项目为准，脚本通过 IAM 自动解析；缺少凭据或未安装 SDK 时打印 skip 并以 0 退出，普通 CI 不受影响。
 
 `npm run release` 走发布流水线：构建 → 产物漂移校验 → 测试 → 打包清单校验 → 生成插件市场索引。

@@ -30,6 +30,7 @@
     "typecheck": "tsc --noEmit",
     "test": "node --test dist/test/*.test.js",
     "e2e": "node scripts/e2e-smoke.mjs",
+    "e2e:live": "node scripts/e2e-live.mjs",
     "pack:bundle": "node scripts/pack.mjs",
     "release": "node scripts/release.mjs"
   },
@@ -62,6 +63,8 @@
   },
   "devDependencies": {
     "@grpc/grpc-js": "1.14.7",
+    "@huaweicloud/huaweicloud-sdk-agentarts": "3.1.228",
+    "@huaweicloud/huaweicloud-sdk-core": "3.1.228",
     "@opentelemetry/api": "1.9.1",
     "@opentelemetry/context-async-hooks": "2.12.1",
     "@opentelemetry/core": "2.12.1",
@@ -73,7 +76,8 @@
     "@opentelemetry/semantic-conventions": "1.45.0",
     "@types/node": "^20.0.0",
     "esbuild": "0.28.2",
-    "typescript": "5.9.3"
+    "typescript": "5.9.3",
+    "uuid": "14.0.3"
   },
   "publishConfig": {
     "access": "public",

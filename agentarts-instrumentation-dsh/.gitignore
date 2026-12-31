@@ -10,3 +10,5 @@ dist/*
 config.json
 config.local.json
 .DS_Store
+# e2e:live 的回查结果（本机运行产物，不入库）
+e2e-live-result.json
