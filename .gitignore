@@ -1,0 +1,12 @@
+# 依赖与临时验证产物
+node_modules/
+.tmp-verify/
+
+# 打包产物（保留在本地，不入库）
+*.tgz
+
+# 编辑器与系统文件
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
